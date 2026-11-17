@@ -118,6 +118,9 @@ class BM25Store:
 
 def chunk_search_text(chunk: dict, include_source: bool = False) -> str:
     """组合一个 chunk 中适合 BM25 检索的文本字段。"""
+    if isinstance(chunk.get("bm25_text"), str) and chunk["bm25_text"].strip():
+        text = chunk["bm25_text"]
+        return str(chunk.get("source") or "") + "\n" + text if include_source else text
     metadata = chunk.get("metadata") or {}
     parts = [
         str(metadata.get("title") or ""),

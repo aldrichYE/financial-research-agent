@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Iterable, List
+import json
+import time
+from urllib.request import ProxyHandler, Request, build_opener
 
 import numpy as np
 
@@ -17,6 +20,8 @@ class EmbeddingConfig:
     normalize: bool = True
     use_fp16: bool = False
     query_instruction: str = "为这个句子生成表示以用于检索相关文章："
+    endpoint: str = "http://127.0.0.1:11434"
+    expected_digest: str = ""
 
 
 class FlagEmbeddingModel:
@@ -26,7 +31,31 @@ class FlagEmbeddingModel:
         """初始化 embedding 模型。"""
         self.config = config
         self.backend = _normalize_backend(config.backend)
+        self.requests = []
+        self.model_digest = ""
+        if self.backend == "ollama":
+            self.model_digest = self._ollama_digest()
+            if config.expected_digest and config.expected_digest != self.model_digest:
+                raise ValueError("Embedding model digest differs from index identity")
+            self.model = None
+            return
         self.model = self._load_model(config)
+
+    def _http_json(self, route, payload=None):
+        data = None if payload is None else json.dumps(payload).encode("utf-8")
+        request = Request(self.config.endpoint.rstrip("/") + route, data=data,
+                          headers={"Content-Type": "application/json"})
+        with build_opener(ProxyHandler({})).open(request, timeout=180) as response:
+            value = json.load(response)
+        if not isinstance(value, dict) or value.get("error"):
+            raise RuntimeError("Embedding service returned an invalid response")
+        return value
+
+    def _ollama_digest(self):
+        for model in self._http_json("/api/tags").get("models", []):
+            if self.config.model_name in (model.get("name"), model.get("model")) and model.get("digest"):
+                return model["digest"]
+        raise RuntimeError("Configured embedding model is not installed in Ollama")
 
     def _load_model(self, config: EmbeddingConfig):
         """按后端加载 embedding 模型实例。"""
@@ -67,6 +96,33 @@ class FlagEmbeddingModel:
         """根据文本类型调用合适的编码接口。"""
         if not texts:
             return np.zeros((0, 0), dtype="float32")
+
+        if self.backend == "ollama":
+            prepared = [self.config.query_instruction + text if is_query else text for text in texts]
+            batches = []
+            for first in range(0, len(prepared), self.config.batch_size):
+                batch = prepared[first:first + self.config.batch_size]
+                start = time.perf_counter()
+                receipt = {"kind": "query" if is_query else "passage", "texts": len(batch),
+                           "status": "attempted", "prompt_eval_count": None, "truncate": False}
+                self.requests.append(receipt)
+                try:
+                    response = self._http_json("/api/embed", {"model": self.config.model_name, "input": batch, "truncate": False})
+                except Exception:
+                    receipt.update(status="failed", elapsed_seconds=time.perf_counter() - start)
+                    raise
+                receipt.update(status="response_received", prompt_eval_count=response.get("prompt_eval_count"),
+                               elapsed_seconds=time.perf_counter() - start)
+                vectors = np.asarray(response.get("embeddings"), dtype="float32")
+                if vectors.ndim != 2 or vectors.shape[0] != len(batch) or not vectors.shape[1] or not np.isfinite(vectors).all():
+                    raise ValueError("Invalid embedding response shape or nonfinite values")
+                if (np.linalg.norm(vectors.astype("float64"), axis=1) <= 0).any():
+                    raise ValueError("Embedding service returned a zero vector")
+                batches.append(_normalize(vectors) if self.config.normalize else vectors)
+                receipt["status"] = "completed"
+            if self._ollama_digest() != self.model_digest:
+                raise ValueError("Embedding model changed during encoding")
+            return np.concatenate(batches)
 
         if self.backend == "sentence-transformers":
             encoded_texts = texts
@@ -123,4 +179,38 @@ def _normalize_backend(backend: str) -> str:
         return "sentence-transformers"
     if normalized in {"flagembedding", "flag-embedding", "flag"}:
         return "flagembedding"
+    if normalized == "ollama":
+        return "ollama"
     raise ValueError(f"不支持的 embedding backend：{backend}")
+
+
+def embedding_config_from_manifest(manifest: dict, defaults: EmbeddingConfig | None = None) -> EmbeddingConfig:
+    """Restore both legacy flat and current nested embedding identities.
+
+    Query instruction, endpoint and model digest must follow the index that was
+    built; restoring only the model name can silently use a different query.
+    """
+    from dataclasses import replace
+    defaults = defaults or EmbeddingConfig()
+    nested = manifest.get("embedding") or {}
+    if not isinstance(nested, dict):
+        raise ValueError("Index embedding configuration must be an object")
+    def value(key, fallback):
+        return nested.get(key, manifest.get(key, fallback))
+    normalize = value("normalize", defaults.normalize)
+    if "normalization" in nested:
+        mode = nested["normalization"]
+        if mode not in ("explicit_l2_float32", "none"):
+            raise ValueError("Unsupported index embedding normalization")
+        normalize = mode == "explicit_l2_float32"
+    return replace(
+        defaults,
+        model_name=value("model", defaults.model_name),
+        backend=value("backend", defaults.backend),
+        max_length=value("max_length", defaults.max_length),
+        normalize=normalize,
+        use_fp16=value("use_fp16", defaults.use_fp16),
+        query_instruction=value("query_instruction", defaults.query_instruction),
+        endpoint=value("endpoint", manifest.get("embedding_endpoint", defaults.endpoint)),
+        expected_digest=value("model_digest", manifest.get("expected_digest", manifest.get("ollama_tag_digest", defaults.expected_digest))),
+    )

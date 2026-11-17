@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from .bm25_store import BM25Store
-from .embeddings import EmbeddingConfig, FlagEmbeddingModel
+from .embeddings import EmbeddingConfig, FlagEmbeddingModel, embedding_config_from_manifest
 from .hybrid_retriever import HybridSearchResult
 from .hybrid_retriever import FusionMethod, fuse_results
 from .hybrid_retriever import result_key
@@ -69,6 +69,23 @@ class RoutedRetrievalOutput:
     results: list[SearchLikeResult]
     hybrid_results: list[HybridSearchResult]
     rerank_results: list[RerankResult]
+    trace: dict = field(default_factory=dict)
+
+
+def trace_results(results: list[SearchLikeResult]) -> list[dict]:
+    """Snapshot actual results before parent replacement or later mutation."""
+    snapshots = []
+    for result in results:
+        snapshot = asdict(result)
+        chunk = snapshot["chunk"]
+        explicit = isinstance(chunk.get("embedding_text"), str) and bool(chunk["embedding_text"].strip())
+        snapshot.update(chunk_id=str(chunk.get("chunk_id") or ""), text=str(chunk.get("text") or ""),
+                        embedding_text=chunk["embedding_text"] if explicit else str(chunk.get("text") or ""),
+                        embedding_text_origin="embedding_text" if explicit else "text_fallback",
+                        encoding_scope="runtime_parent_context" if chunk.get("parent_id") else "index_chunk",
+                        context_input_rank=getattr(result, "_context_input_rank", result.rank))
+        snapshots.append(snapshot)
+    return snapshots
 
 
 class RoutedRetriever:
@@ -100,16 +117,28 @@ class RoutedRetriever:
         candidate_top_k = max_candidate_top_k(self.route_config)
         vector_results = self.vector_search(query, top_k=candidate_top_k)
         bm25_results = self.bm25_search(query, top_k=candidate_top_k)
+        trace = {"schema": "financial.routed_query_trace.v1", "query": query,
+                 "question_type": normalized_type, "config": asdict(self.config),
+                 "route_config": asdict(self.route_config), "candidate_top_k": candidate_top_k,
+                 "constraints": {"applied": [], "company": None, "period": None, "split": None,
+                                 "corpus_scope": "entire_loaded_index",
+                                 "note": "Query mentions are search terms; this retriever applies no company/period/split filter."},
+                 "dense_candidates": trace_results(vector_results),
+                 "bm25_candidates": trace_results(bm25_results)}
         hybrid_results = self.hybrid_search(vector_results, bm25_results, top_k=candidate_top_k)
+        trace["fused_before_compare"] = trace_results(hybrid_results)
         if normalized_type == "compare":
             hybrid_results = self.expand_compare_candidates(query, hybrid_results)
         rerank_results = self.compare_rerank(query, normalized_type, hybrid_results)
+        trace["hybrid_results"] = trace_results(hybrid_results)
+        trace["rerank_results"] = trace_results(rerank_results)
         final_results = route_results(
             normalized_type,
             hybrid_results,
             rerank_results,
             parent_store=self.parent_store,
             config=self.route_config,
+            trace=trace,
         )
         return RoutedRetrievalOutput(
             query=query,
@@ -118,6 +147,7 @@ class RoutedRetriever:
             results=final_results,
             hybrid_results=hybrid_results,
             rerank_results=rerank_results,
+            trace=trace,
         )
 
     def vector_search(self, query: str, top_k: int) -> list[SearchResult]:
@@ -207,15 +237,15 @@ class RoutedRetriever:
 
     def _load_embedder(self) -> FlagEmbeddingModel:
         """根据索引 manifest 优先恢复 embedding 配置。"""
-        model_name = self.manifest.get("model", self.config.embedding_model)
-        config = EmbeddingConfig(
-            model_name=self._resolve_model_name(str(model_name)),
-            backend=self.manifest.get("backend", self.config.embedding_backend),
+        config = embedding_config_from_manifest(self.manifest, EmbeddingConfig(
+            model_name=self.config.embedding_model,
+            backend=self.config.embedding_backend,
             batch_size=self.config.embedding_batch_size,
-            max_length=self.manifest.get("max_length", self.config.embedding_max_length),
-            normalize=self.manifest.get("normalize", self.config.normalize_embeddings),
-            use_fp16=self.manifest.get("use_fp16", self.config.use_fp16),
-        )
+            max_length=self.config.embedding_max_length,
+            normalize=self.config.normalize_embeddings,
+            use_fp16=self.config.use_fp16,
+        ))
+        config.model_name = self._resolve_model_name(str(config.model_name))
         return FlagEmbeddingModel(config)
 
     def _resolve_path(self, path_text: str) -> Path:
@@ -242,6 +272,7 @@ def route_results(
     rerank_results: list[RerankResult],
     parent_store: ParentDocumentStore,
     config: RoutedRetrievalConfig,
+    trace: dict | None = None,
 ) -> list[SearchLikeResult]:
     """根据问题类型返回最终检索结果。"""
     question_type = normalize_question_type(question_type)
@@ -256,7 +287,9 @@ def route_results(
     else:
         selected = hybrid_results[: config.fact_top_k]
 
-    return expand_results_to_parents(
+    if trace is not None:
+        trace["selected_child_results"] = trace_results(selected)
+    expanded = expand_results_to_parents(
         selected,
         parent_store=parent_store,
         mode="window",
@@ -264,6 +297,9 @@ def route_results(
         max_chars=config.parent_max_chars,
         top_k=None,
     )
+    if trace is not None:
+        trace["parent_results"] = trace_results(expanded)
+    return expanded
 
 
 def select_source_diverse(
