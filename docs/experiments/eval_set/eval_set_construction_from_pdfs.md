@@ -66,11 +66,11 @@
 先跑解析和切块，得到页面级和 chunk 级文件：
 
 ```bash
-python scripts/parse_pdfs.py \
+python scripts/data/parse_pdfs.py \
   --raw-dir data/raw \
   --output data/processed/pages/pages_deepdoc.jsonl
 
-python scripts/build_chunks.py \
+python scripts/processing/build_chunks.py \
   --input data/processed/pages/pages_deepdoc.jsonl \
   --output data/processed/chunks/chunks_deepdoc.jsonl \
   --chunk-size 512 \
@@ -80,7 +80,7 @@ python scripts/build_chunks.py \
 如果只想先用样例：
 
 ```bash
-python scripts/visualize_chunks.py \
+python scripts/analysis/visualize_chunks.py \
   --chunks data/processed/chunks/chunks_deepdoc_sample.jsonl \
   --output-dir data/processed/visualizations/chunks \
   --with-labels

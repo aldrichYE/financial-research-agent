@@ -501,7 +501,7 @@ def main() -> None:
 
     if any(scheme in args.schemes for scheme in {"bm25", "hybrid"}):
         if not bm25_path.exists():
-            raise SystemExit(f"BM25 index not found: {bm25_path}\n请先运行 scripts/build_bm25_index.py")
+            raise SystemExit(f"BM25 index not found: {bm25_path}\n请先运行 scripts/retrieval/build_bm25_index.py")
         bm25_store = BM25Store.load(bm25_path)
         bm25_top_k = max(max_k, args.bm25_top_k)
         bm25_results = run_bm25_searches(samples, bm25_store, top_k=bm25_top_k)
