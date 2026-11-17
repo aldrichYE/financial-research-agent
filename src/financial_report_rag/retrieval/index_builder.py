@@ -29,9 +29,11 @@ def embedding_text(chunk):
 
 def validate_chunks(chunks):
     from .evidence import is_native_evidence
+    from ..parsing.mineru import validate_indexable_chunk
     if not chunks or len({c["chunk_id"] for c in chunks}) != len(chunks):
         raise ValueError("Empty corpus or duplicate chunk IDs")
     for chunk in chunks:
+        validate_indexable_chunk(chunk)
         if not isinstance(embedding_text(chunk), str) or not embedding_text(chunk).strip():
             raise ValueError("Empty embedding text")
         if chunk.get("status", "accepted") != "accepted" or chunk.get("known_error"):

@@ -32,6 +32,7 @@ if str(SRC) not in sys.path:
 
 from financial_report_rag.retrieval.embeddings import EmbeddingConfig, FlagEmbeddingModel  # noqa: E402
 from financial_report_rag.retrieval.evidence import is_native_evidence  # noqa: E402
+from financial_report_rag.parsing.mineru import validate_indexable_chunk  # noqa: E402
 from financial_report_rag.retrieval.vector_store import (  # noqa: E402
     save_chunk_metadata,
 )
@@ -92,6 +93,8 @@ def load_chunks(chunks_path: Path, limit: int) -> list[dict]:
     """读取可被索引的 chunk 记录。"""
     records = list(read_jsonl(chunks_path))
     reject_native_facts(records)
+    for chunk in records:
+        validate_indexable_chunk(chunk)
     chunks = [chunk for chunk in records if chunk.get("text", "").strip()]
     if limit:
         chunks = chunks[:limit]

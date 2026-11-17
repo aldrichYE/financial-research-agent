@@ -8,6 +8,7 @@ import json
 import shlex
 import subprocess
 import sys
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 
@@ -21,6 +22,7 @@ def find_project_root() -> Path:
 
 
 ROOT = find_project_root()
+DEFAULT_OUTPUT_DIR = "data/processed/indexes/bge_large_zh_v15"
 
 
 def parse_args() -> argparse.Namespace:
@@ -28,28 +30,25 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--chunks",
-        default="data/processed/chunks/chunks_boundary.jsonl",
         help="完整 chunk 文件。当前 sample 文件不适合正式评测，请传完整 chunks。",
     )
     parser.add_argument(
         "--output-dir",
-        default="data/processed/indexes/bge_large_zh_v15",
         help="完整索引输出目录。",
     )
-    parser.add_argument("--model", default="models/bge-large-zh-v1.5")
+    parser.add_argument("--model")
     parser.add_argument(
         "--backend",
         choices=["sentence-transformers", "flagembedding", "ollama"],
-        default="sentence-transformers",
         help="Mac 本地推荐 sentence-transformers，服务器可改为 flagembedding。",
     )
     parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--max-length", type=int, default=512)
+    parser.add_argument("--max-length", type=int)
     parser.add_argument("--limit", type=int, default=0, help="调试时只索引前 N 个 chunk；正式重建保持 0。")
     parser.add_argument("--force-embeddings", action="store_true", help="重新编码 embeddings.npy。")
     parser.add_argument("--no-normalize", action="store_true")
     parser.add_argument("--use-fp16", action="store_true")
-    parser.add_argument("--index-types", nargs="+", choices=["flat", "ivf", "hnsw"], default=["flat", "ivf", "hnsw"])
+    parser.add_argument("--index-types", nargs="+", choices=["flat", "ivf", "hnsw"])
     parser.add_argument("--metric", choices=["ip", "l2"], default="ip")
     parser.add_argument("--ivf-nlist", type=int, default=64)
     parser.add_argument("--ivf-nprobe", type=int, default=8)
@@ -63,13 +62,33 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--native-manifest", type=Path)
     parser.add_argument("--native-python", default=sys.executable)
     parser.add_argument("--include-native-prose", action="store_true")
+    parser.add_argument("--mineru-chunks", type=Path, help="严格模式解析的 MinerU JSONL，作为现有正式索引的表格增量。")
     parser.add_argument("--reuse-index", type=Path)
-    parser.add_argument("--embedding-endpoint", default="http://127.0.0.1:11434")
+    parser.add_argument("--embedding-endpoint")
     parser.add_argument("--query-instruction", default=None)
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.mineru_chunks:
+        if not args.output_dir or not args.reuse_index:
+            parser.error("--mineru-chunks requires explicit --reuse-index and --output-dir")
+        if args.chunks is not None or args.table_strategy != "legacy" or args.native_manifest or args.include_native_prose:
+            parser.error("--mineru-chunks uses the base chunks in --reuse-index, without legacy or native ingestion")
+        if (args.limit or args.force_embeddings or args.no_normalize or args.metric != "ip"
+                or args.index_types not in (None, ["flat"]) or args.tokenizer != "jieba"
+                or args.include_source or args.use_fp16 or args.batch_size < 1):
+            parser.error("--mineru-chunks requires full normalized flat/IP, jieba and a positive batch size")
+        return args
+    args.chunks = "data/processed/chunks/chunks_boundary.jsonl" if args.chunks is None else args.chunks
+    args.output_dir = DEFAULT_OUTPUT_DIR if args.output_dir is None else args.output_dir
+    args.model = "models/bge-large-zh-v1.5" if args.model is None else args.model
+    args.backend = args.backend or "sentence-transformers"
+    args.max_length = 512 if args.max_length is None else args.max_length
+    args.index_types = args.index_types or ["flat", "ivf", "hnsw"]
+    if args.embedding_endpoint is None:
+        args.embedding_endpoint = "http://127.0.0.1:11434"
+    return args
 
 
-def resolve_path(path_text: str) -> Path:
+def resolve_path(path_text: str | Path) -> Path:
     """把项目相对路径解析成绝对路径。"""
     path = Path(path_text)
     if path.is_absolute():
@@ -176,6 +195,9 @@ def write_rebuild_manifest(args: argparse.Namespace, faiss_command: list[str], b
 def main() -> None:
     """顺序执行 FAISS 与 BM25 索引重建。"""
     args = parse_args()
+    if args.mineru_chunks:
+        build_mineru_candidate(args)
+        return
     if args.table_strategy == "native_facts":
         build_native_indexes(args)
         return
@@ -197,6 +219,145 @@ def main() -> None:
 
     manifest_path = write_rebuild_manifest(args, faiss_command, bm25_command)
     print(f"rebuild_manifest: {display_path(manifest_path)}")
+
+
+def build_mineru_candidate(args: argparse.Namespace) -> None:
+    """Append only MinerU tables to the verified base corpus and reuse its vectors."""
+    output = resolve_path(args.output_dir).resolve()
+    baseline = resolve_path(args.reuse_index).resolve()
+    if (output.is_relative_to(resolve_path(DEFAULT_OUTPUT_DIR).resolve())
+            or output.is_relative_to(baseline) or output.exists()):
+        raise FileExistsError("Choose a fresh candidate directory outside the default and reuse indexes")
+
+    sys.path.insert(0, str(ROOT / "src"))
+    import faiss
+    from financial_report_rag.retrieval.bm25_store import BM25Store
+    from financial_report_rag.retrieval.embeddings import EmbeddingConfig, FlagEmbeddingModel
+    from financial_report_rag.retrieval.index_builder import build_index, file_hash, read_reuse_index, validate_chunks
+    from financial_report_rag.retrieval.index_identity import read_index_identity
+    from financial_report_rag.retrieval.vector_store import load_faiss_index
+    from financial_report_rag.utils import read_jsonl
+
+    identity = read_index_identity(baseline)
+    if (identity["schema"] != "financial.mainline_index.v1" or identity["status"] != "complete"
+            or identity["backend"] != "ollama" or identity["model"] != "qwen3-embedding:0.6b"
+            or not identity["model_digest"] or not identity["evidence_manifest_path"]):
+        raise ValueError("MinerU requires a completed official Ollama qwen3-embedding index with source registry")
+    baseline_receipt = json.loads(Path(identity["manifest_path"]).read_text(encoding="utf-8"))
+    embedding = baseline_receipt["embedding"]
+    if (baseline_receipt.get("attempt") or baseline_receipt.get("normalize") is not True
+            or embedding.get("truncate") is not False or not isinstance(embedding.get("query_instruction"), str)):
+        raise ValueError("MinerU requires a full normalized, non-truncating base index")
+    expected_options = {"model": identity["model"], "backend": identity["backend"],
+                        "max_length": baseline_receipt["max_length"], "query_instruction": embedding["query_instruction"]}
+    for option, expected in expected_options.items():
+        if getattr(args, option) not in (None, expected):
+            raise ValueError(f"--{option.replace('_', '-')} differs from the reuse index")
+    config = EmbeddingConfig(model_name=identity["model"], backend=identity["backend"], batch_size=args.batch_size,
+                             max_length=baseline_receipt["max_length"], query_instruction=embedding["query_instruction"],
+                             endpoint=args.embedding_endpoint or embedding["endpoint"], expected_digest=identity["model_digest"])
+    base_chunks, _, _ = read_reuse_index(baseline, config, config.expected_digest)
+    dense = load_faiss_index(baseline / "faiss_flat.index")
+    sparse = BM25Store.load(baseline / "bm25.pkl")
+    if (not isinstance(dense, faiss.IndexFlatIP) or sparse.tokenizer != "jieba"
+            or sparse.include_source or sparse.chunks != base_chunks):
+        raise ValueError("Reuse index FAISS/BM25 must match the normalized Flat/IP and jieba corpus")
+
+    registry_path = Path(identity["evidence_manifest_path"])
+    registry_bytes = registry_path.read_bytes()
+    registry = json.loads(registry_bytes)
+    registry_paths = [registry["tokenizer_path"]]
+    native_python = registry.get("native_python") or registry.get("python_executable")
+    if native_python:
+        registry_paths.append(native_python)
+    registry_paths.extend(record[key] for record in registry["documents"] for key in ("pdf_path", "json_path"))
+    copy_registry = all(Path(path).is_absolute() for path in registry_paths)
+    chunk_path = resolve_path(args.mineru_chunks).resolve()
+    additions, ignored_prose = mineru_table_additions(read_jsonl(chunk_path), base_chunks, registry, registry_path.parent)
+    chunks = base_chunks + additions
+    validate_chunks(chunks)
+    receipt = {
+        "strategy": "mineru_tables_additive",
+        "base_index": str(baseline),
+        "base_manifest_sha256": identity["manifest_sha256"],
+        "base_chunk_count": len(base_chunks),
+        "base_evidence_manifest_sha256": identity["evidence_manifest_sha256"],
+        "mineru_chunks": str(chunk_path),
+        "mineru_chunks_sha256": file_hash(chunk_path),
+        "added_table_chunks": len(additions),
+        "ignored_prose_chunks": ignored_prose,
+        "output_dir": str(output),
+        "dry_run": args.dry_run,
+    }
+    if args.dry_run:
+        print(json.dumps(receipt, ensure_ascii=False, indent=2))
+        return
+
+    output.mkdir(parents=True, exist_ok=False)
+    evidence = registry_path
+    if copy_registry:
+        evidence = output / "evidence_manifest.json"
+        with evidence.open("xb") as handle:
+            handle.write(registry_bytes)
+    with (output / "rebuild_manifest.json").open("x", encoding="utf-8") as handle:
+        json.dump(receipt, handle, ensure_ascii=False, indent=2)
+    embedder = None
+    try:
+        embedder = FlagEmbeddingModel(config)
+        result = build_index(chunks, output, embedder, reuse_index=baseline, tokenizer="jieba", evidence_manifest=evidence)
+    except Exception as exc:
+        with (output / "build_failure.json").open("x", encoding="utf-8") as handle:
+            json.dump({"status": "failed", "error": str(exc), "embedding_requests": getattr(embedder, "requests", [])},
+                      handle, ensure_ascii=False, indent=2)
+        raise
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+def mineru_table_additions(input_chunks: Iterable[dict], base_chunks: list[dict], registry: dict,
+                           registry_directory: Path) -> tuple[list[dict], int]:
+    from financial_report_rag.retrieval.evidence import is_native_evidence
+    from financial_report_rag.retrieval.index_builder import file_hash
+
+    base_sources = {(chunk["doc_id"], chunk.get("source")) for chunk in base_chunks}
+    records = {document["doc_id"]: document for document in registry["documents"]}
+    checked_pdfs = set()
+    additions, ignored_prose = [], 0
+    for chunk in input_chunks:
+        metadata = chunk.get("metadata") or {}
+        if metadata.get("parser") != "mineru":
+            raise ValueError("--mineru-chunks expects output from parse_mineru.py")
+        if is_native_evidence(chunk):
+            raise ValueError("MinerU candidate table evidence cannot carry synthesized facts")
+        if chunk.get("chunk_type") != "table":
+            if chunk.get("has_table") or chunk.get("table"):
+                raise ValueError("MinerU table chunk is missing chunk_type='table'")
+            ignored_prose += 1
+            continue
+        if (chunk.get("table") or {}).get("source") != "mineru_html":
+            raise ValueError("MinerU table chunk is missing its parser provenance")
+        if any(field in chunk and chunk[field] != chunk.get("text")
+               for field in ("embedding_text", "bm25_text", "evidence_text", "raw_text")):
+            raise ValueError(f"MinerU table {chunk['chunk_id']} has conflicting explicit evidence text")
+        doc_id, source = chunk["doc_id"], chunk.get("source")
+        record = records.get(doc_id)
+        if not record or not source or (doc_id, source) not in base_sources:
+            raise ValueError(f"MinerU table {chunk['chunk_id']} must use the reuse index's document ID and PDF path")
+        registered_pdf = (registry_directory / record["pdf_path"]).resolve()
+        if resolve_path(source).resolve() != registered_pdf:
+            raise ValueError(f"MinerU table {chunk['chunk_id']} differs from the registered PDF path")
+        if metadata.get("mineru_pdf_sha256") != record["pdf_sha256"]:
+            raise ValueError(f"MinerU table {chunk['chunk_id']} PDF hash differs from the registered PDF hash")
+        pages = chunk.get("pages") or []
+        if not pages or any(type(page) is not int or str(page) not in record["page_coordinates"] for page in pages):
+            raise ValueError(f"MinerU table {chunk['chunk_id']} refers to an unregistered physical page")
+        if doc_id not in checked_pdfs:
+            if file_hash(registered_pdf) != record["pdf_sha256"]:
+                raise ValueError(f"MinerU source PDF does not match the reuse index: {source}")
+            checked_pdfs.add(doc_id)
+        additions.append(chunk)
+    if not additions:
+        raise ValueError("--mineru-chunks contains no MinerU tables")
+    return additions, ignored_prose
 
 
 def build_native_indexes(args):
