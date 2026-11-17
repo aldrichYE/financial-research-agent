@@ -17,8 +17,9 @@
 
 ## MinerU 候选
 
-- [候选索引验证](MINERU_CANDIDATE_20261117.md)记录增量建库、固定 20 题对照和原件回读。
-- [解析接入历史](MINERU_INGESTION_20261116.md)记录 268 页解析与跨页表格检查，当前命令以项目 README 为准。
+- [4.2.3 本地 Standard 接入](MINERU4_LOCAL_20261117.md)记录本地模型解析、4.x 续表/页码映射、候选索引与逐题对照。
+- 当前入口见 [本地 MinerU 4.x 解析、切片与候选建库](../README.md#本地-mineru-4x-解析切片与候选建库)。
+- 3.x 的[解析接入](MINERU_INGESTION_20261116.md)和[候选索引验证](MINERU_CANDIDATE_20261117.md)保留为历史记录。
 
 ## 实验与评测
 

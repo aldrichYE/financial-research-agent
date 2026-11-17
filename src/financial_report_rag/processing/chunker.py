@@ -119,6 +119,23 @@ def _is_mineru_page(page: dict) -> bool:
     return (page.get("metadata") or {}).get("parser") == "mineru"
 
 
+def _split_page_prose(page: dict, text: str, chunk_size: int, overlap: int) -> list[str]:
+    if not _is_mineru_page(page):
+        return split_text(text, chunk_size, overlap)
+    text = normalize_whitespace(text)
+    if not text:
+        return []
+
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+    return RecursiveCharacterTextSplitter(
+        separators=["\n\n", "\n", "。", "！", "？", "；", "，", " ", ""],
+        keep_separator="end",
+        chunk_size=chunk_size,
+        chunk_overlap=overlap,
+    ).split_text(text)
+
+
 def _chunk_sections(page: dict, chunk_size: int, overlap: int) -> list[dict]:
     """优先基于版面 section 生成正文 chunk。"""
     chunks: list[dict] = []
@@ -127,7 +144,7 @@ def _chunk_sections(page: dict, chunk_size: int, overlap: int) -> list[dict]:
         section_text = normalize_whitespace(section.get("text", ""))
         if not section_text:
             continue
-        pieces = split_text(section_text, chunk_size, overlap)
+        pieces = _split_page_prose(page, section_text, chunk_size, overlap)
         for piece_index, text in enumerate(pieces, start=1):
             section_id = section.get("section_id") or f"{page['doc_id']}-p{page['page']:03d}-s{len(chunks) + 1:03d}"
             chunk_id = f"{section_id}-c{piece_index:03d}"
@@ -151,30 +168,49 @@ def _chunk_sections(page: dict, chunk_size: int, overlap: int) -> list[dict]:
 def _chunk_page_text_fallback(page: dict, chunk_size: int, overlap: int) -> list[dict]:
     """当没有 section 时回退到整页文本切块。"""
     chunks: list[dict] = []
-    for idx, text in enumerate(split_text(page.get("text", ""), chunk_size, overlap), start=1):
+    pieces = _split_page_prose(page, page.get("text", ""), chunk_size, overlap)
+    for idx, text in enumerate(pieces, start=1):
         chunk_id = f"{page['doc_id']}-p{page['page']:03d}-c{idx:03d}"
         chunks.append(_base_chunk(page, chunk_id, text, "text", False))
     return chunks
 
 
-def _split_oversized_row(table_text: str, chunk_size: int, prefix: str = "") -> list[str]:
-    """Split a very long prose table part at sentence boundaries.
+def _split_mineru_table(table: dict, chunk_size: int) -> list[dict]:
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-    Numeric rows are kept intact; only a body with a long prose run (for
-    example a research-project description) is split, and the caption/header
-    prefix is repeated on every piece.
-    """
-    if len(table_text) <= chunk_size * 2:
-        return [table_text]
-    body = table_text[len(prefix):].lstrip("\n") if prefix and table_text.startswith(prefix) else table_text
-    cjk_chars = len(re.findall(r"[\u4e00-\u9fff]", body))
-    if len(body) <= chunk_size or cjk_chars < 200:
-        return [table_text]
-    pieces = split_text(body, chunk_size, 0)
-    if len(pieces) <= 1:
-        return [table_text]
-    head = prefix.rstrip("\n")
-    return [(head + "\n" + piece).strip() if head else piece for piece in pieces]
+    rows = table.get("protected_rows") or []
+    caption = normalize_whitespace(table.get("caption", ""))
+    headers = [normalize_whitespace(row["text"]) for row in rows if row.get("is_header")]
+    prefix = "\n".join(filter(None, [caption, *headers]))
+    data = []
+    for row in rows:
+        if not row.get("is_header"):
+            text = normalize_whitespace(" ".join(row["text"].splitlines()))
+            if text:
+                data.append((row["row"], text))
+    if not data:
+        text = prefix or normalize_whitespace(table.get("text", ""))
+        return [{"text": text, "row_start": None, "row_end": None, "row_count": 0}] if text else []
+
+    splitter = RecursiveCharacterTextSplitter(
+        separators=["\n"], keep_separator=False, chunk_overlap=0,
+        chunk_size=max(1, chunk_size - len(prefix) - bool(prefix)),
+    )
+    parts = []
+    start = 0
+    for body in splitter.split_text("\n".join(text for _, text in data)):
+        # A row is atomic. With no smaller separator, an oversized row is
+        # returned intact. Zero overlap lets fragments map to source rows in order.
+        row_count = body.count("\n") + 1
+        end = start + row_count
+        parts.append({
+            "text": f"{prefix}\n{body}" if prefix else body,
+            "row_start": data[start][0],
+            "row_end": data[end - 1][0],
+            "row_count": row_count,
+        })
+        start = end
+    return parts
 
 
 def _chunk_tables(page: dict, chunk_size: int) -> list[dict]:
@@ -185,57 +221,51 @@ def _chunk_tables(page: dict, chunk_size: int) -> list[dict]:
         if is_mineru and index_review_reasons(table):
             continue
         table_id = table.get("table_id") or f"{page['doc_id']}-p{page['page']:03d}-t{table_index:03d}"
-        table_chunk_size = max(200, int(chunk_size * 0.75)) if is_mineru else chunk_size
-        protected_parts = split_protected_table_rows(table, table_chunk_size, include_prefix=is_mineru)
+        protected_parts = (_split_mineru_table(table, chunk_size) if is_mineru else
+                           split_protected_table_rows(table, chunk_size))
         for part_index, part in enumerate(protected_parts, start=1):
             table_text = normalize_whitespace(part.get("text", ""))
             if not table_text:
                 continue
-            pieces = (_split_oversized_row(table_text, table_chunk_size, prefix=part.get("prefix", ""))
-                      if is_mineru else [table_text])
             pages = table_fragment_pages(table, part.get("row_start"), part.get("row_end")) if is_mineru else None
-            for split_index, piece in enumerate(pieces, start=1):
-                chunk_id = table_id if len(protected_parts) == 1 else f"{table_id}-part{part_index:03d}"
-                if len(pieces) > 1:
-                    chunk_id += f"-split{split_index:02d}"
-                chunk = _base_chunk(page, chunk_id, piece, "table", True,
-                                    pages=pages)
-                if is_mineru:
-                    chunk["evidence_text"] = piece
-                chunk["table"] = {
-                    "table_id": table_id,
-                    "parent_table_id": table_id,
-                    "part_index": part_index,
-                    "part_count": len(protected_parts),
-                    **({
-                        "row_split": len(pieces) > 1,
-                        "row_split_index": split_index,
-                        "row_split_count": len(pieces),
-                    } if is_mineru else {}),
-                    "rows": table.get("rows"),
-                    "columns": table.get("columns"),
-                    "row_start": part.get("row_start"),
-                    "row_end": part.get("row_end"),
-                    "row_count": part.get("row_count"),
-                    "bbox": table.get("bbox"),
-                    "caption": table.get("caption", ""),
-                    **({
-                        "unit": table.get("unit", ""),
-                        "header_rows": table.get("header_rows"),
-                        "header_confidence": table.get("header_confidence", ""),
-                        "review_reasons": table.get("review_reasons", []),
-                    } if is_mineru else {}),
-                    "html": table.get("html", ""),
-                    "source": table.get("source", ""),
-                    "cells": table.get("cells", []),
-                    "protected_rows": table.get("protected_rows", []),
-                    **({
-                        "pages": chunk["pages"],
-                        "provenance": table.get("provenance", {}),
-                    } if is_mineru else {}),
-                    "table_protection": "row_boundary",
-                }
-                chunks.append(chunk)
+            chunk_id = table_id if len(protected_parts) == 1 else f"{table_id}-part{part_index:03d}"
+            chunk = _base_chunk(page, chunk_id, table_text, "table", True, pages=pages)
+            if is_mineru:
+                chunk["evidence_text"] = table_text
+            chunk["table"] = {
+                "table_id": table_id,
+                "parent_table_id": table_id,
+                "part_index": part_index,
+                "part_count": len(protected_parts),
+                **({
+                    "row_split": False,
+                    "row_split_index": 1,
+                    "row_split_count": 1,
+                } if is_mineru else {}),
+                "rows": table.get("rows"),
+                "columns": table.get("columns"),
+                "row_start": part.get("row_start"),
+                "row_end": part.get("row_end"),
+                "row_count": part.get("row_count"),
+                "bbox": table.get("bbox"),
+                "caption": table.get("caption", ""),
+                **({
+                    "unit": table.get("unit", ""),
+                    "header_rows": table.get("header_rows"),
+                    "header_confidence": table.get("header_confidence", ""),
+                    "review_reasons": table.get("review_reasons", []),
+                } if is_mineru else {}),
+                "html": table.get("html", ""),
+                "source": table.get("source", ""),
+                "cells": table.get("cells", []),
+                "protected_rows": table.get("protected_rows", []),
+                **({
+                    "pages": chunk["pages"],
+                    "provenance": table.get("provenance", {}),
+                } if is_mineru else {}),
+                "table_protection": "row_boundary",
+            }
+            chunks.append(chunk)
     return chunks
 
 

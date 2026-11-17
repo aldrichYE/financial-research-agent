@@ -63,6 +63,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--native-python", default=sys.executable)
     parser.add_argument("--include-native-prose", action="store_true")
     parser.add_argument("--mineru-chunks", type=Path, help="严格模式解析的 MinerU JSONL，作为现有正式索引的表格增量。")
+    parser.add_argument("--register-pdf", action="append", default=None, metavar="DOC_ID=PDF",
+                        help="为已有 base chunk 的其他公司年报登记 PDF 身份和页面几何；只与 --mineru-chunks 同用。")
     parser.add_argument("--reuse-index", type=Path)
     parser.add_argument("--embedding-endpoint")
     parser.add_argument("--query-instruction", default=None)
@@ -77,6 +79,8 @@ def parse_args() -> argparse.Namespace:
                 or args.include_source or args.use_fp16 or args.batch_size < 1):
             parser.error("--mineru-chunks requires full normalized flat/IP, jieba and a positive batch size")
         return args
+    if args.register_pdf:
+        parser.error("--register-pdf requires --mineru-chunks")
     args.chunks = "data/processed/chunks/chunks_boundary.jsonl" if args.chunks is None else args.chunks
     args.output_dir = DEFAULT_OUTPUT_DIR if args.output_dir is None else args.output_dir
     args.model = "models/bge-large-zh-v1.5" if args.model is None else args.model
@@ -273,9 +277,13 @@ def build_mineru_candidate(args: argparse.Namespace) -> None:
     registry_paths.extend(record[key] for record in registry["documents"] for key in ("pdf_path", "json_path"))
     copy_registry = all(Path(path).is_absolute() for path in registry_paths)
     chunk_path = resolve_path(args.mineru_chunks).resolve()
-    additions, ignored_prose = mineru_table_additions(read_jsonl(chunk_path), base_chunks, registry, registry_path.parent)
+    mineru_chunks = list(read_jsonl(chunk_path))
+    source_registry, registered = build_mineru_source_registry(args.register_pdf, mineru_chunks, base_chunks)
+    additions, ignored_prose = mineru_table_additions(
+        mineru_chunks, base_chunks, registry, registry_path.parent, source_registry)
     chunks = base_chunks + additions
     validate_chunks(chunks)
+    source_registry_path = output / "mineru_source_registry.json" if source_registry is not None else None
     receipt = {
         "strategy": "mineru_tables_additive",
         "base_index": str(baseline),
@@ -288,12 +296,18 @@ def build_mineru_candidate(args: argparse.Namespace) -> None:
         "ignored_prose_chunks": ignored_prose,
         "output_dir": str(output),
         "dry_run": args.dry_run,
+        "registered_documents": registered,
+        "mineru_source_registry": str(source_registry_path) if source_registry_path else None,
     }
     if args.dry_run:
         print(json.dumps(receipt, ensure_ascii=False, indent=2))
         return
 
     output.mkdir(parents=True, exist_ok=False)
+    if source_registry is not None:
+        source_registry_path = output / "mineru_source_registry.json"
+        source_registry_path.write_text(
+            json.dumps(source_registry, ensure_ascii=False, indent=2), encoding="utf-8")
     evidence = registry_path
     if copy_registry:
         evidence = output / "evidence_manifest.json"
@@ -313,19 +327,69 @@ def build_mineru_candidate(args: argparse.Namespace) -> None:
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
+def build_mineru_source_registry(specs, mineru_chunks, base_chunks):
+    """Register MinerU-only source PDFs in a separate, auditable registry.
+
+    The native evidence registry is left byte-identical so the candidate keeps
+    the baseline's registered facts and the formal comparison identity.
+    """
+    if not specs:
+        return None, []
+    from financial_report_rag.parsing.mineru_source import append_source, new_source_registry
+    from financial_report_rag.retrieval.index_builder import file_hash
+
+    base_sources = {(chunk["doc_id"], chunk.get("source")) for chunk in base_chunks}
+    registry = new_source_registry()
+    records = []
+    for spec in specs:
+        doc_id, separator, pdf_text = spec.partition("=")
+        if not separator or not doc_id or not pdf_text:
+            raise ValueError(f"--register-pdf expects DOC_ID=PDF, got {spec}")
+        pdf = Path(pdf_text).expanduser().resolve()
+        source = next((source for owner, source in base_sources if owner == doc_id), None)
+        if not source or resolve_path(source).resolve() != pdf:
+            raise ValueError(f"{doc_id} PDF must equal the corpus source registered in the reuse index")
+        doc_chunks = [chunk for chunk in mineru_chunks if chunk["doc_id"] == doc_id]
+        if not doc_chunks:
+            raise ValueError(f"{doc_id} has no MinerU chunks to register")
+        metadata = doc_chunks[0].get("metadata") or {}
+        middle = Path(metadata.get("mineru_middle_json") or "")
+        if not middle.is_file() or file_hash(middle) != metadata.get("mineru_sha256"):
+            raise ValueError(f"{doc_id} MinerU middle JSON is missing or changed")
+        registry = append_source(
+            registry, doc_id=doc_id, pdf_path=pdf, middle_json=middle,
+            source_manifest=metadata.get("mineru_source_manifest"),
+            company=str(metadata.get("company") or ""),
+            split=str(metadata.get("proposed_split") or ""),
+            report_year=metadata.get("report_year"),
+            document_version=str(metadata.get("mineru_version") or ""),
+        )
+        records.append({"doc_id": doc_id, "pdf": str(pdf),
+                        "pdf_sha256": file_hash(pdf), "middle_json": str(middle)})
+    return registry, records
+
+
 def mineru_table_additions(input_chunks: Iterable[dict], base_chunks: list[dict], registry: dict,
-                           registry_directory: Path) -> tuple[list[dict], int]:
+                           registry_directory: Path, source_registry: dict | None = None) -> tuple[list[dict], int]:
+    from financial_report_rag.parsing.mineru_source import (
+        MineruSourceError, load_manifest, require_local_parse_receipt, verify_manifest,
+    )
     from financial_report_rag.retrieval.evidence import is_native_evidence
     from financial_report_rag.retrieval.index_builder import file_hash
 
     base_sources = {(chunk["doc_id"], chunk.get("source")) for chunk in base_chunks}
     records = {document["doc_id"]: document for document in registry["documents"]}
+    for document in (source_registry or {}).get("documents", []):
+        records.setdefault(document["doc_id"], document)
     checked_pdfs = set()
+    provenance_by_path = {}
     additions, ignored_prose = [], 0
     for chunk in input_chunks:
         metadata = chunk.get("metadata") or {}
         if metadata.get("parser") != "mineru":
             raise ValueError("--mineru-chunks expects output from parse_mineru.py")
+        if metadata.get("mineru_schema") != "mineru4":
+            raise ValueError("--mineru-chunks requires MinerU 4.x output; reparse the original PDF")
         if is_native_evidence(chunk):
             raise ValueError("MinerU candidate table evidence cannot carry synthesized facts")
         if chunk.get("chunk_type") != "table":
@@ -350,6 +414,23 @@ def mineru_table_additions(input_chunks: Iterable[dict], base_chunks: list[dict]
         pages = chunk.get("pages") or []
         if not pages or any(type(page) is not int or str(page) not in record["page_coordinates"] for page in pages):
             raise ValueError(f"MinerU table {chunk['chunk_id']} refers to an unregistered physical page")
+        manifest_path = metadata.get("mineru_source_manifest")
+        if not manifest_path:
+            raise ValueError(f"MinerU table {chunk['chunk_id']} lacks a local source manifest")
+        if manifest_path not in provenance_by_path:
+            try:
+                provenance = load_manifest(manifest_path)
+                require_local_parse_receipt(provenance)
+                provenance_by_path[manifest_path] = verify_manifest(provenance)
+            except (OSError, ValueError, MineruSourceError) as exc:
+                raise ValueError(f"Invalid MinerU source manifest: {exc}") from exc
+        provenance = provenance_by_path[manifest_path]
+        if (provenance["manifest_sha256"] != metadata.get("mineru_source_manifest_sha256")
+                or provenance["middle_json_sha256"] != metadata.get("mineru_sha256")
+                or provenance["parent_sha256"] != record["pdf_sha256"]
+                or Path(provenance["parent_pdf"]).resolve() != registered_pdf
+                or not set(pages).issubset(provenance["pages"])):
+            raise ValueError(f"MinerU table {chunk['chunk_id']} differs from its local source manifest")
         if doc_id not in checked_pdfs:
             if file_hash(registered_pdf) != record["pdf_sha256"]:
                 raise ValueError(f"MinerU source PDF does not match the reuse index: {source}")

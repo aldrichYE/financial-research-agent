@@ -2,6 +2,7 @@ faiss-cpu
 fastapi
 flagembedding
 jieba
+langchain-text-splitters>=1,<2
 numpy
 openai
 pandas

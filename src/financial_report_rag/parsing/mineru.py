@@ -21,6 +21,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 from ..utils import normalize_whitespace
+from . import mineru4
 
 NUMERIC_RE = re.compile(r"^[+\-−]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?$")
 UNIT_RE = re.compile(r"单位\s*[:：]\s*([^\s，。；;、]+)")
@@ -31,6 +32,7 @@ AMOUNT_RE = re.compile(
     r"|(?:\d+(?:\.\d+)?)\s*(?:亿|万)(?:元)?"
 )
 MONEY_UNIT_RE = re.compile(r"(?:人民币)?(?:千|万|百万|亿)?(?:元|美元|港元|欧元)")
+UNIT_LABEL_RE = re.compile(r"[（(]\s*([^（）()\s]{0,10}元)\s*[）)]")
 
 HEADER_KEYWORDS = (
     "项目", "金额", "占比", "比重", "年度", "同比", "增减", "本期", "上期",
@@ -367,19 +369,33 @@ def index_review_reasons(table: dict) -> list[str]:
     )
     if is_amount:
         anchor = provenance.get("unit_source") or {}
+        header_source = provenance.get("header_source") or {}
+        allowed = {provenance.get("page")}
+        if header_source.get("page"):
+            allowed.add(header_source["page"])
         if (not _money_unit(table.get("unit", "")) or anchor.get("unit") != table["unit"]
-                or anchor.get("page") != provenance.get("page")):
+                or anchor.get("page") not in allowed):
             return ["unverified_amount_unit"]
     return []
 
 
 def table_fragment_pages(table: dict, first_row: int | None, last_row: int | None) -> list[int]:
-    """A fragment repeats the first-page header/unit and includes only its own data rows."""
+    """A fragment repeats the borrowed header/unit and includes only its own data rows.
+
+    A continuation fragment inherits its header from the previous physical page, so
+    every fragment of it cites that page as well as its own.
+    """
     provenance = table.get("provenance") or {}
     row_pages = provenance.get("row_physical_pages") or {}
-    if not row_pages or first_row is None or last_row is None:
-        return table.get("pages") or []
-    return sorted({provenance["page"], *(page for row, page in row_pages.items() if first_row <= int(row) <= last_row)})
+    header_source = provenance.get("header_source") or {}
+    if row_pages and first_row is not None and last_row is not None:
+        pages = {page for row, page in row_pages.items() if first_row <= int(row) <= last_row}
+        pages.add(provenance["page"])
+    else:
+        pages = set(table.get("pages") or [])
+    if header_source.get("page"):
+        pages.add(header_source["page"])
+    return sorted(pages)
 
 
 def _validate_indexable_table(chunk: dict) -> None:
@@ -460,6 +476,11 @@ class MineruDocument:
     effort: str
     pdf_info: list[dict]
     page_count: int
+    schema: str = "mineru3"
+    schema_version: str = ""
+    tier: str = ""
+    parse_mode: str = ""
+    pages: list = field(default_factory=list)
 
     def info(self) -> dict:
         return {
@@ -469,13 +490,34 @@ class MineruDocument:
             "backend": self.backend,
             "effort": self.effort,
             "page_count": self.page_count,
+            "schema": self.schema,
+            "schema_version": self.schema_version,
+            "tier": self.tier,
+            "parse_mode": self.parse_mode,
         }
 
 
 def load_document(path: str | Path) -> MineruDocument:
+    """Load either the 3.x ``pdf_info`` schema or the 4.x ``docvortex.middle`` one."""
     path = Path(path)
     contents = path.read_bytes()
     raw = json.loads(contents.decode("utf-8"))
+    if mineru4.is_mineru4(raw):
+        document = mineru4.load_document(path)
+        return MineruDocument(
+            path=path,
+            sha256=document.sha256,
+            version=document.version,
+            backend="",
+            effort="",
+            pdf_info=[],
+            page_count=document.page_count,
+            schema="mineru4",
+            schema_version=document.schema_version,
+            tier=document.tier,
+            parse_mode=document.parse_mode,
+            pages=document.pages,
+        )
     pdf_info = raw.get("pdf_info")
     if not isinstance(pdf_info, list) or not pdf_info:
         raise ValueError("Not a MinerU middle.json: missing pdf_info")
@@ -490,12 +532,37 @@ def load_document(path: str | Path) -> MineruDocument:
     )
 
 
-def _preproc_index(pdf_info: list[dict]) -> tuple[dict[str, set[int]], list[tuple[int, set[tuple[str, ...]]]]]:
+def _iter_page_views(document: MineruDocument):
+    """Yield parsed pages with absolute boxes for both supported schemas."""
+    if document.schema == "mineru4":
+        yield from document.pages
+        return
+    for page_index, page in enumerate(document.pdf_info):
+        height = float((page.get("page_size") or [0, 0])[1] or 0)
+        blocks = []
+        for position, block in enumerate(page.get("para_blocks") or []):
+            if block.get("lines_deleted"):
+                continue
+            blocks.append(mineru4.BlockView(
+                type=str(block.get("type") or "text"),
+                index=int(block.get("index", position)),
+                position=position,
+                bbox=block.get("bbox"),
+                text=block_text(block),
+                table_htmls=[html for html in table_htmls(block) if html],
+                raw=block,
+            ))
+        yield mineru4.PageView(page_no=page_index + 1, width=0.0, height=height, blocks=blocks)
+
+
+def _preproc_index(pdf_info: list[dict], page_map: dict[int, int] | None = None
+                   ) -> tuple[dict[str, set[int]], list[tuple[int, set[tuple[str, ...]]]]]:
     """Line -> pages and page -> preprocessed table row signatures."""
     line_pages: dict[str, set[int]] = {}
     table_rows: list[tuple[int, set[tuple[str, ...]]]] = []
+    mapping = page_map or {}
     for page_index, page in enumerate(pdf_info):
-        page_no = page_index + 1
+        page_no = mapping.get(page_index + 1, page_index + 1)
         for block in page.get("preproc_blocks") or []:
             for line in _iter_lines(block):
                 content = "".join(
@@ -569,7 +636,12 @@ def _table_record(*, doc_id: str, page_no: int, block_index: int, table_index: i
                   html: str, grid: TableGrid, lead: str, unit: str,
                   bbox: list[float] | None, pages: list[int],
                   page_height: float, unit_source: dict | None = None,
-                  row_physical_pages: dict[str, int], ambiguous_row_pages: bool) -> tuple[dict, dict]:
+                  row_physical_pages: dict[str, int], ambiguous_row_pages: bool,
+                  header_source: dict | None = None, continues_prev: bool = False,
+                  footnotes: list[str] | None = None,
+                  extra_reasons: list[str] | None = None,
+                  block_declared_index: int | None = None,
+                  source_block_index: int | None = None) -> tuple[dict, dict]:
     headers = _column_headers(grid.grid, grid.header_rows)
     protected_rows: list[dict] = []
     for r, row in enumerate(grid.grid):
@@ -622,6 +694,11 @@ def _table_record(*, doc_id: str, page_no: int, block_index: int, table_index: i
         reasons.append("unverified_amount_unit")
     if ambiguous_row_pages:
         reasons.append("ambiguous_row_pages")
+    if header_source and header_source.get("page") not in pages:
+        reasons.append("continuation_header_page_missing")
+    for reason in extra_reasons or []:
+        if reason not in reasons:
+            reasons.append(reason)
     table_id = f"{doc_id}:p{page_no:03d}:t{block_index:02d}"
     if table_index:
         table_id += f"-{table_index}"
@@ -652,12 +729,16 @@ def _table_record(*, doc_id: str, page_no: int, block_index: int, table_index: i
         "provenance": {
             "parser": "mineru",
             "page": page_no,
-            "block_index": block_index,
+            "block_index": block_index if source_block_index is None else source_block_index,
+            "block_declared_index": block_declared_index,
             "table_index": table_index,
             "pages": pages,
             "row_physical_pages": row_physical_pages,
             "unit_source": unit_source,
             "amount_like_cells": amount_like_cells,
+            "continues_prev": continues_prev,
+            "header_source": header_source,
+            "footnotes": list(footnotes or []),
         },
     }
     review = {
@@ -671,56 +752,141 @@ def _table_record(*, doc_id: str, page_no: int, block_index: int, table_index: i
         "unit": unit,
         "unit_source": unit_source,
         "lead_in": lead,
+        "block_index": block_index if source_block_index is None else source_block_index,
+        "block_declared_index": block_declared_index,
+        "continues_prev": continues_prev,
+        "header_source": header_source,
         "reasons": reasons,
         "anomalies": anomalies,
     }
     return table, review
 
 
+def _with_borrowed_header(previous: TableGrid, current: TableGrid) -> TableGrid:
+    """Prepend the previous fragment's header rows so the continuation keeps column meaning."""
+    if previous.ncols != current.ncols:
+        raise ValueError("continuation column count differs from the previous table")
+    header_rows = previous.header_rows
+    cells: list[Cell] = []
+    for r in range(header_rows):
+        for c, cell in enumerate(previous.grid[r]):
+            if cell is None or cell.anchor != (r, c):
+                continue
+            cells.append(Cell(text=cell.text, row=r, col=c, rowspan=cell.rowspan,
+                              colspan=cell.colspan, is_header=True,
+                              anchor=(r, c), bbox=cell.bbox))
+    offset = header_rows
+    for cell in current.cells:
+        cells.append(Cell(text=cell.text, row=cell.row + offset, col=cell.col,
+                          rowspan=cell.rowspan, colspan=cell.colspan, is_header=False,
+                          anchor=(cell.row + offset, cell.col), bbox=cell.bbox))
+    needed = max((offset + current.row_count,
+                  max((cell.row + cell.rowspan for cell in cells), default=0)))
+    grid: list[list[Cell | None]] = [[None] * current.ncols for _ in range(needed)]
+    for cell in cells:
+        for dr in range(cell.rowspan):
+            for dc in range(cell.colspan):
+                row, col = cell.row + dr, cell.col + dc
+                if row < needed and col < current.ncols:
+                    grid[row][col] = cell
+    return TableGrid(cells=cells, grid=grid, ncols=current.ncols,
+                     header_rows=header_rows, header_confidence=previous.header_confidence,
+                     th_rows=set())
+
+
+def _money_units_in_cells(grid: TableGrid) -> set[str]:
+    """Collect explicit monetary units printed inside a table."""
+    units = set()
+    for cell in grid.cells:
+        text = cell.text or ""
+        for pattern in (UNIT_LABEL_RE, UNIT_RE):
+            for match in pattern.finditer(text):
+                value = match.group(1)
+                if MONEY_UNIT_RE.fullmatch(value):
+                    units.add("单位：" + value.removeprefix("人民币"))
+    return units
+
+
 def build_pages(document: MineruDocument | str | Path, *, doc_id: str,
                 source: str = "", pages: list[int] | None = None,
-                metadata: dict | None = None, source_pdf: str | Path | None = None) -> tuple[list[dict], list[dict]]:
-    """Convert a MinerU document into ``pages.jsonl`` records and table reviews."""
+                metadata: dict | None = None, source_pdf: str | Path | None = None,
+                page_map: dict[int, int] | None = None,
+                source_manifest: dict | None = None) -> tuple[list[dict], list[dict]]:
+    """Convert a MinerU document into ``pages.jsonl`` records and table reviews.
+
+    ``pages`` and ``page_map`` use the source PDF's 1-based physical pages.  A
+    partial parse must pass an explicit ``page_map`` (parsed page -> physical
+    page); without it the parsed pages keep their in-file numbering.
+    """
     if not isinstance(document, MineruDocument):
         document = load_document(document)
-    pdf_info = document.pdf_info
+    if source_manifest is not None:
+        page_map = {int(key): int(value) for key, value in source_manifest["page_map"].items()}
+    mapping = {int(key): int(value) for key, value in (page_map or {}).items()}
+    parsed_numbers = list(range(1, document.page_count + 1))
+    if document.schema == "mineru4" and page_map is not None:
+        physical_pages = [mapping[key] for key in sorted(mapping)]
+        if (set(mapping) != set(parsed_numbers) or min(physical_pages, default=0) < 1
+                or physical_pages != sorted(set(physical_pages))):
+            raise ValueError("MinerU 4.x page map must bind each parsed page to an ordered, unique physical page")
+    physical_numbers = [mapping.get(number, number) for number in parsed_numbers]
     wanted = {int(page) for page in pages} if pages else None
-    pdf_units = _pdf_unit_labels(source_pdf, sorted(wanted) if wanted else list(range(1, len(pdf_info) + 1))) if source_pdf else {}
-    line_pages, preproc_tables = _preproc_index(pdf_info)
+    pdf_units = _pdf_unit_labels(source_pdf, physical_numbers) if source_pdf else {}
+    if document.schema == "mineru4":
+        line_pages: dict[str, set[int]] = {}
+        preproc_tables: list[tuple[int, set[tuple[str, ...]]]] = []
+    else:
+        line_pages, preproc_tables = _preproc_index(document.pdf_info, mapping)
+
     doc_metadata = {
         "parser": "mineru",
         "mineru_version": document.version,
         "mineru_backend": document.backend,
         "mineru_effort": document.effort,
         "mineru_sha256": document.sha256,
+        "mineru_middle_json": str(document.path),
         "mineru_page_count": document.page_count,
+        "mineru_schema": document.schema,
+        "mineru_schema_version": document.schema_version,
+        "mineru_tier": document.tier,
+        "mineru_parse_mode": document.parse_mode,
     }
+    if source_manifest is not None:
+        doc_metadata.update({
+            "mineru_pdf_sha256": source_manifest["parent_sha256"],
+            "mineru_parent_pdf": source_manifest["parent_pdf"],
+            "mineru_sub_pdf": source_manifest["sub_pdf"],
+            "mineru_sub_pdf_sha256": source_manifest["sub_sha256"],
+            "mineru_page_map": {str(key): value for key, value in source_manifest["page_map"].items()},
+            "mineru_pages_covered": list(source_manifest["pages"]),
+            "mineru_source_manifest": source_manifest.get("path"),
+            "mineru_source_manifest_sha256": source_manifest.get("manifest_sha256"),
+        })
     if metadata:
         doc_metadata.update(metadata)
 
     records: list[dict] = []
     reviews: list[dict] = []
     seen_table_rows: set[tuple[str, ...]] = set()
+    last_table: dict | None = None
 
-    for page_index, page in enumerate(pdf_info):
-        page_no = page_index + 1
+    for view in _iter_page_views(document):
+        page_no = mapping.get(view.page_no, view.page_no)
         if wanted is not None and page_no not in wanted:
             continue
-        page_height = float((page.get("page_size") or [0, 0])[1] or 0)
-        blocks = page.get("para_blocks") or []
+        page_height = float(view.height or 0)
+        blocks = view.blocks
         sections: list[dict] = []
         tables: list[dict] = []
 
         for block_index, block in enumerate(blocks):
-            if block.get("lines_deleted"):
-                continue
-            block_type = block.get("type") or "text"
+            block_type = block.type or "text"
             if block_type in {"image", "figure"}:
                 continue
             if block_type == "table":
-                htmls = [html for html in table_htmls(block) if html]
-                own_texts = [block_text(block)] if block_text(block) else []
-                unit_context: list[tuple[int, str]] = [(0, text) for text in own_texts]
+                htmls = [html for html in block.table_htmls if html]
+                own_texts = [block.text] if block.text else []
+                unit_texts = list(own_texts)
                 lead_context: list[tuple[int, str]] = [(0, text) for text in own_texts]
                 distance = 0
                 for previous_index in range(block_index - 1, -1, -1):
@@ -728,22 +894,48 @@ def build_pages(document: MineruDocument | str | Path, *, doc_id: str,
                     if distance > 8:
                         break
                     candidate = blocks[previous_index]
-                    text = block_text(candidate)
-                    if not text:
+                    if not candidate.text:
                         continue
-                    unit_context.append((distance, text))
-                    if candidate.get("type") != "table":
-                        lead_context.append((distance, text))
-                # Unit tokens are page-local here.  A merged cross-page table
-                # carries its first-page unit on the same page; borrowing a
-                # previous page's unit would attach the wrong table's unit.
-                unit_source = _nearby_unit(pdf_units.get(page_no), block.get("bbox"), page_height)
-                unit = unit_source["unit"] if unit_source else _unit_from_texts([text for _, text in unit_context])
+                    unit_texts.append(candidate.text)
+                    if candidate.type != "table":
+                        lead_context.append((distance, candidate.text))
                 lead = _pick_lead(sorted(lead_context))
                 for table_index, html in enumerate(htmls):
                     grid = parse_table_html(html)
                     if not grid:
                         continue
+                    unit_source = _nearby_unit(pdf_units.get(page_no), block.bbox, page_height)
+                    unit = unit_source["unit"] if unit_source else _unit_from_texts(unit_texts)
+                    header_source = None
+                    extra_reasons: list[str] = []
+                    if document.schema == "mineru4":
+                        units = _money_units_in_cells(grid)
+                        if unit_source and _money_unit(unit):
+                            units.add(unit.replace("人民币", ""))
+                        if len(units) > 1:
+                            extra_reasons.append("conflicting_amount_units")
+                        elif not _money_unit(unit) and units:
+                            unit = next(iter(units))
+                            unit_source = {"unit": unit, "page": page_no, "bbox": None,
+                                           "method": "cell_label"}
+                    if block.continues_prev:
+                        if (last_table is not None and last_table["page"] == page_no - 1
+                                and last_table["grid"].ncols == grid.ncols
+                                and last_table["grid"].header_rows > 0
+                                and not last_table["conflicting_units"]):
+                            grid = _with_borrowed_header(last_table["grid"], grid)
+                            header_source = last_table["header_source"] or {
+                                "table_id": last_table["table_id"], "page": last_table["page"],
+                                "header_rows": last_table["grid"].header_rows,
+                            }
+                            previous_unit = last_table["unit"]
+                            if _money_unit(previous_unit):
+                                if unit_source and unit.replace("人民币", "") != previous_unit.replace("人民币", ""):
+                                    extra_reasons.append("conflicting_amount_units")
+                                elif not unit_source:
+                                    unit, unit_source = previous_unit, last_table["unit_source"]
+                        else:
+                            extra_reasons.append("orphan_continuation")
                     row_signatures = {
                         signature
                         for row in grid.grid[grid.header_rows:]
@@ -753,40 +945,58 @@ def build_pages(document: MineruDocument | str | Path, *, doc_id: str,
                     if row_signatures and row_signatures <= seen_table_rows:
                         continue
                     seen_table_rows |= row_signatures
-                    row_physical_pages, ambiguous_row_pages = _table_row_pages(page_no, grid, preproc_tables)
-                    table_pages = sorted({page_no, *row_physical_pages.values()})
+                    if document.schema == "mineru4":
+                        row_physical_pages = {str(row): page_no
+                                              for row in range(grid.header_rows, grid.row_count)}
+                        ambiguous_row_pages = False
+                    else:
+                        row_physical_pages, ambiguous_row_pages = _table_row_pages(page_no, grid, preproc_tables)
+                    table_pages = sorted({page_no, *row_physical_pages.values(),
+                                          *([header_source["page"]] if header_source else [])})
                     table, review = _table_record(
-                        doc_id=doc_id, page_no=page_no, block_index=block_index,
+                        doc_id=doc_id, page_no=page_no,
+                        block_index=block_index if document.schema == "mineru4" else block.position,
                         table_index=table_index, html=html, grid=grid, lead=lead,
-                        unit=unit, bbox=block.get("bbox"), pages=table_pages,
+                        unit=unit, bbox=block.bbox, pages=table_pages,
                         page_height=page_height, unit_source=unit_source,
-                        row_physical_pages=row_physical_pages, ambiguous_row_pages=ambiguous_row_pages,
+                        row_physical_pages=row_physical_pages,
+                        ambiguous_row_pages=ambiguous_row_pages,
+                        header_source=header_source,
+                        continues_prev=block.continues_prev,
+                        footnotes=block.footnotes,
+                        extra_reasons=extra_reasons,
+                        block_declared_index=block.index, source_block_index=block.position,
                     )
                     tables.append(table)
                     reviews.append(review)
+                    last_table = {"grid": grid, "page": page_no, "table_id": table["table_id"],
+                                  "unit": unit, "unit_source": unit_source, "header_source": header_source,
+                                  "conflicting_units": "conflicting_amount_units" in extra_reasons}
                 continue
 
-            text = block_text(block)
+            text = block.text
             if not text:
                 continue
             section_pages = {page_no}
-            for line in _iter_lines(block):
-                for span in line.get("spans") or []:
-                    if not span.get("cross_page"):
-                        continue
-                    content = normalize_whitespace(span.get("content") or "").strip()
-                    section_pages |= line_pages.get(content, set())
-                    if not content:
-                        section_pages.add(page_no + 1)
+            if document.schema != "mineru4":
+                for line in _iter_lines(block.raw or {}):
+                    for span in line.get("spans") or []:
+                        if not span.get("cross_page"):
+                            continue
+                        content = normalize_whitespace(span.get("content") or "").strip()
+                        section_pages |= line_pages.get(content, set())
+                        if not content:
+                            section_pages.add(page_no + 1)
+            section_index = block_index if document.schema == "mineru4" else block.position
             section = {
-                "section_id": f"{doc_id}:p{page_no:03d}:b{block_index:02d}",
+                "section_id": f"{doc_id}:p{page_no:03d}:b{section_index:02d}",
                 "page": page_no,
                 "pages": sorted(section_pages),
                 "text": text,
                 "layout_type": block_type if block_type in {"title", "text"} else "text",
-                "layoutno": str(block.get("index", block_index)),
+                "layoutno": str(block.index),
                 "col_id": 0,
-                "bbox": block.get("bbox"),
+                "bbox": block.bbox,
                 "box_ids": [],
             }
             sections.append(section)
@@ -805,6 +1015,7 @@ def build_pages(document: MineruDocument | str | Path, *, doc_id: str,
                 "version": document.version,
                 "backend": document.backend,
                 "page_count": document.page_count,
+                "schema": document.schema,
             },
         })
     return records, reviews
@@ -812,8 +1023,10 @@ def build_pages(document: MineruDocument | str | Path, *, doc_id: str,
 
 def manifest(*, document: MineruDocument, doc_id: str, source_pdf: str,
              pages: list[int] | None, records: list[dict],
-             reviews: list[dict], generated_at: str) -> dict:
-    return {
+             reviews: list[dict], generated_at: str,
+             page_map: dict[int, int] | None = None,
+             source_manifest: dict | None = None) -> dict:
+    payload = {
         "schema": "financial.mineru_ingestion.v1",
         "middle_json": str(document.path),
         "middle_json_sha256": document.sha256,
@@ -830,4 +1043,22 @@ def manifest(*, document: MineruDocument, doc_id: str, source_pdf: str,
         "review_count": sum(1 for review in reviews if review["reasons"]),
         "reviews": reviews,
         "generated_at": generated_at,
+        "parser_schema": document.schema,
+        "parser_schema_version": document.schema_version,
+        "tier": document.tier,
+        "parse_mode": document.parse_mode,
+        "page_map": {str(key): value for key, value in (page_map or {}).items()} or None,
+        "pages_covered": sorted({record["page"] for record in records}),
     }
+    if source_manifest is not None:
+        payload.update({
+            "source_manifest": source_manifest.get("path"),
+            "source_manifest_sha256": source_manifest.get("manifest_sha256"),
+            "parent_pdf": source_manifest["parent_pdf"],
+            "parent_pdf_sha256": source_manifest["parent_sha256"],
+            "parent_page_count": source_manifest["parent_page_count"],
+            "sub_pdf": source_manifest["sub_pdf"],
+            "sub_pdf_sha256": source_manifest["sub_sha256"],
+            "sub_page_count": source_manifest["sub_page_count"],
+        })
+    return payload

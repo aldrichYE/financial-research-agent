@@ -132,7 +132,20 @@ class MineruCandidateTests(unittest.TestCase):
         baseline.mkdir()
         output = directory / "candidate"
         pdf = directory / "report.pdf"
-        pdf.write_bytes(b"mock source fixture")
+        import pymupdf
+        from financial_report_rag.parsing.mineru_source import build_manifest, write_manifest
+        with pymupdf.open() as document:
+            document.new_page()
+            document.save(pdf)
+        middle = directory / "middle_json.json"
+        middle.write_text(json.dumps({
+            "schema": "docvortex.middle", "metadata": {"producer": {"version": "4.2.3"}},
+            "pages": [{"page_idx": 0, "blocks": []}],
+        }))
+        provenance = build_manifest(sub_pdf=pdf, parent_pdf=pdf, pages=[1], middle_json=middle)
+        provenance["local_parse"] = {"command": ["mineru-kit", "parse", str(pdf)],
+                                     "model_source": "local", "returncode": 0, "input_origin": "parent_pdf"}
+        receipt = write_manifest(directory / "source_manifest.json", provenance)
         pdf_hash = file_hash(pdf)
         registry = baseline / "evidence_manifest.json"
         registry.write_text(json.dumps({
@@ -147,7 +160,10 @@ class MineruCandidateTests(unittest.TestCase):
         base_model.config = config
         base_receipt = build_index(original, baseline, base_model, evidence_manifest=registry)
 
-        source_metadata = {"parser": "mineru", "mineru_pdf_sha256": pdf_hash}
+        source_metadata = {"parser": "mineru", "mineru_schema": "mineru4", "mineru_pdf_sha256": pdf_hash,
+                           "mineru_source_manifest": receipt["path"],
+                           "mineru_source_manifest_sha256": receipt["manifest_sha256"],
+                           "mineru_sha256": receipt["middle_json_sha256"]}
         prose = dict(original[0], chunk_id="mineru-text", chunk_type="text", metadata=source_metadata)
         addition = {"chunk_id": "doc:p001:t01", "doc_id": "doc", "source": str(pdf), "pages": [1],
                     "text": "归属类别 | 样本", "metadata": source_metadata, "chunk_type": "table", "has_table": True,
@@ -159,6 +175,21 @@ class MineruCandidateTests(unittest.TestCase):
         candidate_model = RecordingEmbedder()
         candidate_model.config = config
         with patch("financial_report_rag.retrieval.embeddings.FlagEmbeddingModel", return_value=candidate_model) as model:
+            write_jsonl(mineru_path, [dict(addition, metadata={**source_metadata, "mineru_schema": "mineru3"})])
+            with patch.object(sys, "argv", argv), self.assertRaisesRegex(ValueError, r"MinerU 4\.x"):
+                rebuild.main()
+            self.assertFalse(output.exists())
+            model.assert_not_called()
+
+            unattested = dict(addition, metadata={"parser": "mineru", "mineru_schema": "mineru4",
+                                                   "mineru_pdf_sha256": pdf_hash})
+            write_jsonl(mineru_path, [unattested])
+            with patch.object(sys, "argv", argv), self.assertRaisesRegex(ValueError, "source manifest"):
+                rebuild.main()
+            self.assertFalse(output.exists())
+            model.assert_not_called()
+
+            write_jsonl(mineru_path, [prose, addition])
             with patch.object(sys, "argv", [*argv, "--dry-run"]), redirect_stdout(StringIO()) as preview:
                 rebuild.main()
             self.assertEqual(json.loads(preview.getvalue())["ignored_prose_chunks"], 1)
