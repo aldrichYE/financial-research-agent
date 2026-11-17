@@ -238,6 +238,108 @@ def configure_context_for_index(index_dir: str | Path, config=None):
                    token_budget=config.token_budget if config.token_budget is not None else 4096)
 
 
+def assess_query_coverage(query: str, chunks: list[dict]) -> dict:
+    """Identify a provable *registered-report* coverage gap, not non-disclosure.
+
+    Only a single explicit company/year beyond every known report end is gated.
+    Publication dates, retrieval scores and document filenames are never period
+    evidence. Annual reports may contain quarterly/prior-year comparisons, so
+    absence of a quarterly document alone does not reject those questions.
+    Unknown/conflicting inventory remains unknown rather than becoming absent.
+    """
+    import re
+    from datetime import date
+
+    documents = {}
+    for chunk in chunks:
+        doc_id = chunk.get("doc_id")
+        if not doc_id:
+            continue
+        meta = chunk.get("metadata") or {}
+        company = chunk.get("company") or meta.get("company")
+        doc = documents.setdefault(str(doc_id), {"doc_id": str(doc_id), "companies": set(),
+                                                 "periods": set(), "aliases": set(), "sources": set()})
+        if company:
+            doc["companies"].add(str(company))
+            doc["aliases"].update((str(company), re.sub(r"(?:股份)?有限公司$", "", str(company))))
+        key = str(meta.get("company_key") or "")
+        if len(key) >= 3:
+            doc["aliases"].add(key)
+        period = chunk.get("report_period")
+        start = (period.get("start") if isinstance(period, dict) else None) or meta.get("report_period_start")
+        end = (period.get("end") if isinstance(period, dict) else None) or meta.get("report_period_end")
+        if start and end:
+            try:
+                first, last = date.fromisoformat(str(start)), date.fromisoformat(str(end))
+                if first <= last:
+                    doc["periods"].add((first.isoformat(), last.isoformat()))
+            except ValueError:
+                pass
+        if chunk.get("source"):
+            doc["sources"].add(str(chunk["source"]))
+    inventory = [{key: sorted(value) if isinstance(value, set) else value for key, value in doc.items()}
+                 for doc in documents.values()]
+    result = {"code": "coverage_not_assessed", "allow_context": True,
+              "scope": "registered_report_periods_not_full_metric_validation", "documents": inventory,
+              "requested_period": None, "matched_companies": [], "message": ""}
+    # A publication year or an amount/count that resembles a year is not a
+    # requested financial period. Future guidance may occur in an older report.
+    if re.search(r"预测|预计|计划|目标|指引|预算|展望", query):
+        return result
+    years = set()
+    for match in re.finditer(r"(?<!\d)(20\d{2})(?!\d)", query):
+        following = query[match.end():]
+        if not re.match(r"\s*(?:年|q\s*[1-4])", following, re.I):
+            continue
+        if re.match(r"\s*年?\s*(?:发布|披露|公告|报送|印发)", following):
+            continue
+        if re.search(r"(?:成立|上市|发布|披露|公告|报送)(?:于|在)?\s*$", query[:match.start()]):
+            continue
+        years.add(match.group(1))
+    if len(years) != 1:
+        return result
+
+    def identifies_company(alias):
+        # A short name prefix is not proof of a subsidiary's identity. Accept
+        # an explicit separator/year or ordinary possessive connective only.
+        for match in re.finditer(re.escape(alias), query, re.I):
+            tail = query[match.end():]
+            if not tail or not re.match(r"[A-Za-z\u4e00-\u9fff]", tail) or tail[0] in "的在于":
+                return True
+        return False
+
+    matching = {company for doc in inventory
+                if any(alias and identifies_company(alias) for alias in doc["aliases"])
+                for company in doc["companies"]}
+    result["matched_companies"] = sorted(matching)
+    if len(matching) != 1:
+        return result
+    company = next(iter(matching))
+    selected = [doc for doc in inventory if company in doc["companies"]]
+    if not selected or any(len(doc["periods"]) != 1 or len(doc["companies"]) != 1 for doc in selected):
+        result["code"] = "registered_period_unknown_or_conflicting"
+        return result
+    year = int(next(iter(years)))
+    quarter_match = re.search(r"(?:q\s*([1-4])(?!\d)|第?([一二三四1-4])季度|([一二三四])季报)", query, re.I)
+    quarter = None
+    if quarter_match:
+        marker = next(value for value in quarter_match.groups() if value)
+        quarter = int(marker) if marker.isdigit() else "一二三四".index(marker) + 1
+    start = date(year, (quarter - 1) * 3 + 1 if quarter else 1, 1).isoformat()
+    result["requested_period"] = {"year": year, "quarter": quarter, "start": start}
+    latest = max(doc["periods"][0][1] for doc in selected)
+    result.update(latest_registered_report_end=latest, matched_doc_ids=[doc["doc_id"] for doc in selected])
+    if start > latest:
+        label = f"{year}年第{quarter}季度" if quarter else f"{year}年"
+        result.update(code="outside_registered_report_periods", allow_context=False,
+                      message=f"根据当前索引无法确定：{company}已登记报告的期间最晚截至{latest}，"
+                              f"未覆盖所问的{label}。相邻年度或其他公司的片段不能作为该期间指标的证据。"
+                              "这是当前资料库的覆盖缺口，不能据此判断原报告是否披露。")
+    else:
+        result["code"] = "within_registered_time_range_not_metric_acceptance"
+    return result
+
+
 def _worker_main() -> None:
     request = json.load(sys.stdin)
     resolver = load_evidence_resolver(request["manifest_path"], in_process=True)

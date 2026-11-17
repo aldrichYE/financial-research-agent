@@ -7,25 +7,18 @@
 - 展示召回证据、来源文档、页码和 chunk id。
 - 支持下载本次引用到的原始 PDF。
 - 调用 OpenAI-compatible API 生成答案。
-- 默认使用 GPT API；也支持 dry-run 模式，只展示检索结果和 prompt，不调用 API。
+- 默认只检索证据并展示引用和 prompt。可在侧栏开启生成。
 
 ## 启动命令
 
-第一版 Demo 是信息面板式页面：
+从仓库根目录启动日常问答页面。
 
 ```bash
-cd <LOCAL_HOME>/Documents/Recommendation/project/ProjectSet/financial_research_assistant
-source .venv-brew/bin/activate
-streamlit run demo/app.py
+FINANCIAL_RAG_INDEX_DIR=/absolute/path/to/validated/index \
+  .venv/bin/python -m streamlit run demo/app.py
 ```
 
-第二版 Demo 是 GPT 风格聊天页面，支持检索阶段“思考中...”和流式回答：
-
-```bash
-cd <LOCAL_HOME>/Documents/Recommendation/project/ProjectSet/financial_research_assistant
-source .venv-brew/bin/activate
-streamlit run demo/app_chat.py
-```
+旧版 `demo/app_chat.py` 是待迁移的流式聊天原型，其旧检索调用与当前事实问答接口不兼容。当前启动入口为 `demo/app.py`。
 
 启动后浏览器会打开本地页面。如果没有自动打开，终端会显示类似：
 
@@ -56,19 +49,19 @@ export DEEPSEEK_API_KEY="你的 key"
 | GPT | `OPENAI_API_KEY` | `https://api.vveai.com/v1` | `gpt-5.4-mini` |
 | DeepSeek | `DEEPSEEK_API_KEY` | `https://api.deepseek.com` | `deepseek-chat` |
 
-默认情况下，页面不会勾选 dry-run。也就是说，只要终端里设置了 `OPENAI_API_KEY`，点击“开始问答”就会调用模型生成答案。
+要生成答案，取消勾选「只检索证据（不调用生成模型）」，然后点击「开始问答」。页面会读取所选供应商的环境变量。
 
 ## Dry-run 模式
 
-如果没有 API Key，或网络不稳定，可以勾选：
+页面默认选中下方选项，可以直接核对证据。
 
 ```text
-只检索，不调用 API
+只检索证据（不调用生成模型）
 ```
 
 此时 Demo 会完成：
 
-1. 加载 FAISS、BM25、embedding 和 reranker。
+1. 加载所选索引的 FAISS、BM25 和 embedding。比较与总结题按配置加载 reranker。
 2. 执行正式 routed retrieval。
 3. 展示进入 LLM 的证据块和完整 prompt。
 

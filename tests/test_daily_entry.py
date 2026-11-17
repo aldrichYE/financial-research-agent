@@ -102,6 +102,24 @@ class DailyAppTests(unittest.TestCase):
         from streamlit.testing.v1 import AppTest
         return AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=20)
 
+    def test_uncovered_period_is_not_presented_as_answer_evidence(self):
+        index, _ = fixture_index(marker="coverage-gap")
+        class KnownScope(FakeRoutedRetriever):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.metadata = [{"doc_id": "example-2025", "company": "示例股份有限公司",
+                                  "report_period": {"start": "2025-01-01", "end": "2025-12-31"}}]
+        with patch.dict(os.environ, {"FINANCIAL_RAG_INDEX_DIR": str(index)}), \
+             patch("financial_report_rag.retrieval.routed_retriever.RoutedRetriever", KnownScope):
+            app = self.app(index).run()
+            app.text_area[0].set_value("示例2026 Q1 营收多少")
+            app.button[-1].click().run()
+            self.assertEqual(len(app.exception), 0)
+            record = app.session_state["last_demo_result"]["run_record"]
+            self.assertEqual(record["context"], "")
+            self.assertFalse(record["coverage"]["allow_context"])
+            self.assertTrue(any("覆盖缺口" in item.value for item in app.warning))
+
     def test_explicit_index_fact_route_and_retrieval_only_default(self):
         index, _ = fixture_index()
         with patch.dict(os.environ, {"FINANCIAL_RAG_INDEX_DIR": str(index)}), \
@@ -157,7 +175,9 @@ class DailyAppTests(unittest.TestCase):
                 self.assertGreater(record["elapsed_seconds"], 0)
                 self.assertIn("0.00%", record["context"])
                 self.assertNotIn("secret-must-not-export", json.dumps(record))
-                self.assertEqual(set(record), {"index_identity", "query", "question_type", "context", "references", "token_count", "skipped", "embedding_usage", "elapsed_seconds"})
+                self.assertTrue({"index_identity", "query", "question_type", "context", "references", "token_count",
+                                 "skipped", "embedding_usage", "elapsed_seconds", "retrieval_trace", "context_trace",
+                                 "coverage", "runtime"} <= set(record))
 
     def test_compare_and_summary_keep_existing_generation_retriever(self):
         import sys
@@ -192,7 +212,7 @@ class DailyAppTests(unittest.TestCase):
             return config
         with patch.dict(os.environ, {"FINANCIAL_RAG_INDEX_DIR": str(index)}), \
              patch("financial_report_rag.retrieval.routed_retriever.RoutedRetriever", FakeRoutedRetriever), \
-             patch("financial_report_rag.retrieval.evidence.configure_context_for_index", configure):
+             patch("financial_report_rag.retrieval.query_service.configure_context_for_index", configure):
             app = self.app(index).run()
             app.button[-1].click().run()
             self.assertEqual(len(app.exception), 0)

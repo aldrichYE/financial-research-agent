@@ -31,6 +31,7 @@ from financial_report_rag.generation.prompt_builder import build_answer_messages
 from financial_report_rag.retrieval.evidence import configure_context_for_index  # noqa: E402
 from financial_report_rag.retrieval.index_identity import read_index_identity  # noqa: E402
 from financial_report_rag.retrieval.routed_retriever import RoutedRetriever, RoutedRetrieverConfig  # noqa: E402
+from financial_report_rag.retrieval.query_service import run_evidence_query, persist_query_record  # noqa: E402
 
 
 DEFAULT_MAX_TOKENS = 900
@@ -362,18 +363,30 @@ def render_contexts(formatted) -> None:
 
 def retrieval_run_record(result: dict) -> dict:
     """Export only retrieval evidence and per-query usage, without credentials."""
+    if result.get("query_record") is not None:
+        return {**result["query_record"],
+                "runtime": {"pid": os.getpid(), "entrypoint": str(Path(__file__).resolve()),
+                            "working_directory": str(Path.cwd())},
+                "trace_scope": "evidence_pipeline_before_optional_generation"}
     formatted = result["formatted"]
     return {"index_identity": result["index_identity"], "query": result["query"],
             "question_type": result["question_type"], "context": formatted.text,
             "references": formatted.references, "token_count": formatted.token_count,
             "skipped": formatted.skipped, "embedding_usage": result["embedding_usage"],
-            "elapsed_seconds": result["elapsed_seconds"]}
+            "elapsed_seconds": result["elapsed_seconds"],
+            "retrieval_trace": result.get("retrieval_trace", {}),
+            "context_trace": getattr(formatted, "trace", {}),
+            "runtime": {"pid": os.getpid(), "entrypoint": str(Path(__file__).resolve()),
+                        "working_directory": str(Path.cwd())}}
 
 
 def render_result(result: dict) -> None:
     """渲染一次问答结果。"""
     if result.get("index_identity"):
         render_index_identity(result["index_identity"])
+    coverage = result.get("coverage", {})
+    if coverage.get("allow_context") is False:
+        st.warning(coverage["message"])
     st.success(f"检索完成：策略 `{result['strategy']}`，进入上下文资料 {len(result['formatted'].contexts)} 条。")
     render_status_cards(
         [
@@ -412,7 +425,12 @@ def render_result(result: dict) -> None:
     record = result.get("run_record")
     if record is not None:
         with st.expander("本次检索运行记录（含用量与完整上下文）", expanded=False):
-            st.json(record)
+            # Full stage snapshots remain in the download/journal. Rendering
+            # hundreds of complete chunks as a JSON tree can stall Streamlit.
+            st.json({key: value for key, value in record.items()
+                     if key not in {"retrieval_trace", "context_trace"}})
+            if result.get("record_path"):
+                st.caption(f"本次完整证据流已保存：{result['record_path']}")
             st.download_button("下载本次检索记录", data=json.dumps(record, ensure_ascii=False, indent=2),
                                file_name="financial_rag_retrieval_record.json", mime="application/json")
 
@@ -506,37 +524,19 @@ def main() -> None:
         st.error(f"没有读取到环境变量 `{provider_config['api_key_env']}`。可以先勾选 dry-run，或在终端设置 API Key 后重启 Demo。")
         return
 
-    retrieval_started = time.perf_counter()
     with st.spinner("正在加载所选索引并检索证据..."):
         retriever = load_retriever(config, question_type)
-        embedder = getattr(retriever, "embedder", None)
-        request_start = len(getattr(embedder, "requests", []))
-        question = {
-            "question_id": "demo_001",
-            "question_type": question_type,
-            "query": query.strip(),
-        }
-        routed = retrieve_question(retriever, question)
-        native_index = identity["fact_chunk_count"] > 0
-        context_config = configure_context_for_index(retriever.index_dir,
-            ContextFormatConfig(max_contexts=8, max_chars_per_context=0 if native_index else 1800,
-                                max_total_chars=0 if native_index else 9000,
-                                token_budget=4096 if native_index else None))
-        formatted = format_contexts(
-            routed.results,
-            context_config,
-            query=question["query"],
-            question_type=routed.question_type,
-        )
-        messages = build_answer_messages(question["query"], routed.question_type, formatted.text)
-        requests = [dict(request) for request in getattr(embedder, "requests", [])[request_start:]]
-        prompt_tokens = (sum(request["prompt_eval_count"] for request in requests)
-                         if requests and all(isinstance(request.get("prompt_eval_count"), int) for request in requests) else None)
-        usage = {"requests": requests, "request_count": len(requests), "prompt_eval_count": prompt_tokens,
-                 "model_digest": getattr(embedder, "model_digest", "")}
-        retrieval_elapsed = time.perf_counter() - retrieval_started
+        execution = run_evidence_query(retriever, query, question_type,
+                                       index_identity=identity, retrieve=retrieve_question)
+        routed, formatted = execution["routed"], execution["formatted"]
+        messages = build_answer_messages(query.strip(), routed.question_type, formatted.text)
+        run_record = retrieval_run_record({"query_record": execution["record"]})
+        record_path = persist_query_record(run_record, os.environ.get(
+            "FINANCIAL_RAG_QUERY_LOG_DIR", str(ROOT / "data/processed/query_runs")))
 
-    if dry_run:
+    if not execution["coverage"]["allow_context"]:
+        answer = execution["coverage"]["message"]
+    elif dry_run:
         answer = "当前为 dry-run 模式，只展示检索证据和 prompt，未调用生成模型。"
     else:
         with st.spinner("正在调用生成模型..."):
@@ -557,11 +557,15 @@ def main() -> None:
         "question_type": routed.question_type,
         "strategy": routed.strategy,
         "index_identity": identity,
-        "query": question["query"],
-        "embedding_usage": usage,
-        "elapsed_seconds": retrieval_elapsed,
+        "query": query.strip(),
+        "embedding_usage": execution["record"]["embedding_usage"],
+        "retrieval_trace": getattr(routed, "trace", {}),
+        "elapsed_seconds": execution["record"]["elapsed_seconds"],
+        "coverage": execution["coverage"],
+        "query_record": execution["record"],
+        "record_path": str(record_path),
+        "run_record": run_record,
     }
-    result["run_record"] = retrieval_run_record(result)
     st.session_state["last_demo_result"] = result
     render_result(result)
 

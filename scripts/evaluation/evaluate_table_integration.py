@@ -9,14 +9,18 @@ No model or network request is permitted during this offline regression.
 from __future__ import annotations
 
 import argparse
+import ast
+import copy
 from contextlib import contextmanager
 from dataclasses import asdict
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import socket
 import sys
 import time
+from unittest.mock import patch
 
 import numpy as np
 
@@ -279,19 +283,19 @@ def offline_only():
         socket.socket.connect = original
 
 
-def summarize(records, variants=("B", "D2", "mainline"), baselines=("B", "D2")):
+def summarize(records, variants=("B", "D2", "mainline"), baselines=("B", "D2"), stages=STAGES):
     summaries = []
     for group in ("all", "development", "new_questions"):
         for variant in variants:
             selected = [r for r in records if r["variant"] == variant and (group == "all" or r["set"] == group)]
             summaries.append({"set": group, "variant": variant, "denominator": len(selected),
-                              **{k: sum(r[k] == "full" for r in selected) for k in STAGES}})
+                              **{k: sum(r[k] == "full" for r in selected) for k in stages}})
     changes = {}
     for baseline in baselines:
         older = {r["id"]: r for r in records if r["variant"] == baseline}
         current = [r for r in records if r["variant"] == "mainline"]
         changes[baseline] = {}
-        for metric in STAGES:
+        for metric in stages:
             grades = {"absent": 0, "partial": 1, "full": 2}
             changes[baseline][metric] = {kind: [r["id"] for r in current if
                 (grades[r[metric]] - grades[older[r["id"]][metric]] > 0 if kind == "improved" else
@@ -616,6 +620,258 @@ def evaluate_comparison(args, *, context_packers):
     return report
 
 
+DAILY_STAGES = ("index", "dense", "bm25", "union", "top5", "context4096")
+
+
+class CachedQueryEmbedder:
+    """Inject exact frozen vectors at the model boundary; never emulate search."""
+
+    def __init__(self, cache_root, params):
+        self.cache_root, self.params = Path(cache_root), params
+        self.model_digest = params["model_digest"]
+        self.requests, self.cache_reads = [], []
+
+    def encode_queries(self, queries):
+        if not queries:
+            raise ValueError("Daily regression requires an explicit query")
+        vectors = []
+        for query in queries:
+            vector, metadata = load_query_vector(self.cache_root, query, self.params)
+            self.cache_reads.append({"query": query, **metadata})
+            vectors.append(vector)
+        return np.concatenate(vectors, axis=0)
+
+
+def load_daily_baseline(source_root, manifest_path):
+    """Import hash-pinned pre-change entry functions, retaining package imports.
+
+    Shared parent/search code must be unchanged. The evidence module may gain
+    new functions, but existing definitions must be semantically identical.
+    This prevents a current dependency from silently changing the old baseline.
+    """
+    source_root, manifest = Path(source_root), read(manifest_path)
+    relatives = ("src/financial_report_rag/retrieval/routed_retriever.py",
+                 "src/financial_report_rag/generation/context_formatter.py")
+    shared = ("retrieval/parent_document.py", "retrieval/evidence.py", "retrieval/vector_store.py",
+              "retrieval/bm25_store.py", "retrieval/hybrid_retriever.py", "retrieval/embeddings.py",
+              "parsing/native_tables.py", "processing/table_facts.py")
+    checked = {}
+    for relative in (*relatives, *("src/financial_report_rag/" + name for name in shared)):
+        path = source_root / relative
+        if not path.is_file() or file_hash(path) != manifest.get(relative):
+            raise ValueError(f"Baseline source snapshot changed: {relative}")
+        checked[str(path.resolve())] = manifest[relative]
+    for suffix in shared:
+        relative = "src/financial_report_rag/" + suffix
+        before, current = source_root / relative, ROOT / relative
+        if suffix == "retrieval/evidence.py":
+            def definitions(path):
+                tree = ast.parse(path.read_text(encoding="utf-8"))
+                return {node.name: ast.dump(node, include_attributes=False) for node in tree.body
+                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+            old_defs, new_defs = definitions(before), definitions(current)
+            unchanged = all(new_defs.get(name) == code for name, code in old_defs.items())
+        else:
+            unchanged = file_hash(before) == file_hash(current)
+        if not unchanged:
+            raise ValueError(f"Shared baseline dependency changed: {relative}")
+        checked[str(current.resolve())] = file_hash(current)
+    modules = []
+    for relative, name in zip(relatives, ("financial_report_rag.retrieval.baseline_routed",
+                                         "financial_report_rag.generation.baseline_formatter")):
+        spec = importlib.util.spec_from_file_location(name, source_root / relative)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+        modules.append(module)
+    return modules[0], modules[1], checked
+
+
+def daily_trace_lanes(trace, chunks):
+    """Score the first twenty of the fifty candidates the real route produced."""
+    if trace.get("candidate_top_k") != 50:
+        raise ValueError("Daily entry must actually retrieve 50 candidates per lane")
+    expected = min(50, len(chunks))
+    if any(len(trace.get(key, [])) != expected for key in ("dense_candidates", "bm25_candidates")):
+        raise ValueError("Daily entry trace does not contain its actual 50-candidate lanes")
+    return {"dense_candidates": trace["dense_candidates"][:20],
+            "bm25_candidates": trace["bm25_candidates"][:20],
+            "top5": trace["selected_child_results"],
+            "eligible_ids": [canonical_id(chunk) for chunk in chunks]}
+
+
+def daily_context_score_view(formatted, chunks):
+    """Use only final cited blocks; candidate or parent IDs are not evidence."""
+    lookup = {chunk["chunk_id"]: chunk for chunk in chunks}
+    selected = [context.chunk_id for context in formatted.contexts]
+    return {"context_text": formatted.text, "used_tokens": formatted.token_count,
+            "selected_ids": selected,
+            "canonical_selected_ids": [canonical_id(lookup[cid]) for cid in selected if cid in lookup],
+            "unmapped_runtime_ids": [cid for cid in selected if cid not in lookup],
+            "references": formatted.references, "skipped": formatted.skipped}
+
+
+def daily_coverage_states(label, lanes, context):
+    groups = json.loads(label["evidence_groups"])
+    ids = lambda key: {canonical_id(hit["chunk"]) for hit in lanes[key]}
+    return {"index": stage(groups, set(lanes["eligible_ids"])) if groups else label["index_state"],
+            "dense": stage(groups, ids("dense_candidates")), "bm25": stage(groups, ids("bm25_candidates")),
+            "union": stage(groups, ids("dense_candidates") | ids("bm25_candidates")),
+            "top5": stage(groups, ids("top5")),
+            "context4096": stage(groups, set(context["canonical_selected_ids"]))}
+
+
+def run_daily_current(retriever, query, identity, *, runner=None):
+    if runner is None:
+        from financial_report_rag.retrieval.query_service import run_evidence_query
+        runner = run_evidence_query
+    return runner(retriever, query, question_type="fact", index_identity=identity)
+
+
+def run_daily_baseline(retriever, formatter, context_config, query):
+    """Observe the snapshot's original calls without replacing retrieval logic."""
+    trace = {"candidate_top_k": 50, "config": asdict(retriever.config),
+             "route_config": asdict(retriever.route_config), "query": query,
+             "question_type": "fact", "constraints": {"applied": [], "corpus_scope": "entire_loaded_index"}}
+    def capture(key, function):
+        def call(*args, **kwargs):
+            result = function(*args, **kwargs)
+            trace[key] = [copy.deepcopy(asdict(hit)) for hit in result]
+            return result
+        return call
+    with patch.object(retriever, "vector_search", wraps=capture("dense_candidates", retriever.vector_search)), \
+         patch.object(retriever, "bm25_search", wraps=capture("bm25_candidates", retriever.bm25_search)):
+        routed = retriever.retrieve(query, question_type="fact")
+    trace.update(hybrid_results=[asdict(hit) for hit in routed.hybrid_results],
+                 selected_child_results=[asdict(hit) for hit in routed.hybrid_results[:retriever.route_config.fact_top_k]],
+                 parent_results=[asdict(hit) for hit in routed.results])
+    formatted = formatter.format_contexts(routed.results, context_config, query=query, question_type="fact")
+    return {"routed": routed, "formatted": formatted, "coverage": {"status": "not_assessed_by_old_entry"},
+            "record": {"retrieval_trace": trace, "context_trace": {
+                "origin": "snapshot_original_formatter_output", "text": formatted.text,
+                "contexts": [asdict(context) for context in formatted.contexts],
+                "references": formatted.references, "skipped": formatted.skipped,
+                "token_count": formatted.token_count}}}
+
+
+def evaluate_daily_entry(args):
+    """Same V2 index and Demo route, comparing snapshot and shared current entry."""
+    from financial_report_rag.retrieval import routed_retriever as current
+    from financial_report_rag.retrieval.evidence import configure_context_for_index, load_index_evidence_resolver
+    from financial_report_rag.retrieval.index_identity import read_index_identity
+
+    started = time.perf_counter()
+    if Path(args.output).exists():
+        raise FileExistsError("Regression output is immutable; choose a fresh explicit file")
+    if not all((args.baseline_source, args.baseline_source_manifest, args.comparison_index,
+                args.source_equivalence, args.source_equivalence_sha256)):
+        raise ValueError("Daily entry needs its baseline source snapshot and the existing hash-pinned source equivalence overlay")
+    params = read(args.frozen_config)["frozen_retrieval"]
+    if any(params.get(key) != value for key, value in EXPECTED_PARAMS.items()):
+        raise ValueError("Frozen retrieval parameters changed")
+    questions, labels, _, _ = read_suite(args.questions, args.labels, args.baseline_regression)
+    overlay = load_source_equivalence(args.source_equivalence, args.source_equivalence_sha256,
+                                      questions, args.labels, args.comparison_index)
+    targets = {target["question_id"]: target for target in overlay["targets"]}
+    # Reuse artifact/order/vector validation only. No split pool or search method
+    # on ReplayIndex is used by this mode.
+    index = ReplayIndex(args.index_dir, params)
+    d2 = ReplayIndex(args.baseline_d2_index, params, historical=True)
+    validate_source_aliases(index.chunks, d2.chunks)
+    identity = read_index_identity(args.index_dir)
+    load_index_evidence_resolver(args.index_dir, args.native_manifest)
+    tokenizer_path = Path(args.tokenizer)
+    tokenizer_path = tokenizer_path / "tokenizer.json" if tokenizer_path.is_dir() else tokenizer_path
+    if file_hash(tokenizer_path) != "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a":
+        raise ValueError("Frozen regression tokenizer changed")
+    old, old_formatter, dependency_hashes = load_daily_baseline(args.baseline_source, args.baseline_source_manifest)
+    paths = [*args.questions, args.labels, args.frozen_config, args.native_manifest, args.source_equivalence,
+             args.baseline_source_manifest, tokenizer_path, overlay["source_audit"]["path"],
+             overlay["comparison_report"]["path"], Path(__file__)]
+    for target in targets.values():
+        paths.extend([target["native_source"]["json_path"], target["native_source"]["pdf_path"]])
+        paths.extend(ref["path"] for ref in target["source_requirements"])
+    paths.extend((ROOT / "src/financial_report_rag").rglob("*.py"))
+    input_hashes = {str(Path(path).resolve()): file_hash(path) for path in paths}
+    input_hashes.update(dependency_hashes)
+    embedders = {name: CachedQueryEmbedder(args.query_cache, params) for name in ("baseline", "mainline")}
+    retrievers = {}
+    records, legacy_records, results, excluded = [], [], [], []
+    with offline_only():
+        for name, module in (("baseline", old), ("mainline", current)):
+            with patch.object(module.RoutedRetriever, "_load_embedder", return_value=embedders[name]):
+                retrievers[name] = module.RoutedRetriever(module.RoutedRetrieverConfig(
+                    index_dir=identity["index_dir"], index_type=identity["index_type"], bm25_path=identity["bm25_path"]),
+                    route_config=module.RoutedRetrievalConfig(), base_dir=ROOT)
+        if (asdict(retrievers["baseline"].config) != asdict(retrievers["mainline"].config)
+                or asdict(retrievers["baseline"].route_config) != asdict(retrievers["mainline"].route_config)):
+            raise ValueError("Baseline/current daily route configurations differ")
+        old_config = configure_context_for_index(args.index_dir, old_formatter.ContextFormatConfig(
+            max_contexts=8, max_chars_per_context=0, max_total_chars=0, token_budget=4096))
+        for ordinal, question in enumerate(questions, 1):
+            qid, query = question["id"], question["query"]
+            outputs = {"baseline": run_daily_baseline(retrievers["baseline"], old_formatter, old_config, query),
+                       "mainline": run_daily_current(retrievers["mainline"], query, identity)}
+            result = {"question": question, "original_pool_not_applied": question["pool"],
+                      "actual_pool": "entire_loaded_index", "question_type": "fact"}
+            for name, output in outputs.items():
+                lanes = daily_trace_lanes(output["record"]["retrieval_trace"], index.chunks)
+                context = daily_context_score_view(output["formatted"], index.chunks)
+                if context["used_tokens"] is None or context["used_tokens"] > 4096 or len(context["selected_ids"]) > 8:
+                    raise ValueError("Daily formatter violated its exact 4096-token/eight-block policy")
+                result[name] = {"record": output["record"], "coverage": output["coverage"],
+                                "scored_lanes": lanes, "context4096": context,
+                                "query_cache": embedders[name].cache_reads[-1]}
+                if qid not in labels:
+                    continue
+                row = {"id": qid, "set": labels[qid]["set"], "variant": name,
+                       **daily_coverage_states(labels[qid], lanes, context)}
+                legacy_records.append(row)
+                if qid in targets:
+                    target = targets[qid]
+                    chunks = lambda key: [hit["chunk"] for hit in lanes[key]]
+                    row = {**row, "index": equivalence_stage(index.chunks, target),
+                           "dense": equivalence_stage(chunks("dense_candidates"), target),
+                           "bm25": equivalence_stage(chunks("bm25_candidates"), target),
+                           "union": equivalence_stage(chunks("dense_candidates") + chunks("bm25_candidates"), target),
+                           "top5": equivalence_stage(chunks("top5"), target),
+                           "context4096": equivalence_stage(index.chunks, target, context)}
+                records.append(row)
+            results.append(result)
+            if qid not in labels:
+                excluded.append({"id": qid, "query": query, "reason": "Frozen insufficient-data case; outside unchanged 18-case coverage denominator",
+                                 "baseline_coverage": outputs["baseline"]["coverage"],
+                                 "current_coverage": outputs["mainline"]["coverage"], "generation_or_refusal_tested": False})
+            print(f"daily-entry {ordinal}/20 {qid}: original route and shared current runner; all-index candidates", flush=True)
+    if any(file_hash(path) != digest for path, digest in input_hashes.items()):
+        raise ValueError("Input/source changed during daily regression")
+    if read_index_identity(args.index_dir) != identity:
+        raise ValueError("Index identity changed during daily regression")
+    if any(len(embedder.cache_reads) != 20 or embedder.requests for embedder in embedders.values()):
+        raise ValueError("Expected exactly one cached query embedding per question and no model requests")
+    summary, changes = summarize(records, ("baseline", "mainline"), ("baseline",), DAILY_STAGES)
+    legacy_summary, legacy_changes = summarize(legacy_records, ("baseline", "mainline"), ("baseline",), DAILY_STAGES)
+    report = {"status": "completed", "evaluation_mode": "daily_entry_same_index_snapshot_comparison",
+              "query_count": len(questions), "answerable_count": len(labels), "summary": summary, "changes": changes,
+              "rows": records, "legacy_group_rows": legacy_records, "legacy_group_summary": legacy_summary,
+              "legacy_group_changes": legacy_changes, "results": results, "insufficient_data_cases": excluded,
+              "index_identity": identity, "baseline_and_current_same_index": True,
+              "input_sha256": input_hashes, "baseline_source_sha256": dependency_hashes,
+              "source_equivalence": overlay, "source_equivalence_sha256": args.source_equivalence_sha256,
+              "frozen_query_embedding": params, "daily_retriever_config": asdict(retrievers["mainline"].config),
+              "daily_route_config": asdict(retrievers["mainline"].route_config),
+              "daily_context_policy": {"max_contexts": 8, "max_chars_per_context": 0, "max_total_chars": 0,
+                                       "token_budget": 4096, "native_readback": True},
+              "scoring_policy": "Dense20/BM2520 are first20 of actual50 per lane. Top5 is actual selected children before parent expansion. Context4096 is the sole final formatter output; original pools are not applied.",
+              "new_query_embedding_requests": 0, "new_embedding_requests": 0, "new_model_tokens": 0,
+              "cached_query_reads": {name: len(e.cache_reads) for name, e in embedders.items()},
+              "generation_calls": 0, "reranker_calls": 0, "elapsed_seconds": time.perf_counter() - started,
+              "scope": "Frozen20 through daily fact route on one unchanged full V2 index; 18 answerable plus2 separately reported insufficient cases. Not a replay of historical split-pool ranks, unseen generalization or generation acceptance."}
+    with Path(args.output).open("x", encoding="utf-8") as stream:
+        json.dump(report, stream, ensure_ascii=False, indent=2, allow_nan=False)
+    return report
+
+
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("index-dir", "labels", "query-cache", "frozen-config", "baseline-b-index",
@@ -626,6 +882,9 @@ def parse_args():
     p.add_argument("--comparison-native-manifest", type=Path)
     p.add_argument("--source-equivalence", type=Path)
     p.add_argument("--source-equivalence-sha256")
+    p.add_argument("--daily-entry", action="store_true", help="Use the actual full-index Demo route and shared query runner; preserve frozen labels/cache")
+    p.add_argument("--baseline-source", type=Path, help="Pre-change source snapshot directory, required for --daily-entry")
+    p.add_argument("--baseline-source-manifest", type=Path, help="SHA256 manifest binding the source snapshot")
     return p.parse_args()
 
 
@@ -662,14 +921,15 @@ def make_context_packer(index_dir, manifest_path, tokenizer_path):
 
 def main():
     args = parse_args()
-    packer = make_context_packer(args.index_dir, args.native_manifest, args.tokenizer)
-    if args.comparison_index:
+    if args.daily_entry:
+        report = evaluate_daily_entry(args)
+    elif args.comparison_index:
         if not all((args.comparison_native_manifest, args.source_equivalence, args.source_equivalence_sha256)):
             raise ValueError("Comparison requires its bound evidence manifest and a hash-pinned source equivalence overlay")
-        report = evaluate_comparison(args, context_packers={"mainline": packer, "comparison": make_context_packer(
+        report = evaluate_comparison(args, context_packers={"mainline": make_context_packer(args.index_dir, args.native_manifest, args.tokenizer), "comparison": make_context_packer(
             args.comparison_index, args.comparison_native_manifest, args.tokenizer)})
     else:
-        report = evaluate(args, context_packer=packer)
+        report = evaluate(args, context_packer=make_context_packer(args.index_dir, args.native_manifest, args.tokenizer))
     print(json.dumps({"status": report["status"], "summary": report["summary"],
                       "elapsed_seconds": report["elapsed_seconds"]}, ensure_ascii=False, indent=2))
 
