@@ -5,7 +5,7 @@
 - 从 `README.md`、`docs/README.md` 和任务相关的 `src/financial_report_rag/`、`scripts/`、`demo/`、`tests/` 子目录开始。用 `rg` 指定路径，再沿调用关系扩展范围。
 - 默认跳过 Python 虚拟环境、`work/`、`learning` 链接、`data/raw/`、`data/processed/`、模型和索引产物。需要核对解析或评测结果时，按报告指向的具体文件读取。
 - 历史实验先读 `docs/experiments/README.md` 和对应 Markdown 摘要。原始 JSON、JSONL 和完整检索记录只在需要复核具体用例时打开。
-- 正式问答入口是 `demo/app.py`。数据获取、解析、切片、建库、检索和评测命令按职责放在 `scripts/` 的子目录中。
+- 正式问答入口是 `demo/app.py`。数据获取、解析、切片、建库、检索和评测命令按职责放在 `scripts/` 的子目录中。可选 MinerU 入口是 `scripts/data/fetch_mineru.py` 和 `scripts/data/parse_mineru.py`。
 
 ## Git 分支与发布规范
 

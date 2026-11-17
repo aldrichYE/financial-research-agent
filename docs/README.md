@@ -15,6 +15,11 @@
 - [原生表主链集成](FINANCIAL_RAG_MAINLINE_INTEGRATION_V1_20261116.md)和[年度表证据恢复](MAINLINE_EVIDENCE_RECOVERY_V2_20261116.md)记录了 Docling 原生事实、复用索引向量和证据回读。固定 20 题里有 18 道可答题，从 V1 到 V2，完整 Top5 证据由 7 道增至 8 道，完整上下文证据由 8 道增至 9 道。
 - [真实问句的证据检查](REAL_QUERY_EVIDENCE_FIX_20261116.md)记录了日常问答和评测共用的查询逻辑。实际页面复现过未覆盖报告期的问句，修复后模型上下文和引用均为空。另一个工程对照中，异公司证据块从 6 块降为 0 块。
 
+## MinerU 候选
+
+- [候选索引验证](MINERU_CANDIDATE_20261117.md)记录增量建库、固定 20 题对照和原件回读。
+- [解析接入历史](MINERU_INGESTION_20261116.md)记录 268 页解析与跨页表格检查，当前命令以项目 README 为准。
+
 ## 实验与评测
 
 - [experiments/summary.md](experiments/summary.md)：阶段性实验总览，包含当前最佳检索和生成结果。

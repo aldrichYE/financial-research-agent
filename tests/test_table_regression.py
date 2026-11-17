@@ -76,6 +76,23 @@ class RegressionContractTests(unittest.TestCase):
                                         tokenized_corpus=[["exact", "source", "text"]])
                 regression.validate_sparse_artifact(store, chunks, {"tokenizer": "jieba"})
 
+    def test_mineru_daily_candidate_uses_production_bm25_text_only_when_enabled(self):
+        chunk = {"chunk_id": "mineru-1", "text": "销售金额 800",
+                 "metadata": {"parser": "mineru", "title": "比亚迪2025年年度报告"}}
+        chunks = [chunk]
+        params = {"tokenizer": "fallback"}
+        store = regression.BM25Store.from_chunks(chunks, tokenizer="fallback")
+        with self.assertRaises(KeyError):
+            regression.validate_sparse_artifact(store, chunks, params)
+
+        regression.validate_sparse_artifact(store, chunks, params, allow_mineru_fallback=True)
+        changed = [{**chunk, "text": "销售金额 900"}]
+        with self.assertRaisesRegex(ValueError, "search texts"):
+            regression.validate_sparse_artifact(store, changed, params, allow_mineru_fallback=True)
+        with self.assertRaises(KeyError):
+            regression.validate_sparse_artifact(
+                store, [{**chunk, "metadata": {"parser": "other"}}], params, allow_mineru_fallback=True)
+
     def test_persisted_bm25_rejects_wrong_tokenizer_or_source_option(self):
         chunks = [{"chunk_id": "a", "bm25_text": "exact"}]
         for tokenizer, include_source in (("fallback", False), ("jieba", True)):

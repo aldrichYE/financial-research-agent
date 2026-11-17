@@ -76,6 +76,44 @@ class DailyEntryRegressionContracts(unittest.TestCase):
         self.assertEqual(states["dense"], "partial")
         self.assertEqual(states["context4096"], "partial")
 
+    def test_additive_candidate_cannot_claim_a_frozen_evidence_id(self):
+        baseline_chunk = {"chunk_id": "existing", "doc_id": "doc", "source": "/reports/source.pdf"}
+        native = {"chunk_id": "native-current", "doc_id": "doc", "source_chunk_id": "original-d2"}
+        mineru = {"chunk_id": "mineru-page-30", "doc_id": "doc", "source": "/reports/source.pdf",
+                  "metadata": {"parser": "mineru"}, "chunk_type": "table"}
+        baseline = SimpleNamespace(chunks=[baseline_chunk, native], vectors=np.array([[1.0, 0.0], [0.0, 1.0]]))
+        candidate = SimpleNamespace(chunks=[baseline_chunk, native, mineru],
+                                    vectors=np.array([[1.0, 0.0], [0.0, 1.0], [0.0, 1.0]]))
+        check = getattr(regression, "validate_daily_addition", None)
+        self.assertIsNotNone(check, "A comparison must guard its additive-only corpus")
+        self.assertEqual(check(baseline, candidate), {"mineru-page-30"})
+        candidate.chunks[-1] = {**mineru, "source_chunk_id": "existing"}
+        with self.assertRaisesRegex(ValueError, "frozen"):
+            check(baseline, candidate)
+        candidate.chunks[-1] = {**mineru, "chunk_id": "original-d2"}
+        with self.assertRaisesRegex(ValueError, "frozen"):
+            check(baseline, candidate)
+        candidate.chunks[-1] = mineru
+        candidate.vectors[0] = [0.0, 1.0]
+        with self.assertRaisesRegex(ValueError, "vector"):
+            check(baseline, candidate)
+
+    def test_cited_amount_snippet_reports_partial_cross_page_provenance_as_unchecked(self):
+        chunk = {"chunk_id": "mineru-page-30", "doc_id": "doc", "source": "/reports/source.pdf",
+                 "pages": [30, 31], "table": {"unit": "元", "provenance": {"pages": [30, 31]}}}
+        context = SimpleNamespace(chunk_id=chunk["chunk_id"], text="单位：元\n其他业务 | 13,179,877,000.00",
+                                  pages=[31], source=chunk["source"], index=1, score=1.0)
+        reference = {"chunk_id": chunk["chunk_id"], "pages": [31], "source": chunk["source"], "ref_id": "资料1"}
+        audit = getattr(regression, "daily_context_audit", None)
+        self.assertIsNotNone(audit, "The comparison must expose actual citation pages and unit-bearing text")
+        result = audit(context, reference, chunk, {chunk["chunk_id"]})
+        self.assertEqual(result["pdf_verification"], "unchecked")
+        self.assertEqual(result["citation_pages"], [31])
+        self.assertEqual(result["indexed_pages"], [30, 31])
+        self.assertEqual(result["citation_page_status"], "mismatch")
+        self.assertEqual(result["table"]["unit"], "元")
+        self.assertIn("其他业务 | 13,179,877,000.00", result["numeric_lines"])
+
     def test_snapshot_loader_rejects_tampered_old_source(self):
         directory = Path(tempfile.mkdtemp(prefix="financial-daily-snapshot-"))
         relative = "src/financial_report_rag/retrieval/routed_retriever.py"

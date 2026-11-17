@@ -1,18 +1,29 @@
 """Index tests: mock encoding contracts and separately labelled real artifacts."""
 import copy
+from contextlib import redirect_stdout
+import importlib.util
+from io import StringIO
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
 from financial_report_rag.retrieval.bm25_store import BM25Store
 from financial_report_rag.retrieval.embeddings import EmbeddingConfig, FlagEmbeddingModel
 from financial_report_rag.retrieval.index_builder import build_index, validate_chunks, file_hash, read_reuse_index
-from unittest.mock import patch
 from financial_report_rag.retrieval.vector_store import load_faiss_index, search_index
+from financial_report_rag.utils import read_jsonl, write_jsonl
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts/retrieval/rebuild_full_indexes.py"
+spec = importlib.util.spec_from_file_location("rebuild_full_indexes", SCRIPT)
+rebuild = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rebuild)
 
 
 class RecordingEmbedder:
@@ -112,6 +123,73 @@ class MockIndexContractTests(unittest.TestCase):
         self.assertEqual(chunks[0]["text"], "营业收入为100万元。经营现金流为200万元。")
         result = fuse_results([SearchResult(1, 1, chunks[0])], [], top_k=5)
         self.assertEqual(result[0].chunk, chunks[0])
+
+
+class MineruCandidateTests(unittest.TestCase):
+    def test_candidate_appends_only_tables_and_reuses_original_rows(self):
+        directory = Path(tempfile.mkdtemp(prefix="financial_mock_mineru_candidate_")).resolve()
+        baseline = directory / "baseline"
+        baseline.mkdir()
+        output = directory / "candidate"
+        pdf = directory / "report.pdf"
+        pdf.write_bytes(b"mock source fixture")
+        pdf_hash = file_hash(pdf)
+        registry = baseline / "evidence_manifest.json"
+        registry.write_text(json.dumps({
+            "tokenizer_path": str(directory / "tokenizer.json"),
+            "documents": [{"doc_id": "doc", "pdf_path": str(pdf), "pdf_sha256": pdf_hash,
+                           "json_path": str(directory / "native.json"), "page_coordinates": {"1": {}, "2": {}}}],
+            "associations": [],
+        }), encoding="utf-8")
+        config = EmbeddingConfig(model_name="qwen3-embedding:0.6b", backend="ollama", query_instruction="Fixture prefix: ")
+        original = [dict(chunk, source=str(pdf)) for chunk in corpus()]
+        base_model = RecordingEmbedder()
+        base_model.config = config
+        base_receipt = build_index(original, baseline, base_model, evidence_manifest=registry)
+
+        source_metadata = {"parser": "mineru", "mineru_pdf_sha256": pdf_hash}
+        prose = dict(original[0], chunk_id="mineru-text", chunk_type="text", metadata=source_metadata)
+        addition = {"chunk_id": "doc:p001:t01", "doc_id": "doc", "source": str(pdf), "pages": [1],
+                    "text": "归属类别 | 样本", "metadata": source_metadata, "chunk_type": "table", "has_table": True,
+                    "table": {"source": "mineru_html", "review_reasons": [], "pages": [1]}}
+        mineru_path = directory / "mineru.jsonl"
+        write_jsonl(mineru_path, [prose, addition])
+        argv = [str(SCRIPT), "--mineru-chunks", str(mineru_path), "--reuse-index", str(baseline),
+                "--output-dir", str(output)]
+        candidate_model = RecordingEmbedder()
+        candidate_model.config = config
+        with patch("financial_report_rag.retrieval.embeddings.FlagEmbeddingModel", return_value=candidate_model) as model:
+            with patch.object(sys, "argv", [*argv, "--dry-run"]), redirect_stdout(StringIO()) as preview:
+                rebuild.main()
+            self.assertEqual(json.loads(preview.getvalue())["ignored_prose_chunks"], 1)
+            self.assertFalse(output.exists())
+            model.assert_not_called()
+
+            conflicting = dict(addition, bm25_text="其他证据")
+            write_jsonl(mineru_path, [conflicting])
+            with patch.object(sys, "argv", argv), self.assertRaisesRegex(ValueError, "conflicting explicit evidence text"):
+                rebuild.main()
+            self.assertFalse(output.exists())
+            model.assert_not_called()
+
+            write_jsonl(mineru_path, [prose, addition])
+            with patch.object(sys, "argv", argv), redirect_stdout(StringIO()), patch.object(
+                    candidate_model, "encode_passages", return_value=np.array([[0.6, 0.8]], dtype="float32")) as encode:
+                rebuild.main()
+            encode.assert_called_once_with([addition["text"]])
+            self.assertEqual(model.call_args.args[0].query_instruction, config.query_instruction)
+            self.assertEqual(model.call_args.args[0].expected_digest, base_model.model_digest)
+
+        self.assertEqual(list(read_jsonl(output / "chunks_meta.jsonl")), original + [addition])
+        self.assertEqual((output / "evidence_manifest.json").read_bytes(), registry.read_bytes())
+        original_vectors = np.load(baseline / "embeddings.npy", allow_pickle=False)
+        candidate_vectors = np.load(output / "embeddings.npy", allow_pickle=False)
+        self.assertTrue(np.array_equal(candidate_vectors[:len(original)], original_vectors))
+        for name, expected in base_receipt["artifact_sha256"].items():
+            self.assertEqual(file_hash(baseline / name), expected)
+        candidate_receipt = json.loads((output / "index_manifest.json").read_text())
+        self.assertEqual(candidate_receipt["reuse"]["vectors"], len(original))
+        self.assertEqual(candidate_receipt["usage"]["new_embedding_texts"], 1)
 
 
 class RealServiceArtifactTests(unittest.TestCase):

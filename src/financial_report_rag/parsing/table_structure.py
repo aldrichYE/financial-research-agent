@@ -230,8 +230,8 @@ def construct_table_from_text_boxes(
     )
 
 
-def split_protected_table_rows(table: dict, chunk_size: int) -> list[dict]:
-    """只在行边界切分表格，避免切断表格行。"""
+def split_protected_table_rows(table: dict, chunk_size: int, *, include_prefix: bool = False) -> list[dict]:
+    """只在行边界切分表格，可附带用于后续切分的表头。"""
 
     protected_rows = table.get("protected_rows") or []
     if not protected_rows:
@@ -259,6 +259,7 @@ def split_protected_table_rows(table: dict, chunk_size: int) -> list[dict]:
                 "row_start": min(header_indices) if header_indices else None,
                 "row_end": max(header_indices) if header_indices else None,
                 "row_count": len(header_indices),
+                **({"prefix": prefix} if include_prefix else {}),
             }
         ] if prefix else []
 
@@ -277,6 +278,7 @@ def split_protected_table_rows(table: dict, chunk_size: int) -> list[dict]:
                     "row_start": min(current_rows) if current_rows else None,
                     "row_end": max(current_rows) if current_rows else None,
                     "row_count": len(current_rows),
+                    **({"prefix": prefix} if include_prefix else {}),
                 }
             )
         current_lines = [prefix] if prefix else []

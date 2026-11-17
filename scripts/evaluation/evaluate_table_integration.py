@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Replay the frozen twenty-question suite against a formal table-fact index.
+"""Replay the frozen twenty-question suite against formal evidence indexes.
 
 This is an evaluation adapter, not another retrieval implementation: candidate
 search, fusion and context formatting are delegated to the production package.
@@ -17,6 +17,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import re
 import socket
 import sys
 import time
@@ -151,7 +152,7 @@ def valid_native_source_mapping(chunk):
             and chunk.get("source_chunk_id") == "native_table_" + object_hash(source))
 
 
-def validate_sparse_artifact(store, chunks, params):
+def validate_sparse_artifact(store, chunks, params, *, allow_mineru_fallback=False):
     """Verify the persisted corpus before rebuilding the fixed split statistics.
 
     Historical B/D2 stores use minimal proxy metadata, whereas current stores
@@ -162,7 +163,13 @@ def validate_sparse_artifact(store, chunks, params):
         raise ValueError("Persisted BM25 tokenizer/include_source differs from frozen retrieval")
     if [c["chunk_id"] for c in store.chunks] != [c["chunk_id"] for c in chunks]:
         raise ValueError("Persisted BM25 row IDs/order differ from metadata")
-    expected_texts = [c["bm25_text"] for c in chunks]
+    expected_texts = []
+    for chunk in chunks:
+        # Newly added MinerU tables use the production title/body composition.
+        # The historical replay contract still requires recorded bm25_text.
+        mineru_default = (allow_mineru_fallback and "bm25_text" not in chunk
+                          and (chunk.get("metadata") or {}).get("parser") == "mineru")
+        expected_texts.append(chunk_search_text(chunk) if mineru_default else chunk["bm25_text"])
     if [chunk_search_text(c, include_source=False) for c in store.chunks] != expected_texts:
         raise ValueError("Persisted BM25 search texts differ from metadata")
     expected_tokens = [tokenize_for_search(text, tokenizer=params["tokenizer"]) for text in expected_texts]
@@ -173,7 +180,7 @@ def validate_sparse_artifact(store, chunks, params):
 class ReplayIndex:
     """Prepare fixed split pools; call the existing production retrieval pieces."""
 
-    def __init__(self, directory, params, historical=False):
+    def __init__(self, directory, params, historical=False, *, allow_mineru_fallback=False):
         self.directory, self.params = Path(directory), params
         manifest_path = self.directory / ("manifest.json" if historical else "index_manifest.json")
         self.manifest = read(manifest_path)
@@ -197,7 +204,8 @@ class ReplayIndex:
             raise ValueError("Manifest chunk count differs from metadata")
         if not historical and self.manifest.get("ordered_ids_sha256") != object_hash([c["chunk_id"] for c in self.chunks]):
             raise ValueError("Manifest chunk order differs from metadata")
-        validate_sparse_artifact(BM25Store.load(base / "bm25.pkl"), self.chunks, params)
+        validate_sparse_artifact(BM25Store.load(base / "bm25.pkl"), self.chunks, params,
+                                 allow_mineru_fallback=allow_mineru_fallback)
         self.vectors = checked_vectors(np.load(base / ("vectors.npy" if historical else "embeddings.npy"), allow_pickle=False),
                                        len(self.chunks), params["dimension"])
         index = load_faiss_index(base / "faiss_flat.index")
@@ -283,7 +291,7 @@ def offline_only():
         socket.socket.connect = original
 
 
-def summarize(records, variants=("B", "D2", "mainline"), baselines=("B", "D2"), stages=STAGES):
+def summarize(records, variants=("B", "D2", "mainline"), baselines=("B", "D2"), stages=STAGES, *, current_variant="mainline"):
     summaries = []
     for group in ("all", "development", "new_questions"):
         for variant in variants:
@@ -293,7 +301,7 @@ def summarize(records, variants=("B", "D2", "mainline"), baselines=("B", "D2"), 
     changes = {}
     for baseline in baselines:
         older = {r["id"]: r for r in records if r["variant"] == baseline}
-        current = [r for r in records if r["variant"] == "mainline"]
+        current = [r for r in records if r["variant"] == current_variant]
         changes[baseline] = {}
         for metric in stages:
             grades = {"absent": 0, "partial": 1, "full": 2}
@@ -872,20 +880,216 @@ def evaluate_daily_entry(args):
     return report
 
 
+def validate_daily_addition(baseline, candidate):
+    """Keep every baseline row and vector intact; evaluate unlabeled additions separately."""
+    count = len(baseline.chunks)
+    if candidate.chunks[:count] != baseline.chunks:
+        raise ValueError("Candidate changed, removed, or reordered baseline chunks")
+    if not np.array_equal(candidate.vectors[:count], baseline.vectors):
+        raise ValueError("Candidate changed baseline embedding vectors")
+    additions = candidate.chunks[count:]
+    if not additions:
+        raise ValueError("Candidate has no added MinerU table chunks")
+    existing_sources = {(chunk["doc_id"], chunk["source"]) for chunk in baseline.chunks if chunk.get("source")}
+    frozen_ids = {canonical_id(chunk) for chunk in baseline.chunks}
+    for chunk in additions:
+        if chunk["chunk_id"] in frozen_ids or chunk.get("source_chunk_id") or chunk.get("source_chunk_ref"):
+            raise ValueError("Added MinerU tables cannot claim a frozen evidence ID")
+        if (chunk.get("metadata", {}).get("parser") != "mineru"
+                or chunk.get("chunk_type") != "table"
+                or (chunk.get("table") or {}).get("review_reasons")
+                or (chunk.get("doc_id"), chunk.get("source")) not in existing_sources):
+            raise ValueError("Candidate additions must be clean MinerU tables from a baseline PDF")
+    return {chunk["chunk_id"] for chunk in additions}
+
+
+def compact_table_source(chunk):
+    table = chunk.get("table") or {}
+    return {key: table[key] for key in ("table_id", "parent_table_id", "row_start", "row_end",
+            "row_split", "caption", "unit", "header_rows", "header_confidence",
+            "review_reasons", "provenance", "bbox") if key in table}
+
+
+def daily_context_audit(context, ref, indexed_chunk, added_ids):
+    """Retain exactly the accepted evidence; matching metadata is not PDF verification."""
+    chunk = indexed_chunk or {}
+    indexed_pages, citation_pages = chunk.get("pages", []), ref["pages"]
+    page_status = ("matches_index" if indexed_pages == citation_pages else "mismatch") if indexed_pages else "no_indexed_chunk"
+    lines = [line for line in context.text.splitlines()
+             if re.search(r"[0-9].*(?:[%％元]|[0-9][,.][0-9])|单位\s*[：:]|[0-9][,，][0-9]", line)]
+    return {"chunk_id": context.chunk_id, "doc_id": chunk.get("doc_id"),
+            "added_mineru": context.chunk_id in added_ids, "indexed_pages": indexed_pages,
+            "citation_pages": citation_pages, "citation_page_status": page_status,
+            "pdf_verification": "unchecked", "table": compact_table_source(chunk),
+            "reference": ref, "text": context.text, "numeric_lines": [line[:1000] for line in lines[:12]],
+            "numeric_lines_total": len(lines)}
+
+
+def compact_daily_run(output, lanes, lookup, added_ids):
+    formatted = output["formatted"]
+    refs = {ref["ref_id"]: ref for ref in formatted.references}
+    def compact_hit(hit):
+        chunk = hit["chunk"]
+        key = chunk["chunk_id"]
+        row = {"chunk_id": key, "doc_id": chunk.get("doc_id"), "source": chunk.get("source"),
+               "pages": chunk.get("pages", []), "rank": hit["rank"], "score": hit["score"],
+               "added_mineru": key in added_ids}
+        if key in added_ids:
+            row.update(table=compact_table_source(chunk), text=chunk["text"], pdf_verification="unchecked")
+        return row
+    return {"coverage": output["coverage"], "used_tokens": formatted.token_count,
+            "top5": [compact_hit(hit) for hit in lanes["top5"]],
+            "accepted_contexts": [daily_context_audit(context, refs[f"资料{context.index}"],
+                                  lookup.get(context.chunk_id), added_ids) for context in formatted.contexts],
+            "added_mineru_dense20_ids": [hit["chunk"]["chunk_id"] for hit in lanes["dense_candidates"]
+                                        if hit["chunk"]["chunk_id"] in added_ids],
+            "added_mineru_bm25_20_ids": [hit["chunk"]["chunk_id"] for hit in lanes["bm25_candidates"]
+                                        if hit["chunk"]["chunk_id"] in added_ids],
+            "skipped": formatted.skipped}
+
+
+def evaluate_daily_index_comparison(args):
+    """Compare two full-index corpora with one current production retrieval and context path."""
+    from financial_report_rag.retrieval import routed_retriever as current
+    from financial_report_rag.retrieval.index_identity import read_index_identity
+
+    started = time.perf_counter()
+    if Path(args.output).exists():
+        raise FileExistsError("Regression output is immutable; choose a fresh explicit file")
+    params = read(args.frozen_config)["frozen_retrieval"]
+    if any(params.get(key) != value for key, value in EXPECTED_PARAMS.items()):
+        raise ValueError("Frozen retrieval parameters changed")
+    questions, labels, _, _ = read_suite(args.questions, args.labels, args.baseline_regression)
+    overlay = load_source_equivalence(args.source_equivalence, args.source_equivalence_sha256,
+                                      questions, args.labels, args.source_equivalence_index)
+    targets = {target["question_id"]: target for target in overlay["targets"]}
+    directories = {"baseline": args.comparison_index, "candidate": args.index_dir}
+    indexes = {"baseline": ReplayIndex(args.comparison_index, params),
+               "candidate": ReplayIndex(args.index_dir, params, allow_mineru_fallback=True)}
+    identities = {name: read_index_identity(path) for name, path in directories.items()}
+    if not identities["baseline"]["evidence_manifest_sha256"] or any(
+        identities["baseline"][key] != identities["candidate"][key]
+        for key in ("evidence_manifest_sha256", "fact_chunk_count", "backend")
+    ):
+        raise ValueError("Comparison must retain the same native evidence registry, fact count and backend")
+    if not identities["baseline"]["fact_chunk_count"]:
+        raise ValueError("Comparison requires the native baseline's exact-token context route")
+    tokenizer = args.tokenizer / "tokenizer.json" if args.tokenizer.is_dir() else args.tokenizer
+    if file_hash(tokenizer) != "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a":
+        raise ValueError("Frozen regression tokenizer changed")
+    manifest = read(identities["baseline"]["evidence_manifest_path"])
+    registered_tokenizer = Path(manifest["tokenizer_path"])
+    if registered_tokenizer.is_dir():
+        registered_tokenizer = registered_tokenizer / "tokenizer.json"
+    if file_hash(registered_tokenizer) != file_hash(tokenizer):
+        raise ValueError("The stored evidence registry does not use the frozen regression tokenizer")
+    paths = [*args.questions, args.labels, args.frozen_config, tokenizer, registered_tokenizer, args.source_equivalence,
+             overlay["source_audit"]["path"], overlay["comparison_report"]["path"], Path(__file__)]
+    for target in targets.values():
+        paths.extend([target["native_source"]["json_path"], target["native_source"]["pdf_path"]])
+        paths.extend(ref["path"] for ref in target["source_requirements"])
+    paths.extend((ROOT / "src/financial_report_rag").rglob("*.py"))
+    input_hashes = {str(Path(path).resolve()): file_hash(path) for path in paths}
+    d2 = ReplayIndex(args.baseline_d2_index, params, historical=True)
+    validate_source_aliases(indexes["baseline"].chunks, d2.chunks)
+    added_ids = validate_daily_addition(indexes["baseline"], indexes["candidate"])
+    lookups = {name: {chunk["chunk_id"]: chunk for chunk in index.chunks} for name, index in indexes.items()}
+    embedders = {name: CachedQueryEmbedder(args.query_cache, params) for name in indexes}
+    retrievers = {}
+    records, legacy_records, results, excluded = [], [], [], []
+    with offline_only():
+        for name, identity in identities.items():
+            with patch.object(current.RoutedRetriever, "_load_embedder", return_value=embedders[name]):
+                retrievers[name] = current.RoutedRetriever(current.RoutedRetrieverConfig(
+                    index_dir=identity["index_dir"], index_type=identity["index_type"], bm25_path=identity["bm25_path"]),
+                    route_config=current.RoutedRetrievalConfig(), base_dir=ROOT)
+        config = lambda r: {k: v for k, v in asdict(r.config).items() if k not in ("index_dir", "bm25_path")}
+        left, right = retrievers["baseline"], retrievers["candidate"]
+        if config(left) != config(right) or asdict(left.route_config) != asdict(right.route_config):
+            raise ValueError("Baseline/candidate retrieval configuration differs")
+        for ordinal, question in enumerate(questions, 1):
+            qid, query = question["id"], question["query"]
+            result = {"question": question, "actual_pool": "entire_loaded_index", "question_type": "fact"}
+            for name, index in indexes.items():
+                output = run_daily_current(retrievers[name], query, identities[name])
+                lanes = daily_trace_lanes(output["record"]["retrieval_trace"], index.chunks)
+                context = daily_context_score_view(output["formatted"], index.chunks)
+                if context["used_tokens"] is None or context["used_tokens"] > 4096 or len(context["selected_ids"]) > 8:
+                    raise ValueError("Daily formatter violated its exact 4096-token/eight-block policy")
+                result[name] = {**compact_daily_run(output, lanes, lookups[name], added_ids),
+                                "query_cache": embedders[name].cache_reads[-1]}
+                if qid not in labels:
+                    continue
+                row = {"id": qid, "set": labels[qid]["set"], "variant": name,
+                       **daily_coverage_states(labels[qid], lanes, context)}
+                legacy_records.append(row)
+                if qid in targets:
+                    target = targets[qid]
+                    chunks = lambda key: [hit["chunk"] for hit in lanes[key]]
+                    row = {**row, "index": equivalence_stage(index.chunks, target),
+                           "dense": equivalence_stage(chunks("dense_candidates"), target),
+                           "bm25": equivalence_stage(chunks("bm25_candidates"), target),
+                           "union": equivalence_stage(chunks("dense_candidates") + chunks("bm25_candidates"), target),
+                           "top5": equivalence_stage(chunks("top5"), target),
+                           "context4096": equivalence_stage(index.chunks, target, context)}
+                records.append(row)
+            results.append(result)
+            if qid not in labels:
+                excluded.append({"id": qid, "query": query, "reason": "Frozen insufficient-data case",
+                                 "generation_or_refusal_tested": False})
+            print(f"daily-index-comparison {ordinal}/20 {qid}", flush=True)
+    if any(file_hash(path) != digest for path, digest in input_hashes.items()):
+        raise ValueError("Input/source changed during regression")
+    if any(read_index_identity(path) != identities[name] for name, path in directories.items()):
+        raise ValueError("Index identity changed during regression")
+    if any(len(embedder.cache_reads) != len(questions) or embedder.requests for embedder in embedders.values()):
+        raise ValueError("Expected one cached query embedding per question per index and no model requests")
+    summarize_comparison = lambda rows_: summarize(rows_, ("baseline", "candidate"), ("baseline",), DAILY_STAGES,
+                                                   current_variant="candidate")
+    summary, changes = summarize_comparison(records)
+    legacy_summary, legacy_changes = summarize_comparison(legacy_records)
+    report = {"status": "completed", "evaluation_mode": "daily_entry_additive_mineru_index_comparison",
+              "query_count": len(questions), "answerable_count": len(labels), "summary": summary, "changes": changes,
+              "rows": records, "legacy_group_rows": legacy_records, "legacy_group_summary": legacy_summary,
+              "legacy_group_changes": legacy_changes, "results": results, "insufficient_data_cases": excluded,
+              "index_identities": identities, "added_mineru_count": len(added_ids),
+              "baseline_metadata_and_vectors_unchanged": True, "input_sha256": input_hashes,
+              "source_equivalence_sha256": args.source_equivalence_sha256,
+              "frozen_query_embedding": params, "daily_retriever_config": config(left),
+              "daily_route_config": asdict(left.route_config), "context_policy": {"limit": 8, "token_budget": 4096},
+              "scoring_policy": "Original frozen evidence IDs plus the existing audited dev_07 equivalence. Dense20/BM2520 use the first20 of actual50; Top5 uses selected children; context uses only final formatted citations. MinerU alternatives are shown for separate PDF, row, period, unit and denominator review; their presence alone earns no gold credit.",
+              "new_query_embedding_requests": 0, "cached_query_reads": {name: len(e.cache_reads) for name, e in embedders.items()},
+              "generation_calls": 0, "reranker_calls": 0, "elapsed_seconds": time.perf_counter() - started}
+    with Path(args.output).open("x", encoding="utf-8") as stream:
+        json.dump(report, stream, ensure_ascii=False, indent=2, allow_nan=False)
+    return report
+
+
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ("index-dir", "labels", "query-cache", "frozen-config", "baseline-b-index",
-                 "baseline-d2-index", "baseline-regression", "tokenizer", "native-manifest", "output"):
+    for name in ("index-dir", "labels", "query-cache", "frozen-config",
+                 "baseline-d2-index", "baseline-regression", "tokenizer", "output"):
         p.add_argument("--" + name, type=Path, required=True)
+    p.add_argument("--baseline-b-index", type=Path)
+    p.add_argument("--native-manifest", type=Path)
     p.add_argument("--questions", type=Path, nargs="+", required=True)
     p.add_argument("--comparison-index", type=Path)
     p.add_argument("--comparison-native-manifest", type=Path)
     p.add_argument("--source-equivalence", type=Path)
     p.add_argument("--source-equivalence-sha256")
-    p.add_argument("--daily-entry", action="store_true", help="Use the actual full-index Demo route and shared query runner; preserve frozen labels/cache")
+    p.add_argument("--source-equivalence-index", type=Path, help="Original V1 index bound to the existing dev_07 overlay")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--daily-entry", action="store_true", help="Use the actual full-index Demo route and shared query runner; preserve frozen labels/cache")
+    mode.add_argument("--daily-index-comparison", action="store_true", help="Use the current full-index Demo route on V2 and its additive MinerU candidate")
     p.add_argument("--baseline-source", type=Path, help="Pre-change source snapshot directory, required for --daily-entry")
     p.add_argument("--baseline-source-manifest", type=Path, help="SHA256 manifest binding the source snapshot")
-    return p.parse_args()
+    args = p.parse_args()
+    if args.daily_index_comparison:
+        if not all((args.comparison_index, args.source_equivalence, args.source_equivalence_sha256, args.source_equivalence_index)):
+            p.error("--daily-index-comparison requires --comparison-index, --source-equivalence, --source-equivalence-sha256 and --source-equivalence-index")
+    elif not all((args.baseline_b_index, args.native_manifest)):
+        p.error("--baseline-b-index and --native-manifest are required for the historical evaluation modes")
+    return args
 
 
 def make_context_packer(index_dir, manifest_path, tokenizer_path):
@@ -921,7 +1125,9 @@ def make_context_packer(index_dir, manifest_path, tokenizer_path):
 
 def main():
     args = parse_args()
-    if args.daily_entry:
+    if args.daily_index_comparison:
+        report = evaluate_daily_index_comparison(args)
+    elif args.daily_entry:
         report = evaluate_daily_entry(args)
     elif args.comparison_index:
         if not all((args.comparison_native_manifest, args.source_equivalence, args.source_equivalence_sha256)):
