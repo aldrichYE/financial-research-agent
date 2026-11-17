@@ -158,32 +158,37 @@ FINANCIAL_RAG_INDEX_DIR=/absolute/path/to/the/built/index-directory \
 同口径 20 题对照和真实入口验收见
 [年度表证据恢复交付报告](docs/MAINLINE_EVIDENCE_RECOVERY_V2_20261116.md)。
 
-### 可选的 MinerU 解析与候选建库
+### 本地 MinerU 4.x 解析、切片与候选建库
 
-使用 `scripts/data/fetch_mineru.py` 获取解析结果时，API token 从环境变量
-`MINERU_API_TOKEN` 读取。复用已有输出或共享缓存前，会核对 PDF 和 `middle.json`
-的 SHA256、请求配置及物理页范围。旧凭证或不匹配的结果需要用新输出目录重新获取，
-也可以显式用 `--force` 重新获取。上传时应使用允许交给所选服务的文档。
+MinerU 4.x 的正文、标题、整页文本和表格统一使用 LangChain 的
+`RecursiveCharacterTextSplitter`。正文优先按段落和中文标点分块，使用 `--overlap`
+控制重叠（默认 100 字符）。表格按完整数据行分块，每块保留表头和单位，数据行不重叠。
+`--chunk-size` 默认 512 字符，表格预算包含表头和单位；超长单行独立成块。
+`--chunks-out` 输出正文和表格，候选建库的 `--mineru-chunks` 仍只追加表格。
+
+从原 PDF 开始时，使用已配置本地模型的 `mineru-kit` 4.x。已有 4.x 产物时，
+用新版入口生成的 `--source-manifest` 重新导入。入口直接从父 PDF 取页，重新导入时核验原 PDF、解析结果及物理页映射。
 
 ```bash
-python scripts/data/fetch_mineru.py \
-  --pdf /absolute/path/to/report.pdf --out-dir work/mineru_fetch
+python scripts/data/parse_mineru.py --run-local \
+  --parent-pdf /absolute/path/to/report.pdf --page-range 28-32 \
+  --mineru-kit /absolute/path/to/mineru-kit --mineru-home /absolute/path/to/mineru-home \
+  --doc-id registered_doc_id --out-dir work/mineru4_parse \
+  --chunks-out work/mineru4_parse/chunks.jsonl
 
-python scripts/data/parse_mineru.py \
-  --middle-json work/mineru_fetch/middle.json --pdf /absolute/path/to/report.pdf \
-  --doc-id registered_doc_id --out-dir work/mineru_parse \
-  --chunks-out work/mineru_parse/chunks.jsonl
+python scripts/data/parse_mineru.py --source-manifest work/mineru4_parse/source_manifest.json \
+  --doc-id registered_doc_id --out-dir work/mineru4_cached \
+  --chunks-out work/mineru4_cached/chunks.jsonl
 
 python scripts/retrieval/rebuild_full_indexes.py \
-  --mineru-chunks work/mineru_parse/chunks.jsonl \
+  --mineru-chunks work/mineru4_parse/chunks.jsonl \
   --reuse-index /absolute/path/to/verified/v2-index \
   --output-dir work/mineru_candidate --index-types flat --batch-size 8
 ```
 
-解析可自动读取相邻凭证，迁移过的凭证可通过 `--receipt` 显式指定。关联 PDF
-时必须有覆盖原件全部物理页的有效凭证；仅传 JSON 可本地预览，但不登记 PDF
-来源。候选建库只追加通过表格准入的片段，并复用原索引。验证候选时在页面明确
-选择该索引目录。固定题结果及局限见 [MinerU 候选验证](docs/MINERU_CANDIDATE_20261117.md)。
+仅传 `--middle-json` 可以预览切片。可入库的片段须携带这次本地解析的来源凭证。
+已有 3.x 解析需要用原 PDF 重新生成 4.x 产物后才进入新候选。
+固定题结果及样本范围见 [MinerU 4.2.3 本地验证](docs/MINERU4_LOCAL_20261117.md)。
 
 重建完整 FAISS + BM25 索引：
 
