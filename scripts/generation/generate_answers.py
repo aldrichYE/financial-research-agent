@@ -33,6 +33,7 @@ import evaluate_retrieval as eval_base  # noqa: E402
 import evaluate_routed_retrieval as routed_eval  # noqa: E402
 
 from financial_report_rag.generation.context_formatter import ContextFormatConfig, format_contexts  # noqa: E402
+from financial_report_rag.retrieval.evidence import configure_context_for_index  # noqa: E402
 from financial_report_rag.generation.llm_client import OpenAIChatClient, OpenAIChatConfig  # noqa: E402
 from financial_report_rag.generation.prompt_builder import build_answer_messages, build_summary_evidence_messages  # noqa: E402
 from financial_report_rag.generation.summary_evidence import SummaryEvidenceConfig, build_summary_evidence_pack  # noqa: E402
@@ -63,7 +64,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--index-type", choices=["flat", "ivf", "hnsw"], default="flat")
     parser.add_argument("--bm25-path", default="")
     parser.add_argument("--embedding-model", default="models/bge-large-zh-v1.5")
-    parser.add_argument("--embedding-backend", choices=["sentence-transformers", "flagembedding"], default="sentence-transformers")
+    parser.add_argument("--embedding-backend", choices=["sentence-transformers", "flagembedding", "ollama"], default="sentence-transformers")
     parser.add_argument("--embedding-batch-size", type=int, default=16)
     parser.add_argument("--embedding-max-length", type=int, default=512)
     parser.add_argument("--reranker-model", default="models/bge-reranker-v2-m3")
@@ -452,6 +453,8 @@ def generate_one(
         "dry_run": dry_run,
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "references": formatted.references,
+        "context_token_count": formatted.token_count,
+        "context_skipped": formatted.skipped,
         "context_text": context_text if dry_run else "",
         "messages": messages,
     }
@@ -480,6 +483,7 @@ def main() -> None:
         max_chars_per_context=args.max_chars_per_context,
         max_total_chars=args.max_total_context_chars,
     )
+    context_config = configure_context_for_index(retriever.index_dir, context_config)
     output_path = resolve_path(args.output)
 
     for index, question in enumerate(questions, start=1):

@@ -39,7 +39,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model", default="models/bge-large-zh-v1.5")
     parser.add_argument(
         "--backend",
-        choices=["sentence-transformers", "flagembedding"],
+        choices=["sentence-transformers", "flagembedding", "ollama"],
         default="sentence-transformers",
         help="Mac 本地推荐 sentence-transformers，服务器可改为 flagembedding。",
     )
@@ -59,6 +59,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tokenizer", choices=["jieba", "fallback"], default="jieba")
     parser.add_argument("--include-source", action="store_true", help="把 source 文件名加入 BM25 检索文本。")
     parser.add_argument("--dry-run", action="store_true", help="只打印将要执行的命令，不真正构建索引。")
+    parser.add_argument("--table-strategy", choices=["legacy", "native_facts"], default="legacy")
+    parser.add_argument("--native-manifest", type=Path)
+    parser.add_argument("--native-python", default=sys.executable)
+    parser.add_argument("--include-native-prose", action="store_true")
+    parser.add_argument("--reuse-index", type=Path)
+    parser.add_argument("--embedding-endpoint", default="http://127.0.0.1:11434")
+    parser.add_argument("--query-instruction", default=None)
     return parser.parse_args()
 
 
@@ -169,6 +176,9 @@ def write_rebuild_manifest(args: argparse.Namespace, faiss_command: list[str], b
 def main() -> None:
     """顺序执行 FAISS 与 BM25 索引重建。"""
     args = parse_args()
+    if args.table_strategy == "native_facts":
+        build_native_indexes(args)
+        return
     chunks_path = resolve_path(args.chunks)
     if not chunks_path.exists() and not args.dry_run:
         raise SystemExit(f"完整 chunks 文件不存在：{display_path(chunks_path)}")
@@ -187,6 +197,57 @@ def main() -> None:
 
     manifest_path = write_rebuild_manifest(args, faiss_command, bm25_command)
     print(f"rebuild_manifest: {display_path(manifest_path)}")
+
+
+def build_native_indexes(args):
+    """Use the same production chunks, embedding and index contracts for facts."""
+    if not args.native_manifest:
+        raise SystemExit("native_facts requires --native-manifest")
+    if args.backend != "ollama" or args.model != "qwen3-embedding:0.6b":
+        raise SystemExit("native_facts currently requires verified qwen3-embedding:0.6b via ollama; legacy model options remain available")
+    if args.limit or args.no_normalize or args.metric != "ip" or args.index_types != ["flat"] or args.include_source:
+        raise SystemExit("native_facts currently requires full normalized flat/IP indexes without --include-source")
+    output = resolve_path(args.output_dir)
+    command = [args.native_python, str(ROOT / "scripts/processing/build_chunks.py"),
+               "--table-strategy", "native_facts", "--native-manifest", str(args.native_manifest.resolve()),
+               "--output", str(output / "ingestion/chunks.jsonl")]
+    if args.chunks:
+        command.extend(["--base-chunks", str(resolve_path(args.chunks))])
+    if args.include_native_prose:
+        command.append("--include-native-prose")
+    if args.dry_run:
+        run_command(command, True)
+        print("Then embed accepted chunks and build FAISS/BM25 with immutable metadata")
+        return
+    if output.exists() and any(output.iterdir()):
+        raise FileExistsError("Choose a fresh output directory; historical indexes are preserved")
+    run_command(command, False)
+    sys.path.insert(0, str(ROOT / "src"))
+    from financial_report_rag.retrieval.embeddings import EmbeddingConfig, FlagEmbeddingModel
+    from financial_report_rag.retrieval.index_builder import build_index
+    from financial_report_rag.utils import read_jsonl
+    instruction = args.query_instruction
+    if instruction is None:
+        instruction = ("Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: "
+                       if args.backend == "ollama" else EmbeddingConfig().query_instruction)
+    config = EmbeddingConfig(model_name=args.model, backend=args.backend, batch_size=args.batch_size,
+                             max_length=args.max_length, normalize=True, use_fp16=args.use_fp16,
+                             endpoint=args.embedding_endpoint, query_instruction=instruction)
+    evidence = output / "evidence_manifest.json"
+    manifest = json.loads((output / "ingestion/evidence_manifest.json").read_text())
+    manifest["native_python"] = str(Path(args.native_python).absolute())
+    with evidence.open("x", encoding="utf-8") as handle:
+        json.dump(manifest, handle, ensure_ascii=False, indent=2)
+    embedder = FlagEmbeddingModel(config)
+    try:
+        result = build_index(list(read_jsonl(output / "ingestion/chunks.jsonl")), output, embedder,
+                             reuse_index=args.reuse_index, tokenizer=args.tokenizer, evidence_manifest=evidence)
+    except Exception as exc:
+        with (output / "build_failure.json").open("x", encoding="utf-8") as handle:
+            json.dump({"status": "failed", "error": str(exc), "embedding_requests": embedder.requests},
+                      handle, ensure_ascii=False, indent=2)
+        raise
+    print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

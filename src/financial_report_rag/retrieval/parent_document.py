@@ -9,6 +9,7 @@ from typing import Literal
 from .hybrid_retriever import HybridSearchResult
 from .reranker import RerankResult
 from .vector_store import SearchResult
+from .evidence import has_complete_evidence_text, is_native_evidence, legacy_evidence_text
 
 ParentMode = Literal["none", "page", "window"]
 SearchLikeResult = SearchResult | HybridSearchResult | RerankResult
@@ -38,7 +39,9 @@ class ParentDocumentStore:
         max_chars: int = 0,
     ) -> dict:
         """把命中的 child chunk 回填为 page/window 级 parent chunk。"""
-        if mode == "none":
+        if mode == "none" or is_native_evidence(child_chunk):
+            # Native tables have explicit row/table parents; page expansion would
+            # replace their identity and mix unrelated tables before readback.
             return deepcopy(child_chunk)
 
         source = str(child_chunk.get("source") or child_chunk.get("doc_id") or "")
@@ -51,8 +54,10 @@ class ParentDocumentStore:
         if not parent_text:
             return deepcopy(child_chunk)
 
-        anchor_text = str(child_chunk.get("text") or "")
-        parent_text = trim_around_anchor(parent_text, anchor_text, max_chars=max_chars)
+        complete = has_complete_evidence_text(child_chunk)
+        anchor_text = legacy_evidence_text(child_chunk) if complete else str(child_chunk.get("text") or "")
+        if not complete:
+            parent_text = trim_around_anchor(parent_text, anchor_text, max_chars=max_chars)
         parent_id = make_parent_id(source, parent_pages, mode)
         parent_chunk = deepcopy(child_chunk)
         parent_chunk.update(
@@ -74,8 +79,30 @@ class ParentDocumentStore:
                 "child_chunk_id": child_chunk.get("chunk_id"),
             }
         )
+        if complete:
+            parent_chunk["embedding_text"] = parent_text
+            parent_chunk["evidence_text"] = parent_text
         parent_chunk["metadata"] = metadata
         parent_chunk["child_hits"] = [child_hit_metadata(child_chunk)]
+        # Keep protected evidence as objects. The formatter budgets each original
+        # hit first, then optional neighbors, and never treats a whole parent
+        # page as one indivisible table/B block.
+        protected, prose_neighbors = [], []
+        seen_ids = set()
+        for page in parent_pages:
+            for item in self.page_chunks.get(source, {}).get(page, []):
+                key = str(item.get("chunk_id") or "")
+                if key in seen_ids:
+                    continue
+                if has_complete_evidence_text(item):
+                    protected.append(child_hit_metadata(item))
+                else:
+                    prose_neighbors.append(child_hit_metadata(item))
+                seen_ids.add(key)
+        if protected:
+            parent_chunk["parent_evidence"] = protected
+            parent_chunk["parent_prose"] = prose_neighbors
+            parent_chunk["parent_prose_text"] = self._join_pages(source, parent_pages, prose_only=True)
         return parent_chunk
 
     def _parent_pages(self, source: str, child_pages: list[int], mode: ParentMode, window_pages: int) -> list[int]:
@@ -87,12 +114,14 @@ class ParentDocumentStore:
         end = max(child_pages) + max(0, window_pages)
         return sorted(page for page in available if start <= page <= end)
 
-    def _join_pages(self, source: str, pages: list[int]) -> str:
+    def _join_pages(self, source: str, pages: list[int], prose_only: bool = False) -> str:
         """把 parent 页内的 child chunk 重新拼接成上下文。"""
         page_texts: list[str] = []
         for page in pages:
             chunks = self.page_chunks.get(source, {}).get(page, [])
-            texts = [str(chunk.get("text") or "").strip() for chunk in chunks if str(chunk.get("text") or "").strip()]
+            texts = [legacy_evidence_text(chunk) for chunk in chunks
+                     if not is_native_evidence(chunk) and legacy_evidence_text(chunk)
+                     and not (prose_only and has_complete_evidence_text(chunk))]
             if not texts:
                 continue
             page_text = "\n".join(dedupe_keep_order(texts))
@@ -132,12 +161,21 @@ def expand_results_to_parents(
             max_chars=max_chars,
         )
         parent_id = str(parent_chunk.get("parent_id") or parent_chunk.get("chunk_id") or "")
+        hit = child_hit_metadata(result.chunk)
+        hit["_context_hit_rank"] = result.rank
+        hit["_context_hit_score"] = result.score
         if parent_id in parent_positions:
             existing = expanded[parent_positions[parent_id]].chunk
-            existing.setdefault("child_hits", []).append(child_hit_metadata(result.chunk))
+            existing.setdefault("child_hits", []).append(hit)
             continue
+        if "child_hits" in parent_chunk:
+            parent_chunk["child_hits"] = [hit]
         parent_positions[parent_id] = len(expanded)
-        expanded.append(copy_result_with_chunk(result, parent_chunk))
+        copied = copy_result_with_chunk(result, parent_chunk)
+        # Parent dedup renumbers result ranks below. Preserve input rank only
+        # for evidence budgeting; candidate ordering/scores remain unchanged.
+        copied._context_input_rank = result.rank
+        expanded.append(copied)
         if top_k is not None and len(expanded) >= top_k:
             break
 
@@ -201,14 +239,10 @@ def make_parent_id(source: str, pages: list[int], mode: ParentMode) -> str:
 
 def child_hit_metadata(chunk: dict) -> dict:
     """记录 parent 来源于哪些 child chunk 命中。"""
-    return {
-        "chunk_id": chunk.get("chunk_id"),
-        "source": chunk.get("source"),
-        "pages": chunk.get("pages"),
-        "text": chunk.get("text"),
-        "chunk_type": chunk.get("chunk_type"),
-        "has_table": chunk.get("has_table"),
-    }
+    # Native readback needs the complete immutable chunk contract, including
+    # renderer/source hashes. Do not reduce a neighbor to an unverified string.
+    return {key: deepcopy(value) for key, value in chunk.items()
+            if key not in {"_parent_order", "parent_evidence", "parent_prose", "parent_prose_text", "child_hits"}}
 
 
 def dedupe_keep_order(texts: list[str]) -> list[str]:

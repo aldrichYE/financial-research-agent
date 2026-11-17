@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import time
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +28,9 @@ from financial_report_rag.generation.context_formatter import (  # noqa: E402
 )
 from financial_report_rag.generation.llm_client import OpenAIChatClient, OpenAIChatConfig  # noqa: E402
 from financial_report_rag.generation.prompt_builder import build_answer_messages  # noqa: E402
+from financial_report_rag.retrieval.evidence import configure_context_for_index  # noqa: E402
+from financial_report_rag.retrieval.index_identity import read_index_identity  # noqa: E402
+from financial_report_rag.retrieval.routed_retriever import RoutedRetriever, RoutedRetrieverConfig  # noqa: E402
 
 
 DEFAULT_MAX_TOKENS = 900
@@ -49,7 +54,8 @@ class DemoConfig:
 
     index_dir: str = "data/processed/indexes/bge_large_zh_v15"
     index_type: str = "flat"
-    bm25_path: str = "data/processed/indexes/bge_large_zh_v15/bm25.pkl"
+    bm25_path: str = ""
+    index_identity: str = ""
     embedding_model: str = "models/bge-large-zh-v1.5"
     reranker_model: str = "models/bge-reranker-v2-m3"
     compare_rewrite_file: str = "data/processed/query_rewrites/compare_financial_table_no_unit_rule.jsonl"
@@ -117,9 +123,39 @@ def build_args(config: DemoConfig) -> SimpleNamespace:
 
 
 @st.cache_resource(show_spinner=False)
-def load_retriever(config: DemoConfig) -> gen.GenerationRoutedRetriever:
-    """加载一次索引和模型，后续交互复用。"""
-    return gen.build_retriever(build_args(config))
+def load_retriever(config: DemoConfig, question_type: str = "fact"):
+    """Cache the selected index identity; fact needs no compare-only resources."""
+    args = build_args(config)
+    if question_type == "fact":
+        return RoutedRetriever(
+            RoutedRetrieverConfig(
+                index_dir=config.index_dir, index_type=config.index_type, bm25_path=config.bm25_path,
+                embedding_model=args.embedding_model, embedding_backend=args.embedding_backend,
+                embedding_batch_size=args.embedding_batch_size, embedding_max_length=args.embedding_max_length,
+                normalize_embeddings=not args.no_normalize, use_fp16=args.use_fp16,
+                reranker_model=args.reranker_model, reranker_backend=args.reranker_backend,
+                reranker_batch_size=args.reranker_batch_size, reranker_max_length=args.reranker_max_length,
+                vector_weight=args.vector_weight, bm25_weight=args.bm25_weight, fusion=args.fusion, rrf_k=args.rrf_k,
+            ),
+            route_config=gen.routed_eval.routed_config_from_args(args), base_dir=ROOT,
+        )
+    return gen.build_retriever(args)
+
+
+def retrieve_question(retriever, question: dict):
+    """Keep the existing fact and generation route interfaces at the UI edge."""
+    if question["question_type"] == "fact":
+        return retriever.retrieve(question["query"], question_type=question["question_type"])
+    return retriever.retrieve_question(question)
+
+
+def render_index_identity(identity: dict) -> None:
+    st.caption(f"所用索引：{identity['index_dir']}")
+    st.caption(f"索引身份：{identity['identity_id']}")
+    st.caption(f"Embedding：{identity['model']}（{identity['backend']}） · "
+               f"片段：{identity['chunk_count']} · 事实块：{identity['fact_chunk_count']}")
+    with st.expander("索引登记与文件校验", expanded=False):
+        st.json(identity)
 
 
 def build_client(api_key: str, base_url: str, model: str, timeout: float, max_tokens: int) -> OpenAIChatClient:
@@ -324,8 +360,20 @@ def render_contexts(formatted) -> None:
             st.write(context.text)
 
 
+def retrieval_run_record(result: dict) -> dict:
+    """Export only retrieval evidence and per-query usage, without credentials."""
+    formatted = result["formatted"]
+    return {"index_identity": result["index_identity"], "query": result["query"],
+            "question_type": result["question_type"], "context": formatted.text,
+            "references": formatted.references, "token_count": formatted.token_count,
+            "skipped": formatted.skipped, "embedding_usage": result["embedding_usage"],
+            "elapsed_seconds": result["elapsed_seconds"]}
+
+
 def render_result(result: dict) -> None:
     """渲染一次问答结果。"""
+    if result.get("index_identity"):
+        render_index_identity(result["index_identity"])
     st.success(f"检索完成：策略 `{result['strategy']}`，进入上下文资料 {len(result['formatted'].contexts)} 条。")
     render_status_cards(
         [
@@ -349,12 +397,24 @@ def render_result(result: dict) -> None:
             render_pdf_downloads(result["formatted"].references)
 
     with evidence_tab:
-        st.subheader("进入生成模型的证据")
+        st.subheader("上下文证据")
         render_contexts(result["formatted"])
+        if result["formatted"].token_count is not None:
+            st.caption(f"完整上下文 token 数：{result['formatted'].token_count}")
+        if result["formatted"].skipped:
+            with st.expander("未纳入上下文的证据及原因"):
+                st.json(result["formatted"].skipped)
 
     with prompt_tab:
         st.subheader("完整 Prompt")
         st.json(result["messages"])
+
+    record = result.get("run_record")
+    if record is not None:
+        with st.expander("本次检索运行记录（含用量与完整上下文）", expanded=False):
+            st.json(record)
+            st.download_button("下载本次检索记录", data=json.dumps(record, ensure_ascii=False, indent=2),
+                               file_name="financial_rag_retrieval_record.json", mime="application/json")
 
 
 def main() -> None:
@@ -367,11 +427,26 @@ def main() -> None:
         unsafe_allow_html=True,
     )
 
-    config = DemoConfig()
+    identity, index_error = None, None
     with st.sidebar:
         st.header("运行配置")
-        st.caption("一键切换 GPT / DeepSeek。若想只看检索证据，可以手动打开 dry-run。")
-        dry_run = st.checkbox("只检索，不调用 API", value=False)
+        selected_directory = st.text_input(
+            "索引目录", value=os.environ.get("FINANCIAL_RAG_INDEX_DIR", DemoConfig.index_dir), key="index_directory",
+            help="明确选择已有索引目录；不会自动换到其他索引。",
+        )
+        try:
+            selected_path = Path(selected_directory).expanduser()
+            if not selected_path.is_absolute():
+                selected_path = ROOT / selected_path
+            identity = read_index_identity(selected_path)
+            render_index_identity(identity)
+            if identity["fact_chunk_count"]:
+                st.caption("完整证据上下文预算：4096 tokens（包含引用头；超预算整块跳过）。")
+        except (OSError, ValueError, TypeError) as exc:
+            index_error = str(exc)
+            st.error(f"所选索引不可用：{index_error}")
+        st.caption("事实题使用既有 hybrid Top5 + parent window 路线。比较/汇总保留原有路线。")
+        dry_run = st.checkbox("只检索证据（不调用生成模型）", value=True, key="retrieval_only")
         provider_config = render_provider_config(default_timeout=90)
 
         st.divider()
@@ -406,12 +481,17 @@ def main() -> None:
         value=st.session_state.get("query", "比亚迪2026 Q1 营收多少"),
         height=90,
     )
-    run = st.button("开始问答", type="primary", width="stretch")
+    run = st.button("开始问答", type="primary", width="stretch", disabled=identity is None)
+    if identity is None:
+        st.info("请在左侧明确选择可用索引。当前未加载其他索引。")
+        return
+    config = DemoConfig(index_dir=identity["index_dir"], bm25_path=identity["bm25_path"],
+                        index_identity=identity["identity_id"])
 
     if not run:
         last_result = st.session_state.get("last_demo_result")
-        if last_result:
-            st.caption("以下为上一次问答结果。修改问题后，请重新点击“开始问答”刷新。")
+        if last_result and last_result.get("index_identity", {}).get("identity_id") == identity["identity_id"]:
+            st.caption("以下为当前索引的上一次问答结果。修改问题后，请重新点击“开始问答”刷新。")
             render_result(last_result)
         else:
             st.info("可以先点一个示例问题，也可以直接输入自己的问题。")
@@ -421,20 +501,27 @@ def main() -> None:
         st.warning("请先输入问题。")
         return
 
-    api_key = os.getenv(provider_config["api_key_env"], "")
+    api_key = "" if dry_run else os.getenv(provider_config["api_key_env"], "")
     if not dry_run and not api_key:
         st.error(f"没有读取到环境变量 `{provider_config['api_key_env']}`。可以先勾选 dry-run，或在终端设置 API Key 后重启 Demo。")
         return
 
-    with st.spinner("正在加载索引、执行混合召回和 rerank..."):
-        retriever = load_retriever(config)
+    retrieval_started = time.perf_counter()
+    with st.spinner("正在加载所选索引并检索证据..."):
+        retriever = load_retriever(config, question_type)
+        embedder = getattr(retriever, "embedder", None)
+        request_start = len(getattr(embedder, "requests", []))
         question = {
             "question_id": "demo_001",
             "question_type": question_type,
             "query": query.strip(),
         }
-        routed = retriever.retrieve_question(question)
-        context_config = ContextFormatConfig(max_contexts=8, max_chars_per_context=1800, max_total_chars=9000)
+        routed = retrieve_question(retriever, question)
+        native_index = identity["fact_chunk_count"] > 0
+        context_config = configure_context_for_index(retriever.index_dir,
+            ContextFormatConfig(max_contexts=8, max_chars_per_context=0 if native_index else 1800,
+                                max_total_chars=0 if native_index else 9000,
+                                token_budget=4096 if native_index else None))
         formatted = format_contexts(
             routed.results,
             context_config,
@@ -442,6 +529,12 @@ def main() -> None:
             question_type=routed.question_type,
         )
         messages = build_answer_messages(question["query"], routed.question_type, formatted.text)
+        requests = [dict(request) for request in getattr(embedder, "requests", [])[request_start:]]
+        prompt_tokens = (sum(request["prompt_eval_count"] for request in requests)
+                         if requests and all(isinstance(request.get("prompt_eval_count"), int) for request in requests) else None)
+        usage = {"requests": requests, "request_count": len(requests), "prompt_eval_count": prompt_tokens,
+                 "model_digest": getattr(embedder, "model_digest", "")}
+        retrieval_elapsed = time.perf_counter() - retrieval_started
 
     if dry_run:
         answer = "当前为 dry-run 模式，只展示检索证据和 prompt，未调用生成模型。"
@@ -463,7 +556,12 @@ def main() -> None:
         "messages": messages,
         "question_type": routed.question_type,
         "strategy": routed.strategy,
+        "index_identity": identity,
+        "query": question["query"],
+        "embedding_usage": usage,
+        "elapsed_seconds": retrieval_elapsed,
     }
+    result["run_record"] = retrieval_run_record(result)
     st.session_state["last_demo_result"] = result
     render_result(result)
 

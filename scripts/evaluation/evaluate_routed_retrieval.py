@@ -41,7 +41,7 @@ from financial_report_rag.retrieval.compare_rewriter import (  # noqa: E402
     compare_rewrite_queries,
     load_compare_rewrites,
 )
-from financial_report_rag.retrieval.embeddings import EmbeddingConfig, FlagEmbeddingModel  # noqa: E402
+from financial_report_rag.retrieval.embeddings import EmbeddingConfig, FlagEmbeddingModel, embedding_config_from_manifest  # noqa: E402
 from financial_report_rag.retrieval.hybrid_retriever import HybridSearchResult, fuse_results, result_key  # noqa: E402
 from financial_report_rag.retrieval.parent_document import (  # noqa: E402
     ParentDocumentStore,
@@ -79,7 +79,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ks", nargs="+", type=int, default=[5, 8])
     parser.add_argument("--match-level", choices=["doc", "page"], default="page")
     parser.add_argument("--embedding-model", default="models/bge-large-zh-v1.5")
-    parser.add_argument("--embedding-backend", choices=["sentence-transformers", "flagembedding"], default="sentence-transformers")
+    parser.add_argument("--embedding-backend", choices=["sentence-transformers", "flagembedding", "ollama"], default="sentence-transformers")
     parser.add_argument("--embedding-batch-size", type=int, default=16)
     parser.add_argument("--max-length", type=int, default=512)
     parser.add_argument("--no-normalize", action="store_true")
@@ -165,14 +165,11 @@ def load_vector_resources(args: argparse.Namespace, index_dir: Path):
     """加载 embedding、FAISS 和 chunk 元数据。"""
     manifest = eval_base.load_manifest(index_dir)
     metadata = load_chunk_metadata(index_dir / "chunks_meta.jsonl")
-    config = EmbeddingConfig(
-        model_name=manifest.get("model", args.embedding_model),
-        backend=manifest.get("backend", args.embedding_backend),
-        batch_size=args.embedding_batch_size,
-        max_length=manifest.get("max_length", args.max_length),
-        normalize=manifest.get("normalize", not args.no_normalize),
-        use_fp16=manifest.get("use_fp16", args.use_fp16),
-    )
+    config = embedding_config_from_manifest(manifest, EmbeddingConfig(
+        model_name=args.embedding_model, backend=args.embedding_backend,
+        batch_size=args.embedding_batch_size, max_length=args.max_length,
+        normalize=not args.no_normalize, use_fp16=args.use_fp16,
+    ))
     embedder = FlagEmbeddingModel(config)
     index = load_faiss_index(index_dir / f"faiss_{args.index_type}.index")
     return embedder, index, metadata, manifest

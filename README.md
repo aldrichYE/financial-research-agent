@@ -10,7 +10,9 @@ PDF 解析 -> 表格保护切块 -> FAISS Dense 索引 + BM25 索引
         -> 父文档扩展 -> 证据约束生成 -> 规则评测 + LLM Judge
 ```
 
-## 当前结果
+## 历史基线结果
+
+以下指标来自既有 routed_v17 的 120 题评测。Docling 和日常入口的 20 题验证见后文对应报告。
 
 数据与评测集：
 
@@ -67,12 +69,13 @@ src/financial_report_rag/  可复用核心代码
 
 ## 环境准备
 
-建议使用当前项目的 Homebrew Python 虚拟环境：
+使用 Python 3.11 或以上，在项目根目录创建虚拟环境：
 
 ```bash
 cd /path/to/financial_research_assistant
-source .venv-brew/bin/activate
-pip install -r requirements.txt
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 ```
 
 本地模型默认放在：
@@ -96,13 +99,64 @@ Demo 支持输入问题、展示路由策略、召回证据、引用来源和最
 
 ```bash
 cd /path/to/financial_research_assistant
-source .venv-brew/bin/activate
-streamlit run demo/app.py
+source .venv/bin/activate
+FINANCIAL_RAG_INDEX_DIR=/absolute/path/to/index streamlit run demo/app.py
 ```
 
 更多说明见 [docs/demo.md](docs/demo.md)。
 
 ## 常用命令
+
+原生表事实处理已接入正式入口，使用单一策略参数 `--table-strategy native_facts`。
+已审核的单页两列键值表，以及经显式来源审读的单层年度比较原生片段生成完整事实；
+年度片段仅覆盖自身原生行，不自动连接下一页，不将片段完整等同于逻辑整表完整。
+不支持的表型或来源关联不完整的表进入
+`ingestion/table_reviews.json`。普通正文继续使用现有切片函数，已有索引可保留并校验复用。
+当前验证配置是本地 `qwen3-embedding:0.6b`、FAISS Flat/IP、jieba，以及显式登记的
+Docling 原 PDF/JSON、来源关联和 tokenizer。Docling 可使用独立 Python 环境，依赖见
+`requirements-docling.txt`。正式源码映射、完整命令、测试与固定 20 题回归见
+[主链集成交付报告](docs/FINANCIAL_RAG_MAINLINE_INTEGRATION_V1_20261116.md)。
+
+```bash
+python scripts/retrieval/rebuild_full_indexes.py \
+  --table-strategy native_facts \
+  --native-manifest /absolute/path/to/reviewed/native_manifest.json \
+  --native-python /absolute/path/to/docling-environment/bin/python \
+  --chunks /absolute/path/to/accepted/chunks_meta.jsonl \
+  --output-dir /absolute/path/to/a/new/index-directory \
+  --backend ollama --model qwen3-embedding:0.6b \
+  --batch-size 8 --index-types flat --tokenizer jieba
+
+python scripts/retrieval/search_hybrid.py \
+  --index-dir /absolute/path/to/the/built/index-directory \
+  --query '查询原生表格事实' --with-context --context-token-budget 4096
+```
+
+建库目标必须是新目录；可加 `--reuse-index` 从身份、文本和向量均核验一致的索引复用。
+新语料若没有已有片段，传 `--chunks ''` 会从登记的 Docling 文本对象构建正文片段。
+表格审核关联不会由解析器自动批准；原生表事实的实际入库前会再次核验来源。
+生成脚本和 Demo 选择带 `evidence_manifest.json` 的索引后，会自动使用原生来源回读。
+
+日常 Demo 可用 `FINANCIAL_RAG_INDEX_DIR` 指定可见的初始索引目录，也可在侧栏明确输入
+其他索引目录。Dense、BM25 和来源登记随同一个目录加载；界面与查询结果显示实际
+索引路径、manifest SHA、模型及片段数量。加载失败直接显示错误，不自动回退旧库。
+默认“仅检索”不调用生成模型；事实题使用正式 `RoutedRetriever`，无需比较题改写文件。
+原比较题与总结题配置保持原入口，其模型和配置资源需要单独具备。
+
+```bash
+FINANCIAL_RAG_INDEX_DIR=/absolute/path/to/the/built/index-directory \
+  .venv/bin/python -m streamlit run demo/app.py
+
+.venv/bin/python scripts/retrieval/search_hybrid.py \
+  --index-dir /absolute/path/to/the/built/index-directory \
+  --query '比亚迪2024年的研发人员有多少人？' \
+  --vector-weight 0.6 --bm25-weight 0.4 \
+  --with-context --context-token-budget 4096
+```
+
+切回旧库时显式更改侧栏目录或 `--index-dir`；旧索引不被覆盖。新表型支持条件、
+同口径 20 题对照和真实入口验收见
+[年度表证据恢复交付报告](docs/MAINLINE_EVIDENCE_RECOVERY_V2_20261116.md)。
 
 重建完整 FAISS + BM25 索引：
 
@@ -110,8 +164,8 @@ streamlit run demo/app.py
 python scripts/retrieval/rebuild_full_indexes.py \
   --chunks data/processed/chunks/chunks_boundary.jsonl \
   --output-dir data/processed/indexes/bge_large_zh_v15 \
-  --embedding-model models/bge-large-zh-v1.5 \
-  --embedding-backend sentence-transformers \
+  --model models/bge-large-zh-v1.5 \
+  --backend sentence-transformers \
   --tokenizer jieba
 ```
 

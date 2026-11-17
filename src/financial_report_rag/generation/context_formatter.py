@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from financial_report_rag.retrieval.parent_document import SearchLikeResult
+from financial_report_rag.retrieval.evidence import (
+    count_context_tokens, has_complete_evidence_text, is_native_evidence,
+    legacy_evidence_text, resolve_chunk_evidence,
+)
 
 
 @dataclass
@@ -19,6 +23,11 @@ class ContextFormatConfig:
     child_hit_max_chars: int = 1200
     snippet_window_chars: int = 1200
     max_snippets_per_context: int = 2
+    evidence_resolver: object | None = None
+    evidence_scope: dict | None = None
+    tokenizer: object | None = None
+    token_budget: int | None = None
+    native_readback: bool = True
 
 
 @dataclass
@@ -31,6 +40,8 @@ class FormattedContext:
     chunk_id: str
     score: float
     text: str
+    evidence_ref: dict | None = None
+    fact_ids: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -40,6 +51,8 @@ class FormattedContexts:
     text: str
     references: list[dict]
     contexts: list[FormattedContext]
+    skipped: list[dict] = field(default_factory=list)
+    token_count: int | None = None
 
 
 def format_contexts(
@@ -50,38 +63,141 @@ def format_contexts(
 ) -> FormattedContexts:
     """把检索结果转换成带编号的资料块。"""
     config = config or ContextFormatConfig()
+    tokenizer = config.tokenizer or getattr(config.evidence_resolver, "tokenizer", None)
+    if config.token_budget is not None:
+        if type(config.token_budget) is not int or config.token_budget <= 0:
+            raise ValueError("token_budget must be a positive integer")
+        count_context_tokens("", tokenizer)
     contexts: list[FormattedContext] = []
+    skipped: list[dict] = []
+    seen: set[str] = set()
     total_chars = 0
 
-    for result in results[: config.max_contexts]:
-        chunk = result.chunk
-        text = build_context_text(chunk, query=query, question_type=question_type, config=config)
-        if not text:
+    for result, chunk in _context_candidates(results, config.max_contexts):
+        chunk_id = str(chunk.get("chunk_id") or "")
+        if len(contexts) >= config.max_contexts:
+            skipped.append({"chunk_id": chunk_id, "code": "context_count_limit"})
             continue
-        text = text[: config.max_chars_per_context].strip()
-        if total_chars + len(text) > config.max_total_chars:
+        native = is_native_evidence(chunk)
+        whole = has_complete_evidence_text(chunk)
+        evidence_ref = None
+        fact_ids = list(chunk.get("fact_ids") or [])
+        if native and config.native_readback:
+            resolved = resolve_chunk_evidence(
+                chunk, config.evidence_resolver, config.evidence_scope,
+                config.token_budget or 32768,
+            )
+            if not resolved["ok"]:
+                skipped.append({"chunk_id": chunk_id, **resolved["failure"]})
+                continue
+            evidence = resolved["evidence"]
+            text, key = evidence["text"], evidence["dedup_key"]
+            evidence_ref = evidence["chunk_ref"]
+            fact_ids = evidence.get("fact_ids", fact_ids)
+        else:
+            text = build_context_text(chunk, query=query, question_type=question_type, config=config)
+            key = "chunk:" + chunk_id
+        if not text:
+            skipped.append({"chunk_id": chunk_id, "code": "missing_evidence_text"})
+            continue
+        if key in seen:
+            skipped.append({"chunk_id": chunk_id, "code": "duplicate_evidence"})
+            continue
+        if config.max_chars_per_context > 0 and len(text) > config.max_chars_per_context:
+            if whole:
+                skipped.append({"chunk_id": chunk_id, "code": "whole_evidence_char_budget"})
+                continue
+            text = text[: config.max_chars_per_context].strip()
+        if config.max_total_chars > 0 and total_chars + len(text) > config.max_total_chars:
             remaining = config.max_total_chars - total_chars
+            if whole:
+                skipped.append({"chunk_id": chunk_id, "code": "whole_evidence_total_char_budget"})
+                continue
             if remaining <= 100:
-                break
+                skipped.append({"chunk_id": chunk_id, "code": "ordinary_context_total_char_budget"})
+                continue
             text = text[:remaining].strip()
+        record = (getattr(config.evidence_resolver, "records", {}).get((evidence_ref or {}).get("doc_id"), {})
+                  if evidence_ref is not None else {})
+        verified_pages = (evidence_ref or {}).get("physical_pages") or ([evidence_ref["physical_page"]]
+                          if evidence_ref and "physical_page" in evidence_ref else None)
         context = FormattedContext(
             index=len(contexts) + 1,
-            source=str(chunk.get("source") or ""),
-            pages=parse_pages(chunk.get("pages") or []),
-            chunk_id=str(chunk.get("chunk_id") or ""),
+            source=str(record.get("pdf_path") or chunk.get("source") or chunk.get("doc_id") or ""),
+            pages=parse_pages(verified_pages or chunk.get("pages") or []),
+            chunk_id=chunk_id,
             score=float(result.score),
             text=text,
+            evidence_ref=evidence_ref,
+            fact_ids=fact_ids,
         )
+        if config.token_budget is not None:
+            proposed_tokens = count_context_tokens(render_context_text(contexts + [context]), tokenizer)
+            if proposed_tokens > config.token_budget:
+                skipped.append({"chunk_id": chunk_id, "code": "joined_context_over_budget",
+                                "tokens_if_included": proposed_tokens})
+                continue
+        seen.add(key)
         contexts.append(context)
         total_chars += len(text)
-        if total_chars >= config.max_total_chars:
+        if config.max_total_chars > 0 and total_chars >= config.max_total_chars:
             break
 
+    text = render_context_text(contexts)
     return FormattedContexts(
-        text=render_context_text(contexts),
+        text=text,
         references=[context_reference(context) for context in contexts],
         contexts=contexts,
+        skipped=skipped,
+        token_count=count_context_tokens(text, tokenizer) if tokenizer is not None and text else (0 if tokenizer is not None else None),
     )
+
+
+def _context_candidates(results: list[SearchLikeResult], max_contexts: int):
+    """Consider ranked child hits before optional parent neighbors.
+
+    Input retrieval results and final cited blocks both remain limited by
+    max_contexts. Parent expansion keeps complete hits separate, so an oversized
+    parent never causes an otherwise fitting original B hit to disappear.
+    """
+    primary, optional = [], []
+    selected = results[:max_contexts]
+    restore_child_ranks = any(hasattr(result, "_context_input_rank") for result in selected)
+    for result in selected:
+        chunk = result.chunk
+        protected = chunk.get("parent_evidence")
+        input_rank = getattr(result, "_context_input_rank", result.rank)
+        if not isinstance(protected, list):
+            primary.append((input_rank, result, chunk))
+            continue
+        hits = [hit for hit in chunk.get("child_hits", []) if isinstance(hit, dict)]
+        hit_ids = {hit.get("chunk_id") for hit in hits}
+        for hit in hits:
+            # Use the actual child object. Copying the parent would accidentally
+            # inherit a protected embedding_text, unrelated hits or references.
+            rank = hit.get("_context_hit_rank", input_rank)
+            score = hit.get("_context_hit_score", result.score)
+            primary.append((rank, replace(result, score=score), hit))
+        prose = chunk.get("parent_prose_text", "")
+        ordinary = {"chunk_id": str(chunk.get("chunk_id", "")) + "-prose",
+                    "doc_id": chunk.get("doc_id"), "source": chunk.get("source"),
+                    "pages": chunk.get("pages", []), "text": prose, "chunk_type": "parent_prose"}
+        if not hits and prose:
+            primary.append((input_rank, result, ordinary))
+        for neighbor in protected:
+            if isinstance(neighbor, dict) and neighbor.get("chunk_id") not in hit_ids:
+                optional.append((result, neighbor))
+        prose_neighbors = chunk.get("parent_prose")
+        if isinstance(prose_neighbors, list):
+            optional.extend((result, neighbor) for neighbor in prose_neighbors
+                            if isinstance(neighbor, dict) and neighbor.get("chunk_id") not in hit_ids)
+        elif hits and prose and prose not in {str(hit.get("text", "")).strip() for hit in hits}:
+            optional.append((result, ordinary))
+    # This restores original hit order after page-parent dedup; it does not
+    # modify the retrieval results, fused scores or candidate ordering.
+    if restore_child_ranks:
+        primary.sort(key=lambda entry: entry[0])
+    return [(result, chunk) for _, result, chunk in primary] + optional
 
 
 def render_context_text(contexts: list[FormattedContext]) -> str:
@@ -103,17 +219,24 @@ def render_context_text(contexts: list[FormattedContext]) -> str:
 
 def context_reference(context: FormattedContext) -> dict:
     """生成结构化引用，便于后续保存到 JSONL。"""
-    return {
+    reference = {
         "ref_id": f"资料{context.index}",
         "source": context.source,
         "pages": context.pages,
         "chunk_id": context.chunk_id,
         "score": context.score,
     }
+    if context.evidence_ref is not None:
+        reference["native_evidence_ref"] = context.evidence_ref
+    if context.fact_ids:
+        reference["fact_ids"] = context.fact_ids
+    return reference
 
 
 def build_context_text(chunk: dict, query: str, question_type: str, config: ContextFormatConfig) -> str:
     """把 child 命中片段、相关片段和父页上下文合并成一条证据。"""
+    if has_complete_evidence_text(chunk):
+        return legacy_evidence_text(chunk)
     parent_text = normalize_text(str(chunk.get("text") or ""))
     if not parent_text:
         return ""
@@ -140,6 +263,9 @@ def collect_child_hit_texts(chunk: dict, max_chars: int) -> list[str]:
     child_texts: list[str] = []
     for hit in chunk.get("child_hits") or []:
         if not isinstance(hit, dict):
+            continue
+        if has_complete_evidence_text(hit):
+            child_texts.append(legacy_evidence_text(hit))
             continue
         text = normalize_text(str(hit.get("text") or ""))
         if not text:

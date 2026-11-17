@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .bm25_store import BM25Store
-from .embeddings import EmbeddingConfig, FlagEmbeddingModel
+from .embeddings import EmbeddingConfig, FlagEmbeddingModel, embedding_config_from_manifest
 from .hybrid_retriever import HybridSearchResult
 from .hybrid_retriever import FusionMethod, fuse_results
 from .hybrid_retriever import result_key
@@ -207,15 +207,15 @@ class RoutedRetriever:
 
     def _load_embedder(self) -> FlagEmbeddingModel:
         """根据索引 manifest 优先恢复 embedding 配置。"""
-        model_name = self.manifest.get("model", self.config.embedding_model)
-        config = EmbeddingConfig(
-            model_name=self._resolve_model_name(str(model_name)),
-            backend=self.manifest.get("backend", self.config.embedding_backend),
+        config = embedding_config_from_manifest(self.manifest, EmbeddingConfig(
+            model_name=self.config.embedding_model,
+            backend=self.config.embedding_backend,
             batch_size=self.config.embedding_batch_size,
-            max_length=self.manifest.get("max_length", self.config.embedding_max_length),
-            normalize=self.manifest.get("normalize", self.config.normalize_embeddings),
-            use_fp16=self.manifest.get("use_fp16", self.config.use_fp16),
-        )
+            max_length=self.config.embedding_max_length,
+            normalize=self.config.normalize_embeddings,
+            use_fp16=self.config.use_fp16,
+        ))
+        config.model_name = self._resolve_model_name(str(config.model_name))
         return FlagEmbeddingModel(config)
 
     def _resolve_path(self, path_text: str) -> Path:

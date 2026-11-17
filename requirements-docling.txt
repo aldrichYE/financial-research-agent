@@ -1,0 +1,5 @@
+# Optional native table ingestion environment; verified local package versions.
+docling==2.150.1
+docling-core==2.107.0
+tokenizers==0.23.3
+pypdfium2==5.15.2
