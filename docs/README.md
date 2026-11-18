@@ -30,6 +30,7 @@
 - [experiments/vector_index/vector_index_baseline.md](experiments/vector_index/vector_index_baseline.md)：FAISS 索引构建实验。
 - [experiments/retrieval/retrieval_badcase_and_hybrid_tuning.md](experiments/retrieval/retrieval_badcase_and_hybrid_tuning.md)：混合召回与 badcase。
 - [experiments/rerank/README.md](experiments/rerank/README.md)：rerank、父子文档和路由检索实验索引。
+- [金融财报问答入口](FINANCIAL_ANSWER_SERVICE.md)说明页面与生成 CLI 的共同接口、回答状态和固定题册。
 - [experiments/generation/README.md](experiments/generation/README.md)：生成评测索引。
 - [experiments/generation/badcase_analysis/report.md](experiments/generation/badcase_analysis/report.md)：生成 badcase 分析。
 

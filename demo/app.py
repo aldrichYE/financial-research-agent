@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import time
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,19 +21,13 @@ for path in (SRC, GENERATION, EVALUATION):
         sys.path.insert(0, str(path))
 
 import generate_answers as gen  # noqa: E402
-from financial_report_rag.generation.context_formatter import (  # noqa: E402
-    ContextFormatConfig,
-    format_contexts,
-)
+from financial_report_rag.generation.answer_service import FLASH_BASE_URL, FLASH_MODEL, answer_question  # noqa: E402
 from financial_report_rag.generation.llm_client import OpenAIChatClient, OpenAIChatConfig  # noqa: E402
-from financial_report_rag.generation.prompt_builder import build_answer_messages  # noqa: E402
-from financial_report_rag.retrieval.evidence import configure_context_for_index  # noqa: E402
 from financial_report_rag.retrieval.index_identity import read_index_identity  # noqa: E402
-from financial_report_rag.retrieval.routed_retriever import RoutedRetriever, RoutedRetrieverConfig  # noqa: E402
-from financial_report_rag.retrieval.query_service import run_evidence_query, persist_query_record  # noqa: E402
+from financial_report_rag.retrieval.query_service import persist_query_record  # noqa: E402
 
 
-DEFAULT_MAX_TOKENS = 900
+DEFAULT_MAX_TOKENS = 1200
 MODEL_PROVIDERS = {
     "GPT": {
         "api_key_env": "OPENAI_API_KEY",
@@ -43,8 +36,8 @@ MODEL_PROVIDERS = {
     },
     "DeepSeek": {
         "api_key_env": "DEEPSEEK_API_KEY",
-        "base_url": "https://api.deepseek.com",
-        "model": "deepseek-chat",
+        "base_url": FLASH_BASE_URL,
+        "model": FLASH_MODEL,
     },
 }
 
@@ -128,26 +121,8 @@ def load_retriever(config: DemoConfig, question_type: str = "fact"):
     """Cache the selected index identity; fact needs no compare-only resources."""
     args = build_args(config)
     if question_type == "fact":
-        return RoutedRetriever(
-            RoutedRetrieverConfig(
-                index_dir=config.index_dir, index_type=config.index_type, bm25_path=config.bm25_path,
-                embedding_model=args.embedding_model, embedding_backend=args.embedding_backend,
-                embedding_batch_size=args.embedding_batch_size, embedding_max_length=args.embedding_max_length,
-                normalize_embeddings=not args.no_normalize, use_fp16=args.use_fp16,
-                reranker_model=args.reranker_model, reranker_backend=args.reranker_backend,
-                reranker_batch_size=args.reranker_batch_size, reranker_max_length=args.reranker_max_length,
-                vector_weight=args.vector_weight, bm25_weight=args.bm25_weight, fusion=args.fusion, rrf_k=args.rrf_k,
-            ),
-            route_config=gen.routed_eval.routed_config_from_args(args), base_dir=ROOT,
-        )
+        return gen.build_fact_retriever(args)
     return gen.build_retriever(args)
-
-
-def retrieve_question(retriever, question: dict):
-    """Keep the existing fact and generation route interfaces at the UI edge."""
-    if question["question_type"] == "fact":
-        return retriever.retrieve(question["query"], question_type=question["question_type"])
-    return retriever.retrieve_question(question)
 
 
 def render_index_identity(identity: dict) -> None:
@@ -168,7 +143,7 @@ def build_client(api_key: str, base_url: str, model: str, timeout: float, max_to
             model=model,
             temperature=0.0,
             max_tokens=max_tokens,
-            timeout=timeout,
+            timeout=timeout, max_retries=0,
         )
     )
 
@@ -178,10 +153,10 @@ def render_provider_config(default_timeout: int) -> dict:
     provider_name = st.segmented_control(
         "模型服务",
         options=list(MODEL_PROVIDERS.keys()),
-        default="GPT",
+        default="DeepSeek",
         width="stretch",
     )
-    provider = MODEL_PROVIDERS[str(provider_name or "GPT")]
+    provider = MODEL_PROVIDERS[str(provider_name or "DeepSeek")]
     timeout = st.number_input("超时秒数", min_value=10, max_value=300, value=default_timeout, step=10)
     st.caption(
         "\n".join(
@@ -384,6 +359,9 @@ def render_result(result: dict) -> None:
     """渲染一次问答结果。"""
     if result.get("index_identity"):
         render_index_identity(result["index_identity"])
+    if result.get("formatted") is None:
+        st.error(result["answer"])
+        return
     coverage = result.get("coverage", {})
     if coverage.get("allow_context") is False:
         st.warning(coverage["message"])
@@ -393,7 +371,7 @@ def render_result(result: dict) -> None:
             ("问题类型", result["question_type"]),
             ("最终证据数", len(result["formatted"].contexts)),
             ("候选证据数", result["candidate_count"]),
-            ("Prompt 字数", len(result["messages"][-1]["content"])),
+            ("Prompt 字数", sum(len(m["content"]) for m in result["messages"])),
         ]
     )
 
@@ -402,12 +380,14 @@ def render_result(result: dict) -> None:
         answer_col, reference_col = st.columns([1.15, 1])
         with answer_col:
             st.subheader("回答")
+            if result.get("status"):
+                st.caption("回答状态：" + result["status"])
             st.markdown(result["answer"])
         with reference_col:
             st.subheader("引用来源")
-            render_references(result["formatted"].references)
+            render_references(result["references"])
             st.subheader("PDF 下载")
-            render_pdf_downloads(result["formatted"].references)
+            render_pdf_downloads(result["references"])
 
     with evidence_tab:
         st.subheader("上下文证据")
@@ -520,52 +500,23 @@ def main() -> None:
         return
 
     api_key = "" if dry_run else os.getenv(provider_config["api_key_env"], "")
-    if not dry_run and not api_key:
-        st.error(f"没有读取到环境变量 `{provider_config['api_key_env']}`。可以先勾选 dry-run，或在终端设置 API Key 后重启 Demo。")
-        return
+    def client():
+        return build_client(api_key, provider_config["base_url"], provider_config["model"],
+                            provider_config["timeout"], provider_config["max_tokens"])
 
-    with st.spinner("正在加载所选索引并检索证据..."):
-        retriever = load_retriever(config, question_type)
-        execution = run_evidence_query(retriever, query, question_type,
-                                       index_identity=identity, retrieve=retrieve_question)
-        routed, formatted = execution["routed"], execution["formatted"]
-        messages = build_answer_messages(query.strip(), routed.question_type, formatted.text)
-        run_record = retrieval_run_record({"query_record": execution["record"]})
-        record_path = persist_query_record(run_record, os.environ.get(
-            "FINANCIAL_RAG_QUERY_LOG_DIR", str(ROOT / "data/processed/query_runs")))
-
-    if not execution["coverage"]["allow_context"]:
-        answer = execution["coverage"]["message"]
-    elif dry_run:
-        answer = "当前为 dry-run 模式，只展示检索证据和 prompt，未调用生成模型。"
-    else:
-        with st.spinner("正在调用生成模型..."):
-            client = build_client(
-                api_key,
-                provider_config["base_url"],
-                provider_config["model"],
-                provider_config["timeout"],
-                provider_config["max_tokens"],
-            )
-            answer = client.generate(messages)
-
-    result = {
-        "answer": answer,
-        "candidate_count": len(routed.results),
-        "formatted": formatted,
-        "messages": messages,
-        "question_type": routed.question_type,
-        "strategy": routed.strategy,
-        "index_identity": identity,
-        "query": query.strip(),
-        "embedding_usage": execution["record"]["embedding_usage"],
-        "retrieval_trace": getattr(routed, "trace", {}),
-        "elapsed_seconds": execution["record"]["elapsed_seconds"],
-        "coverage": execution["coverage"],
-        "query_record": execution["record"],
-        "record_path": str(record_path),
-        "run_record": run_record,
-    }
+    with st.spinner("正在检索及核对证据..."):
+        result, execution = answer_question(lambda: load_retriever(config, question_type), query.strip(), question_type,
+                                            index_identity=identity, client_factory=client, dry_run=dry_run)
+    record = execution["record"] if execution else {"index_identity": identity, "query": query.strip()}
+    run_record = retrieval_run_record({"query_record": record})
+    run_record.update(answer_status=result["status"], answer=result["answer"], answer_references=result["references"],
+                      generation_requests=result["generation_requests"], generation_usage=result["usage"],
+                      error=result["error"], trace_scope="retrieval_and_answer")
+    record_path = persist_query_record(run_record, os.environ.get(
+        "FINANCIAL_RAG_QUERY_LOG_DIR", str(ROOT / "data/processed/query_runs")))
+    result.update(index_identity=identity, formatted=execution["formatted"] if execution else None,
+                  coverage=record.get("coverage", {}), candidate_count=record.get("candidate_count_before_eligibility", 0),
+                  strategy=record.get("strategy"), run_record=run_record, record_path=str(record_path))
     st.session_state["last_demo_result"] = result
     render_result(result)
 

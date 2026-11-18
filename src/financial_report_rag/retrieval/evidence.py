@@ -284,8 +284,6 @@ def assess_query_coverage(query: str, chunks: list[dict]) -> dict:
               "requested_period": None, "matched_companies": [], "message": ""}
     # A publication year or an amount/count that resembles a year is not a
     # requested financial period. Future guidance may occur in an older report.
-    if re.search(r"预测|预计|计划|目标|指引|预算|展望", query):
-        return result
     years = set()
     for match in re.finditer(r"(?<!\d)(20\d{2})(?!\d)", query):
         following = query[match.end():]
@@ -296,8 +294,6 @@ def assess_query_coverage(query: str, chunks: list[dict]) -> dict:
         if re.search(r"(?:成立|上市|发布|披露|公告|报送)(?:于|在)?\s*$", query[:match.start()]):
             continue
         years.add(match.group(1))
-    if len(years) != 1:
-        return result
 
     def identifies_company(alias):
         # A short name prefix is not proof of a subsidiary's identity. Accept
@@ -316,6 +312,10 @@ def assess_query_coverage(query: str, chunks: list[dict]) -> dict:
         return result
     company = next(iter(matching))
     selected = [doc for doc in inventory if company in doc["companies"]]
+    if selected and all(len(doc["companies"]) == 1 for doc in selected):
+        result["matched_doc_ids"] = [doc["doc_id"] for doc in selected]
+    if len(years) != 1 or re.search(r"预测|预计|计划|目标|指引|预算|展望", query):
+        return result
     if not selected or any(len(doc["periods"]) != 1 or len(doc["companies"]) != 1 for doc in selected):
         result["code"] = "registered_period_unknown_or_conflicting"
         return result
