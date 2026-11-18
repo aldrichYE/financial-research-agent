@@ -1,0 +1,245 @@
+{
+  "split": "dev",
+  "dataset": "evalscope/TAT-QA",
+  "dataset_revision": "8d64c441239133dd8042c28e0afeb52e09887b5c",
+  "data_sha256": "7ccea93f242ba6af13a302edafa0f910df50c36834a3ca255c77a8732c57eec3",
+  "seed": 20261118,
+  "method": "Sort eligible rows by context ID then question ID, shuffle each quota pool with one Python Random instance, take first unused distinct contexts, then shuffle request order with the same instance.",
+  "quotas_evaluation_only": [
+    {
+      "answer_type": "span",
+      "answer_from": "table",
+      "count": 1
+    },
+    {
+      "answer_type": "span",
+      "answer_from": "text",
+      "count": 1
+    },
+    {
+      "answer_type": "multi-span",
+      "answer_from": "table",
+      "count": 1
+    },
+    {
+      "answer_type": "multi-span",
+      "answer_from": "table-text",
+      "count": 1
+    },
+    {
+      "answer_type": "count",
+      "answer_from": "table",
+      "count": 1
+    },
+    {
+      "answer_type": "count",
+      "answer_from": "table-text",
+      "count": 1
+    },
+    {
+      "answer_type": "arithmetic",
+      "answer_from": "table",
+      "count": 2
+    },
+    {
+      "answer_type": "arithmetic",
+      "answer_from": "table-text",
+      "count": 2
+    }
+  ],
+  "excluded_context_ids": [
+    "tatqa:dev:0431c0120abe739c6a106cce515f3108",
+    "tatqa:dev:04517855d313cc5e0e3fa1b43dcfd99c",
+    "tatqa:dev:28748dee88f1ea514d2bbdf1b48e792b",
+    "tatqa:dev:5b048f51617ea03879f52e262ca9f6db",
+    "tatqa:dev:7a2c1ae88153d82ea24470d6f2d204d1",
+    "tatqa:dev:82c84df601ad7e21b8ff3fe79404c3c8",
+    "tatqa:dev:d579210362fcb9f807f7750b54cffcbe"
+  ],
+  "excluded_question_ids": [
+    "00b66ca58dc4a49e7e9b7c1f4f5d0af1",
+    "02d6b5a8b7b9c495883b7a0e8c64f483",
+    "053efcf77ba858fa9dd33b8ac33f0743",
+    "06c439421ec45c72a8604a8522fd7c21",
+    "0763471ce3e20b6e78deb0630d8a4cba",
+    "085206aa638bde533b2c719460dc1871",
+    "08f6646036c5104e1602fe00ab583f71",
+    "0e8b5738eeefe28f7860fb4a49ffe843",
+    "0f96fac7d39aa6bfe7618138dce6caeb",
+    "10e0fc13499ef245e4bd44f7985f526b",
+    "10ed0dd0affee4d752977bf58a56c975",
+    "119cebf0e92ca9b340902b3899b152aa",
+    "1528f96ab2b1681f72de90a96c182850",
+    "1803f7596563fa641b78c6effd7f87cb",
+    "1eb127e42e0d7aa90d3aea0eb58fc69a",
+    "1edeb728e585debbd429d4cdad29fdec",
+    "1f0f3ef88937c7d40e3d4fb464f250ed",
+    "2082241bb2fe7e048450f3997bdbd323",
+    "221c26d60b2e0d813eff0b0782a10b85",
+    "22215acee66061cb9151acc3df9a1cda",
+    "2312cc3289d71675d030c9cbc87f7e24",
+    "253c0aebff710d81397ff40d9478aee5",
+    "278ecd7dcf0d6a062bb9818020b694d4",
+    "2aadaa4633ae97e5fd36aab3d1b8ad9e",
+    "2c18e61076b44b10dd41699d3bbabca4",
+    "2ca8d5ba81bec9e7bb48721c3bbcfa91",
+    "2e964523c7629c6d55b460aa44acea23",
+    "31528822dbc44e15a7d993ed3f06e7e7",
+    "325b9d72e671a5a67c54d938ddf9cf97",
+    "3382957011a37802b3ba9935adb8cb72",
+    "3479a18d24490e811742c751ac86d9ef",
+    "3550c8a7b8169ea69b73939da439370f",
+    "357813d2cb6774953804686147eb6f41",
+    "364a1d926132f95855932ab12eb992a6",
+    "38a9a9dcc771358f452f8cc2aa1d6c5f",
+    "3943f2981ef55283be2f23799ab25dd4",
+    "3947d72b28a136eeede1b6dbbc43a7aa",
+    "3ace2c9537fa909159ea52fa7d5edd71",
+    "3b10b9afd08c3a0a1f5149b6a1aff6ed",
+    "3c2baeb19684fb28101be676c9807c34",
+    "3eacbc19da8ef28a470033bbe32ae1fe",
+    "495d35d0a9d614e4020e26d0917a0619",
+    "4bbc4a36d7a5c8acee821f919e4840ca",
+    "4c302bc964b7272c6a2be01ebad45579",
+    "4df2cad94ff711e4738d0576ff5cc433",
+    "4f01e43b377e310bdb51df51f16867f6",
+    "4f6b26b8ae66357e946c3754b238c736",
+    "4faf7b79115fb7f155762bf7798b20ab",
+    "51be1fc1f554ad6c15e8d0d043a0f738",
+    "52314177913fecbff434c5074c70fe00",
+    "535cf889728f34943828b3c9d80df8bf",
+    "55e8187dd3bf7cb5593cde9ac61995de",
+    "576811d2fa2f4bf7f80921cca414feb3",
+    "586111b0a788c95be982745c78a6866e",
+    "5953ad905d4c8cc618fdef8137f689ed",
+    "5ad5529129e5d30c96a0c61c2294431e",
+    "5cd9cb088832a29674bdc2dfb0b3f1e2",
+    "5d4852d8e2b45d3ce45f4203e9b76405",
+    "5fd6851d3ea128d35eb5ad05b5c4439e",
+    "6116eea5e54628d4d007108fab6ce6a3",
+    "62780ddb006bd4d1b42ce01bf6bfac75",
+    "635f17a6740d7ab4c9891052d4580f54",
+    "67dad855cbcc7cbe1190fed997e943ea",
+    "68daad5d7fac86ede8988c7a443e2c56",
+    "71ef0b3f4187dd1090a36d6cabe944b2",
+    "7270364e0e3a6463fbe584c7bf227720",
+    "74781837c203250684107905c999b946",
+    "75c07a8b36aec9759ab59c148b808642",
+    "7d3405e9d72524e63869ee0a4128eb06",
+    "7f88c0b95be6f87f007bbc5f4c7d1f19",
+    "802e0deb33246cc46d958018356abe45",
+    "84089be3210854ec286fa3a70fee9a6b",
+    "87445cebbf61f2577fcbc3d841085c62",
+    "88ddcad839ca6a0a7153defa5d731ef7",
+    "89fa0ed1579095d534ed32194f4f8195",
+    "8c658303742ae4e3087dbe8d0344985e",
+    "8e605d20dda53b928f8b727e5a40d44b",
+    "90001b869115df7830370d23cb2d1b17",
+    "902fdf8a939c22b46302b100dcbe488b",
+    "9326944d74fa4cf217efe0b4e6756e23",
+    "935eed172c16fd0124e47127a483689c",
+    "965d8c39b5c1fcb6756c964a17328ecc",
+    "966a55ce4d9ec380c5b145fb8ce4eb04",
+    "999de9a7f9e52c7d924ec98a11f6248e",
+    "9a21fcc1153a3478c08e87cba7380ad7",
+    "9fb3918bc131276b0cb68ceac155f9ee",
+    "a695dd63b36f3a522c50748e7316482f",
+    "a703f366948d02a70aa344c94c36b127",
+    "a7f996fd5ea94165285f62014634915e",
+    "ac1f63f956c68da8eb13900cab248888",
+    "ace986c1d8d172d40f514916b3fe406f",
+    "ad4fe757f98827514f801367e62bc83f",
+    "b001c7475b938656b671f4232f527149",
+    "b315f902f15027dad55dad1424a973d5",
+    "b3abe7758f986f8789fe0593a2694bd7",
+    "b3e8c7c2e979562d181a773fcc3ae518",
+    "b4c019ff6e37fd104555b208757dba8d",
+    "b5c9c6690d4f1c5f2ed253cb66b6c2e9",
+    "b66e4a216a393ae85427de12197bb210",
+    "b90cdd4cf5316c3d6fe8526bcc656332",
+    "b99492f52fb7d573a0e2246b1d1a3309",
+    "ba5c8f9bafd89de47a8007457472b1e6",
+    "c16a5bc2fd58ca444531dd51c247d8f6",
+    "c3dc61f86a52cbb92ae8dee63b9dc269",
+    "c4993a14f5c0375187cfce0c0f7172f8",
+    "c52d23bef951170a5495bebe2b9d585d",
+    "c6237a933b22f32faa6652d8bd24777e",
+    "c9a10703008a676d031d96f544cfd1f3",
+    "ca8bfe3232604195dc6aaf1c676cd467",
+    "cb8cb9fd1825e7eebb76ef31cd722b27",
+    "cbbd96b3d3d9cf073468d8bcb378557c",
+    "cc3acc137c80ad7865b887540d4d9453",
+    "ce3b375756de30d738b4da343abbba34",
+    "cfc883aaac4b43fb360560544cd6f14e",
+    "d042436bf78c4387c495aa5c312ef131",
+    "d101087f39cfa35fc1162cbf096dd438",
+    "d9a3db27d85607a5ac8208c02de5dc67",
+    "db6853e8a3221ff5d8575f0eca40f5ef",
+    "dc867d54c2e38dea1332f11f74c20d92",
+    "ddba5fd9cbb433b83d67a9e97cc30ec7",
+    "e1c450e6ed8a82bdf358b1ee8030a31e",
+    "e874d1e1837af5cf5c6f51c9cd9d2711",
+    "eaf2ae6aa08f130834a5b66fb0738ca9",
+    "eb2f5c216909805482ebfd55eb131fb5",
+    "ebb8d2f8f01aec7892436c4f8aea2edd",
+    "ec2598e09866765fa2c85a6e708a4bdd",
+    "ed66df3d1f4e13b2cc5350bcf41a1780",
+    "ee95730d604ddbcb801c311b7790e18b",
+    "ef603f5d8957c3e9b7e68f753ad72abd",
+    "f2d80309f2783767afbe1e82b9bdf7c0",
+    "f589cc929040250411756afe7f887cf8",
+    "f86fe407cd577da2603557759ae4e353",
+    "f91c78fbaceba60efe36710f53a94d8b",
+    "fa8a383c24e94e1cc5dfad5cc9bcd94f",
+    "fd94b5dc355b4eba7b7788b8d82d0d9a"
+  ],
+  "exclusion_sources": {
+    "configs/tatqa/smoke.json": "65d0b778489b84bd8d0f4e98d0c2ccb555c27253a40032c7f3dcb0500c0442f6",
+    "work/tatqa/smoke-20261117/labels.json": "f6d945212974a46ab07731793be03abf1d9c227d1040cb59555d327bb43b4b36",
+    "work/tatqa/dev30-20261118-frozen/sample.json": "5133047de508f6491d308fbb8bb550786e12c4b65661646e52c78dd8fcdfcc69",
+    "work/tatqa/dev30-20261118-frozen/selection.json": "e2ce8b519f833abc94f7c1ce773e431df972e3eff77f346eb1227b347b30cd0c"
+  },
+  "excluded_reserved_dev100": "Reserved IDs excluded individually; reserve list did not establish prior exposure of their contexts.",
+  "selected": [
+    {
+      "question_id": "63294ee0c49d2c907b6fa77cdd96b946",
+      "context_id": "tatqa:dev:1596b597b42a2ac41d2f489f4a10eff6"
+    },
+    {
+      "question_id": "24ebeee6ce7d4c3a35ce5308693edc93",
+      "context_id": "tatqa:dev:8d472aec776745e1c7678f8cc54c3b41"
+    },
+    {
+      "question_id": "94ac20f5f57e8e49b732867310186f53",
+      "context_id": "tatqa:dev:dd59f51fb5ae5c0435b09ab86bb62380"
+    },
+    {
+      "question_id": "3d0deccd9eb9b326c1605f4c0010fc46",
+      "context_id": "tatqa:dev:78dbdf3d45453c264f21590f247620c8"
+    },
+    {
+      "question_id": "e9d45a238c6861464f82389b0ca48839",
+      "context_id": "tatqa:dev:a439e497dcd9dba6faef30e08235b44a"
+    },
+    {
+      "question_id": "e09b136b8d1dc26731bde00c9cde20e7",
+      "context_id": "tatqa:dev:4e8e1ca7d19c7b2eb51fbdc68cdc1df1"
+    },
+    {
+      "question_id": "7525d1e860bcf6ea7978e8620c643330",
+      "context_id": "tatqa:dev:fc6df82265ed5153ed1fe3cdbc4e7b62"
+    },
+    {
+      "question_id": "1dcec0486e992984508c4b2fa098d0f5",
+      "context_id": "tatqa:dev:d9fe5c766ae2316afe0399e754160e75"
+    },
+    {
+      "question_id": "18fe2ba848a5237f5d60c4fc569ac440",
+      "context_id": "tatqa:dev:c1b5db3823464528abab54605958f30e"
+    },
+    {
+      "question_id": "03d294e9078937da13fd60867971165f",
+      "context_id": "tatqa:dev:b9dea5093a6d0a12ce4165c54a90b7bb"
+    }
+  ]
+}

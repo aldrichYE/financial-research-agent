@@ -23,6 +23,8 @@
 
 ## 实验与评测
 
+- [TAT-QA Direct / Step-wise 给定上下文评测](TATQA_DEEPSEEK_STEPWISE.md)包含两种运行模式、离线复现命令及评分依据。
+
 - [experiments/summary.md](experiments/summary.md)：阶段性实验总览，包含当前最佳检索和生成结果。
 - [experiments/chunking/chunking_experiment.md](experiments/chunking/chunking_experiment.md)：切块实验。
 - [experiments/vector_index/vector_index_baseline.md](experiments/vector_index/vector_index_baseline.md)：FAISS 索引构建实验。
