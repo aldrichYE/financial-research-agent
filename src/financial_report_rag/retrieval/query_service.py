@@ -19,7 +19,8 @@ from .evidence import assess_query_coverage, configure_context_for_index
 _QUERY_LOCK_INITIALIZATION = threading.Lock()
 
 
-def run_evidence_query(retriever, query: str, question_type: str = "fact", *, index_identity: dict, retrieve=None) -> dict:
+def run_evidence_query(retriever, query: str, question_type: str = "fact", *, index_identity: dict, retrieve=None,
+                       question_id="demo_001", context_config=None) -> dict:
     """Retrieve once, assemble once, and return evidence plus that call's trace.
 
     ``retrieve`` preserves existing compare/summary entry adapters. No model
@@ -35,10 +36,12 @@ def run_evidence_query(retriever, query: str, question_type: str = "fact", *, in
             retriever._evidence_query_lock = lock
     with lock:
         return _run_evidence_query(retriever, query, question_type,
-                                   index_identity=index_identity, retrieve=retrieve)
+                                   index_identity=index_identity, retrieve=retrieve,
+                                   question_id=question_id, context_config=context_config)
 
 
-def _run_evidence_query(retriever, query: str, question_type: str, *, index_identity: dict, retrieve=None) -> dict:
+def _run_evidence_query(retriever, query: str, question_type: str, *, index_identity: dict, retrieve=None,
+                       question_id="demo_001", context_config=None) -> dict:
     """Run the unchanged pipeline while holding this retriever's query lock."""
     if not query.strip():
         raise ValueError("请输入问题")
@@ -46,10 +49,10 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
     started = time.perf_counter()
     embedder = getattr(retriever, "embedder", None)
     request_start = len(getattr(embedder, "requests", []))
-    routed = (retrieve(retriever, {"query": query, "question_type": question_type, "question_id": "demo_001"})
+    routed = (retrieve(retriever, {"query": query, "question_type": question_type, "question_id": question_id})
               if retrieve else retriever.retrieve(query, question_type=question_type))
     native = index_identity.get("fact_chunk_count", 0) > 0
-    config = configure_context_for_index(retriever.index_dir, ContextFormatConfig(
+    config = configure_context_for_index(retriever.index_dir, context_config or ContextFormatConfig(
         max_contexts=8, max_chars_per_context=0 if native else 1800,
         max_total_chars=0 if native else 9000, token_budget=4096 if native else None))
     coverage = (assess_query_coverage(query, getattr(retriever, "metadata", [])) if question_type == "fact"

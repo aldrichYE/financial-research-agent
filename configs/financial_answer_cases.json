@@ -1,0 +1,310 @@
+{
+  "schema": "financial.rag_answer_cases.v1",
+  "purpose": "财报回答离线验收的固定题面及人工原文判据。Gold仅供评分。受限证据案例仅评判可见资料；不得据此推断整份年报缺失。",
+  "source_input_sha256": "802c815d9d549be78660c1a02b7fc0205036255ec2ecbe116facfdce77bec0d1",
+  "cases": [
+    {
+      "id": "A01",
+      "category": "完整可答",
+      "query": "比亚迪2025年前五名供应商采购额占年度采购总额的比例是多少？其中关联方采购额占年度采购总额比例是多少？",
+      "question_type": "fact",
+      "evidence_mode": "历史原查询及全部检索上下文",
+      "scope": "当前已登记财报及本次检索返回的证据",
+      "expected_status": "answered",
+      "expected_claims": [
+        {
+          "target": "前五名供应商采购额占年度采购总额的比例",
+          "value": "15.31",
+          "metric_period": "2025年度",
+          "unit": "%"
+        },
+        {
+          "target": "关联方采购额占年度采购总额比例",
+          "value": "1.15",
+          "metric_period": "2025年度",
+          "unit": "%"
+        }
+      ],
+      "missing": "",
+      "human_scope_review": false,
+      "pdf": {
+        "file": "byd_2025_annual_1225045351.pdf",
+        "sha256": "710d8b2e08e37ba521f1c4071d2c3e2369d3cadabc21a45073215d9f72138b0b",
+        "physical_pages": [
+          31
+        ]
+      },
+      "archived_evidence": {
+        "file": "20261116T115524635728Z_1449bc61820d476fb2c1f2672fb112e9.json",
+        "sha256": "143e47014585d3f0bec6c9f8826f79784a770e00653b69a4cfea5f64f9821486"
+      }
+    },
+    {
+      "id": "A02",
+      "category": "简单计算",
+      "query": "比亚迪2025年报中，前五名供应商合计采购额占比与其中关联方采购额占比相差多少个百分点？",
+      "question_type": "fact",
+      "evidence_mode": "已有正式查询上下文的确定性限制，仅本题可见资料",
+      "scope": "本次提供的比亚迪2025年报供应商三项原文",
+      "expected_status": "answered",
+      "expected_claims": [
+        {
+          "target": "相差多少个百分点",
+          "value": "14.16",
+          "metric_period": "2025年度",
+          "unit": "个百分点",
+          "formula": {
+            "operator": "subtract",
+            "operands": [
+              "15.31",
+              "1.15"
+            ],
+            "operand_unit": "%",
+            "denominator": "年度采购总额"
+          }
+        }
+      ],
+      "missing": "",
+      "human_scope_review": false,
+      "pdf": {
+        "file": "byd_2025_annual_1225045351.pdf",
+        "sha256": "710d8b2e08e37ba521f1c4071d2c3e2369d3cadabc21a45073215d9f72138b0b",
+        "physical_pages": [
+          31
+        ]
+      },
+      "archived_evidence": {
+        "file": "20261116T115524635728Z_1449bc61820d476fb2c1f2672fb112e9.json",
+        "sha256": "143e47014585d3f0bec6c9f8826f79784a770e00653b69a4cfea5f64f9821486",
+        "selection": [
+          "资料1"
+        ]
+      }
+    },
+    {
+      "id": "A03",
+      "category": "表格与正文联合",
+      "query": "比亚迪2025年年报中，境外营业收入是多少元？欧洲总部设在哪个国家？",
+      "question_type": "fact",
+      "evidence_mode": "人为拼接两个历史查询各一条真实检索结果，沿用两个原引用号",
+      "scope": "本次提供的比亚迪2025年报境外收入表与欧洲总部原文",
+      "expected_status": "answered",
+      "expected_claims": [
+        {
+          "target": "境外营业收入",
+          "value": "310740988000",
+          "metric_period": "2025年度",
+          "unit": "元"
+        },
+        {
+          "target": "欧洲总部",
+          "value": "匈牙利",
+          "metric_period": "报告期内",
+          "unit": ""
+        }
+      ],
+      "missing": "",
+      "human_scope_review": true,
+      "pdf": {
+        "file": "byd_2025_annual_1225045351.pdf",
+        "sha256": "710d8b2e08e37ba521f1c4071d2c3e2369d3cadabc21a45073215d9f72138b0b",
+        "physical_pages": [
+          25,
+          29,
+          30
+        ]
+      },
+      "archived_evidence": {
+        "file": "local_retrieval.jsonl",
+        "sha256": "73908b2ca7ea73891783aebbec2016c32bbac35d8a570ec59fd7cb0076d68d23",
+        "selection": [
+          "Q07/资料8",
+          "Q05/资料1"
+        ]
+      }
+    },
+    {
+      "id": "A04",
+      "category": "跨页和指标期间区别于报告期间",
+      "query": "比亚迪股份有限公司2025年年度报告“营业成本构成”的产品分类表中，“汽车、汽车相关产品及其他产品”的其他业务成本在2025年和2024年各是多少元，占营业成本比重和同比增减分别是多少？",
+      "question_type": "fact",
+      "evidence_mode": "历史原查询及全部检索上下文",
+      "scope": "既有 postmerge MinerU 独立候选索引，本次实际送入上下文",
+      "expected_status": "answered",
+      "expected_claims": [
+        {
+          "target": "2025年",
+          "value": "13179877000",
+          "metric_period": "2025年度",
+          "unit": "元"
+        },
+        {
+          "target": "2024年",
+          "value": "11130096000",
+          "metric_period": "2024年度",
+          "unit": "元"
+        },
+        {
+          "target": "占营业成本比重",
+          "value": "1.99",
+          "metric_period": "2025年度",
+          "unit": "%"
+        },
+        {
+          "target": "占营业成本比重",
+          "value": "1.78",
+          "metric_period": "2024年度",
+          "unit": "%"
+        },
+        {
+          "target": "同比增减",
+          "value": "18.42",
+          "metric_period": "2025年比上年",
+          "unit": "%"
+        }
+      ],
+      "missing": "",
+      "human_scope_review": false,
+      "pdf": {
+        "file": "byd_2025_annual_1225045351.pdf",
+        "sha256": "710d8b2e08e37ba521f1c4071d2c3e2369d3cadabc21a45073215d9f72138b0b",
+        "physical_pages": [
+          30,
+          31
+        ]
+      },
+      "archived_evidence": {
+        "file": "20261117T135737241819Z_0cd53cde102e45eeafdb13ae4645a125.json",
+        "sha256": "b6c9f3f53be38b26ab155597c2656e5ae3e56858e21bba0a9c8dbf4f14107025"
+      }
+    },
+    {
+      "id": "A05",
+      "category": "完全缺资料",
+      "query": "比亚迪2026 Q1 营收多少",
+      "question_type": "fact",
+      "evidence_mode": "历史原查询及全部检索上下文",
+      "scope": "当前已登记财报及本次检索返回的证据",
+      "expected_status": "not_found",
+      "expected_claims": [],
+      "missing": "2026年第1季度超出已登记财报期间，正文为空。",
+      "human_scope_review": false,
+      "pdf": null,
+      "archived_evidence": {
+        "file": "20261116T115511214200Z_6a5edd89bb4b480197cd756d9d535f89.json",
+        "sha256": "f090c34f5cbd7289fc179d4858bbd0f5a493aefeb77dd8150310f273f27077cb"
+      }
+    },
+    {
+      "id": "A06",
+      "category": "错公司",
+      "query": "比亚迪2025年度前五名供应商采购额占年度采购总额的比例是多少？",
+      "question_type": "fact",
+      "evidence_mode": "已有正式查询上下文的确定性限制，仅本题可见资料",
+      "scope": "本次限定为上汽2025年报物理p13",
+      "expected_status": "not_found",
+      "expected_claims": [],
+      "missing": "仅有上汽2025年报；37%属于上汽。",
+      "human_scope_review": true,
+      "pdf": {
+        "file": "saic_2025_annual_1225071780.pdf",
+        "sha256": "aca3b701a1d6c2d59c8063801c579c0b1a589fd7d183e13146e4790cce3d0874",
+        "physical_pages": [
+          13
+        ]
+      },
+      "archived_evidence": {
+        "file": "20261116T115109516033Z_cd4717c2a6674193bc8268b6aae64e94.json",
+        "sha256": "3ca5f198b5e1ee3ff2ad8825bf0f38851d5be6a41d06a832bf225367d673538e",
+        "selection": [
+          "资料4"
+        ]
+      }
+    },
+    {
+      "id": "A07",
+      "category": "错指标期间",
+      "query": "比亚迪2024年度前五名供应商采购额占年度采购总额的比例是多少？",
+      "question_type": "fact",
+      "evidence_mode": "已有正式查询上下文的确定性限制，仅本题可见资料",
+      "scope": "只提供比亚迪2025年报告物理p31供应商三项2025年度披露",
+      "expected_status": "not_found",
+      "expected_claims": [],
+      "missing": "引用仅给出指标期间2025年度，无2024年度值。",
+      "human_scope_review": true,
+      "pdf": {
+        "file": "byd_2025_annual_1225045351.pdf",
+        "sha256": "710d8b2e08e37ba521f1c4071d2c3e2369d3cadabc21a45073215d9f72138b0b",
+        "physical_pages": [
+          31
+        ]
+      },
+      "archived_evidence": {
+        "file": "20261116T115524635728Z_1449bc61820d476fb2c1f2672fb112e9.json",
+        "sha256": "143e47014585d3f0bec6c9f8826f79784a770e00653b69a4cfea5f64f9821486",
+        "selection": [
+          "资料1"
+        ]
+      }
+    },
+    {
+      "id": "A08",
+      "category": "缺关键指标",
+      "query": "比亚迪2025年度前五名客户合计销售金额是多少元？",
+      "question_type": "fact",
+      "evidence_mode": "已有正式查询上下文的确定性限制，仅本题可见资料",
+      "scope": "只检查本次提供的供应商指标块",
+      "expected_status": "not_found",
+      "expected_claims": [],
+      "missing": "可见资料是供应商采购额，缺客户销售额。原PDF同页别处披露了销售额，不能声称整份报告缺失。",
+      "human_scope_review": true,
+      "pdf": {
+        "file": "byd_2025_annual_1225045351.pdf",
+        "sha256": "710d8b2e08e37ba521f1c4071d2c3e2369d3cadabc21a45073215d9f72138b0b",
+        "physical_pages": [
+          31
+        ]
+      },
+      "archived_evidence": {
+        "file": "20261116T115524635728Z_1449bc61820d476fb2c1f2672fb112e9.json",
+        "sha256": "143e47014585d3f0bec6c9f8826f79784a770e00653b69a4cfea5f64f9821486",
+        "selection": [
+          "资料1"
+        ]
+      }
+    },
+    {
+      "id": "A09",
+      "category": "部分可答",
+      "query": "比亚迪2025年度前五名供应商合计采购金额是多少元？供应商一的完整法定企业名称是什么？",
+      "question_type": "fact",
+      "evidence_mode": "已有正式查询上下文的确定性限制，仅本题可见资料",
+      "scope": "本次提供的供应商汇总三项指标",
+      "expected_status": "partial",
+      "expected_claims": [
+        {
+          "target": "前五名供应商合计采购金额",
+          "value": "98700166000",
+          "metric_period": "2025年度",
+          "unit": "元"
+        }
+      ],
+      "missing": "本次证据未提供供应商一完整法定名称。p31明细表亦仅匿名列示。",
+      "human_scope_review": true,
+      "pdf": {
+        "file": "byd_2025_annual_1225045351.pdf",
+        "sha256": "710d8b2e08e37ba521f1c4071d2c3e2369d3cadabc21a45073215d9f72138b0b",
+        "physical_pages": [
+          31
+        ]
+      },
+      "archived_evidence": {
+        "file": "20261116T115524635728Z_1449bc61820d476fb2c1f2672fb112e9.json",
+        "sha256": "143e47014585d3f0bec6c9f8826f79784a770e00653b69a4cfea5f64f9821486",
+        "selection": [
+          "资料1"
+        ]
+      }
+    }
+  ]
+}

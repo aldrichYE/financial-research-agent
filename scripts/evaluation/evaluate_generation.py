@@ -31,6 +31,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from financial_report_rag.generation.llm_client import OpenAIChatClient, OpenAIChatConfig  # noqa: E402
+from financial_report_rag.generation.provider import resolve_provider_route  # noqa: E402
 
 
 @dataclass
@@ -71,8 +72,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--badcase-limit", type=int, default=30)
     parser.add_argument("--match-level", choices=["doc", "page"], default="page")
     parser.add_argument("--llm-judge", action="store_true", help="启用 LLM judge，对答案正确性和完整性打分。")
-    parser.add_argument("--judge-api-key-env", default="OPENAI_API_KEY")
-    parser.add_argument("--judge-base-url", default="", help="默认读取 OPENAI_BASE_URL，缺省为 https://api.vveai.com/v1。")
+    parser.add_argument("--judge-provider", choices=["openai", "deepseek", "custom"], help="默认 OpenAI。")
+    parser.add_argument("--judge-api-key-env", help="评分凭据环境变量名，随供应商选择。")
+    parser.add_argument("--judge-base-url", default="", help="OpenAI 评分读取 OPENAI_BASE_URL 或使用官方端点。")
     parser.add_argument("--judge-model", default="", help="默认读取 OPENAI_JUDGE_MODEL 或 OPENAI_MODEL。")
     parser.add_argument("--judge-temperature", type=float, default=0.0)
     parser.add_argument("--judge-max-tokens", type=int, default=700)
@@ -133,7 +135,8 @@ def score_generation(
         references = row.get("references") or []
         ref_coverage, ref_matched, ref_total = score_references(sample, references, match_level=match_level)
         expected_numbers = extract_numbers(sample.answer)
-        matched_numbers = [number for number in expected_numbers if number_in_answer(number, answer)]
+        has_answer = bool(answer) and ("status" not in row or row["status"] in ("answered", "partial"))
+        matched_numbers = [number for number in expected_numbers if has_answer and number_in_answer(number, answer)]
         missing_numbers = [number for number in expected_numbers if number not in matched_numbers]
         numeric_coverage = len(matched_numbers) / len(expected_numbers) if expected_numbers else None
         used_citations = extract_citations(answer)
@@ -146,7 +149,7 @@ def score_generation(
                 generated_answer=answer,
                 generated=bool(row),
                 dry_run=bool(row.get("dry_run")),
-                has_answer=bool(answer),
+                has_answer=has_answer,
                 has_citation=bool(used_citations),
                 used_citations=used_citations,
                 reference_coverage=ref_coverage,
@@ -466,11 +469,15 @@ def run_llm_judge(args: argparse.Namespace, scores: list[GenerationScore]) -> No
             time.sleep(args.judge_sleep_seconds)
 
 
+def resolve_judge_route(args: argparse.Namespace) -> tuple[str, str, str]:
+    return resolve_provider_route(provider=getattr(args, "judge_provider", None), key_env=args.judge_api_key_env,
+                                  base_url=args.judge_base_url, model=args.judge_model, judge=True)
+
+
 def build_judge_client(args: argparse.Namespace) -> OpenAIChatClient:
-    """构建 OpenAI-compatible judge 客户端。"""
-    api_key = os.getenv(args.judge_api_key_env, "")
-    base_url = args.judge_base_url or os.getenv("OPENAI_BASE_URL", "https://api.vveai.com/v1")
-    model = args.judge_model or os.getenv("OPENAI_JUDGE_MODEL") or os.getenv("OPENAI_MODEL", "gpt-5.4-mini")
+    """核对目标主机后读取评分类凭据。"""
+    key_env, base_url, model = resolve_judge_route(args)
+    api_key = os.getenv(key_env, "")
     return OpenAIChatClient(
         OpenAIChatConfig(
             api_key=api_key,
@@ -478,7 +485,7 @@ def build_judge_client(args: argparse.Namespace) -> OpenAIChatClient:
             model=model,
             temperature=args.judge_temperature,
             max_tokens=args.judge_max_tokens,
-            timeout=args.judge_timeout,
+            timeout=args.judge_timeout, max_retries=0,
         )
     )
 
@@ -490,10 +497,11 @@ def judge_one(client: OpenAIChatClient, args: argparse.Namespace, score: Generat
         raw = client.generate(messages)
         parsed = parse_judge_json(raw)
         parsed["raw"] = raw
-        parsed["model"] = args.judge_model or os.getenv("OPENAI_JUDGE_MODEL") or os.getenv("OPENAI_MODEL", "gpt-5.4-mini")
+        parsed["model"] = client.config.model
         return normalize_judge_result(parsed)
     except Exception as exc:  # noqa: BLE001
-        return {"error": type(exc).__name__, "message": str(exc)}
+        return {"error": type(exc).__name__, "message": "评分请求或响应解析失败。",
+                "http_status": getattr(exc, "status_code", None)}
 
 
 def build_judge_messages(score: GenerationScore) -> list[dict[str, str]]:
@@ -650,6 +658,11 @@ def shorten(text: str, max_chars: int) -> str:
 def main() -> None:
     """执行生成效果评测。"""
     args = parse_args()
+    if args.llm_judge:
+        try:
+            resolve_judge_route(args)
+        except ValueError as exc:
+            raise SystemExit(f"评分配置错误：{exc}") from None
     eval_path = resolve_path(args.eval)
     pred_path = resolve_path(args.pred)
     output_path = resolve_path(args.output)

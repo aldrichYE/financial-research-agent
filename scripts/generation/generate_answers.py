@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import argparse
 import json
+from functools import lru_cache
 import os
 import sys
 import time
+from dataclasses import fields
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,11 +34,12 @@ if str(EVALUATION) not in sys.path:
 import evaluate_retrieval as eval_base  # noqa: E402
 import evaluate_routed_retrieval as routed_eval  # noqa: E402
 
-from financial_report_rag.generation.context_formatter import ContextFormatConfig, format_contexts  # noqa: E402
-from financial_report_rag.retrieval.evidence import configure_context_for_index  # noqa: E402
+from financial_report_rag.generation.context_formatter import ContextFormatConfig  # noqa: E402
+from financial_report_rag.retrieval.index_identity import read_index_identity  # noqa: E402
 from financial_report_rag.generation.llm_client import OpenAIChatClient, OpenAIChatConfig  # noqa: E402
-from financial_report_rag.generation.prompt_builder import build_answer_messages, build_summary_evidence_messages  # noqa: E402
-from financial_report_rag.generation.summary_evidence import SummaryEvidenceConfig, build_summary_evidence_pack  # noqa: E402
+from financial_report_rag.generation.answer_service import FLASH_MODEL, FLASH_BASE_URL, answer_question  # noqa: E402
+from financial_report_rag.generation.provider import resolve_provider_route  # noqa: E402
+from financial_report_rag.generation.summary_evidence import SummaryEvidenceConfig  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
@@ -52,15 +55,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--only-question-type", choices=["fact", "compare", "summary"], default="", help="批量模式只处理某类问题。")
     parser.add_argument("--dry-run", action="store_true", help="只保存 prompt 和上下文，不调用 API。")
 
-    parser.add_argument("--api-key-env", default="OPENAI_API_KEY")
-    parser.add_argument("--base-url", default="", help="默认读 OPENAI_BASE_URL，缺省为 https://api.vveai.com/v1。")
-    parser.add_argument("--model", default="", help="默认读 OPENAI_MODEL，缺省为 gpt-4o-mini。")
+    parser.add_argument("--provider", choices=["deepseek", "openai", "custom"],
+                        help="默认 DeepSeek，显式选择旧 OPENAI_API_KEY 时沿用 OpenAI 配置。")
+    parser.add_argument("--api-key-env", help="凭据环境变量名。自定义模式须显式指定。")
+    parser.add_argument("--base-url", default="", help="自定义模式须显式指定端点。OpenAI 模式支持 OPENAI_BASE_URL。")
+    parser.add_argument("--model", default="", help="自定义模式须显式指定模型。OpenAI 模式支持 OPENAI_MODEL。")
+    parser.add_argument("--max-requests", type=int, help="本批真实生成调用上限，到达即停。")
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--max-tokens", type=int, default=900)
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--sleep-seconds", type=float, default=0.0)
 
-    parser.add_argument("--index-dir", default="data/processed/indexes/bge_large_zh_v15")
+    parser.add_argument("--index-dir", default=os.getenv("FINANCIAL_RAG_INDEX_DIR", "data/processed/indexes/bge_large_zh_v15"))
     parser.add_argument("--index-type", choices=["flat", "ivf", "hnsw"], default="flat")
     parser.add_argument("--bm25-path", default="")
     parser.add_argument("--embedding-model", default="models/bge-large-zh-v1.5")
@@ -111,8 +117,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--summary-subtopic-per-source", type=int, default=1)
 
     parser.add_argument("--max-contexts", type=int, default=8)
-    parser.add_argument("--max-chars-per-context", type=int, default=1800)
-    parser.add_argument("--max-total-context-chars", type=int, default=9000)
+    parser.add_argument("--max-chars-per-context", type=int, default=None)
+    parser.add_argument("--max-total-context-chars", type=int, default=None)
     parser.add_argument("--summary-evidence-pack", action="store_true", help="仅对 summary 题启用证据包压缩和专属 prompt。")
     parser.add_argument("--summary-evidence-points-per-context", type=int, default=6)
     parser.add_argument("--summary-evidence-max-chars", type=int, default=7000)
@@ -339,13 +345,26 @@ def build_retriever(args: argparse.Namespace) -> GenerationRoutedRetriever:
     return GenerationRoutedRetriever(args)
 
 
+def build_fact_retriever(args):
+    """Shared fact route; loading it does not require compare resources."""
+    from financial_report_rag.retrieval.routed_retriever import RoutedRetriever, RoutedRetrieverConfig
+    settings = {f.name: getattr(args, f.name) for f in fields(RoutedRetrieverConfig) if hasattr(args, f.name)}
+    settings["normalize_embeddings"] = not args.no_normalize
+    return RoutedRetriever(RoutedRetrieverConfig(**settings),
+                           route_config=routed_eval.routed_config_from_args(args), base_dir=ROOT)
+
+
+def resolve_provider(args: argparse.Namespace) -> tuple[str, str, str]:
+    return resolve_provider_route(provider=getattr(args, "provider", None), key_env=args.api_key_env,
+                                  base_url=args.base_url, model=args.model)
+
+
 def build_llm_client(args: argparse.Namespace) -> OpenAIChatClient | None:
-    """按需构建 OpenAI-compatible 客户端。"""
+    """按需从预先核对的供应商配置构建客户端。"""
     if args.dry_run:
         return None
-    api_key = os.getenv(args.api_key_env, "")
-    base_url = args.base_url or os.getenv("OPENAI_BASE_URL", "https://api.vveai.com/v1")
-    model = args.model or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+    key_env, base_url, model = resolve_provider(args)
+    api_key = os.getenv(key_env, "")
     return OpenAIChatClient(
         OpenAIChatConfig(
             api_key=api_key,
@@ -353,7 +372,7 @@ def build_llm_client(args: argparse.Namespace) -> OpenAIChatClient | None:
             model=model,
             temperature=args.temperature,
             max_tokens=args.max_tokens,
-            timeout=args.timeout,
+            timeout=args.timeout, max_retries=0,
         )
     )
 
@@ -380,7 +399,7 @@ def iter_questions(args: argparse.Namespace) -> list[dict]:
             continue
         questions.append(
             {
-                "question_id": str(row.get("question_id") or f"sample_{len(questions) + 1:03d}"),
+                "question_id": str(row.get("question_id") or row.get("id") or f"sample_{len(questions) + 1:03d}"),
                 "question_type": question_type,
                 "query": query,
             }
@@ -405,59 +424,34 @@ def load_rows(path: Path) -> list[dict]:
     data = json.loads(path.read_text(encoding="utf-8"))
     if isinstance(data, list):
         return data
+    if isinstance(data, dict) and isinstance(data.get("cases"), list):
+        return data["cases"]
     if isinstance(data, dict) and isinstance(data.get("data"), list):
         return data["data"]
     raise ValueError(f"不支持的评测集格式：{path}")
 
 
-def generate_one(
-    question: dict,
-    retriever: GenerationRoutedRetriever,
-    client: OpenAIChatClient | None,
-    context_config: ContextFormatConfig,
-    args: argparse.Namespace,
-    dry_run: bool,
-) -> dict:
-    """完成一条问题的检索、prompt 构造和回答生成。"""
-    routed = retriever.retrieve_question(question)
-    formatted = format_contexts(
-        routed.results,
-        context_config,
-        query=question["query"],
-        question_type=routed.question_type,
+def generate_one(question, retriever_factory, client_factory, identity, args):
+    native = bool(identity.get("fact_chunk_count"))
+    context_config = ContextFormatConfig(
+        max_contexts=args.max_contexts,
+        max_chars_per_context=(0 if native else 1800) if args.max_chars_per_context is None else args.max_chars_per_context,
+        max_total_chars=(0 if native else 9000) if args.max_total_context_chars is None else args.max_total_context_chars,
+        token_budget=4096 if native else None,
     )
-    if args.summary_evidence_pack and routed.question_type == "summary":
-        evidence_pack = build_summary_evidence_pack(
-            question["query"],
-            formatted,
-            SummaryEvidenceConfig(
-                max_points_per_context=args.summary_evidence_points_per_context,
-                max_total_chars=args.summary_evidence_max_chars,
-            ),
-        )
-        messages = build_summary_evidence_messages(question["query"], evidence_pack)
-        context_text = evidence_pack
-        generation_mode = "summary_evidence_pack"
-    else:
-        messages = build_answer_messages(question["query"], routed.question_type, formatted.text)
-        context_text = formatted.text
-        generation_mode = "default"
-    answer = "" if dry_run else client.generate(messages)
-    return {
-        "question_id": question["question_id"],
-        "question_type": routed.question_type,
-        "query": question["query"],
-        "strategy": routed.strategy,
-        "generation_mode": generation_mode,
-        "answer": answer,
-        "dry_run": dry_run,
-        "generated_at": datetime.now().isoformat(timespec="seconds"),
-        "references": formatted.references,
-        "context_token_count": formatted.token_count,
-        "context_skipped": formatted.skipped,
-        "context_text": context_text if dry_run else "",
-        "messages": messages,
-    }
+    summary = SummaryEvidenceConfig(max_points_per_context=args.summary_evidence_points_per_context,
+                                   max_total_chars=args.summary_evidence_max_chars) if args.summary_evidence_pack else None
+    result, execution = answer_question(
+        retriever_factory, question["query"], question["question_type"], index_identity=identity,
+        client_factory=client_factory, question_id=question["question_id"], context_config=context_config,
+        dry_run=args.dry_run, summary_config=summary)
+    record = execution["record"] if execution else {}
+    return {**result, "question_id": question["question_id"], "strategy": record.get("strategy"),
+            "dry_run": args.dry_run, "generated_at": datetime.now().isoformat(timespec="seconds"),
+            "context_token_count": record.get("token_count"), "context_skipped": record.get("skipped", []),
+            "context_text": record.get("context", "") if args.dry_run else "",
+            "context_references": record.get("references", []),
+            "embedding_usage": record.get("embedding_usage")}
 
 
 def write_jsonl(path: Path, rows: list[dict]) -> None:
@@ -472,28 +466,54 @@ def write_jsonl(path: Path, rows: list[dict]) -> None:
 def main() -> None:
     """执行回答生成。"""
     args = parse_args()
+    try:
+        if not args.dry_run:
+            resolve_provider(args)
+    except ValueError as exc:
+        raise SystemExit(f"生成配置错误：{exc}") from None
     questions = iter_questions(args)
     if not questions:
         raise SystemExit("没有可处理的问题。")
 
-    retriever = build_retriever(args)
-    client = build_llm_client(args)
-    context_config = ContextFormatConfig(
-        max_contexts=args.max_contexts,
-        max_chars_per_context=args.max_chars_per_context,
-        max_total_chars=args.max_total_context_chars,
-    )
-    context_config = configure_context_for_index(retriever.index_dir, context_config)
-    output_path = resolve_path(args.output)
+    @lru_cache(maxsize=2)
+    def retriever_for(fact):
+        if index_problem is not None:
+            raise index_problem
+        return build_fact_retriever(args) if fact else build_retriever(args)
 
+    @lru_cache(maxsize=1)
+    def client():
+        return build_llm_client(args)
+
+    directory = resolve_path(args.index_dir)
+    index_problem = None
+    try:
+        identity = read_index_identity(directory, index_type=args.index_type,
+                                       bm25_path=resolve_path(args.bm25_path) if args.bm25_path else None)
+    except (OSError, ValueError, TypeError) as index_error:
+        identity = {"index_dir": str(directory)}
+        index_problem = index_error
+    output_path = resolve_path(args.output)
+    failed = False
+    used = 0
     for index, question in enumerate(questions, start=1):
-        row = generate_one(question, retriever, client, context_config, args=args, dry_run=args.dry_run)
+        if not args.dry_run and args.max_requests is not None and used >= args.max_requests:
+            print(f"生成预算已用 {used}/{args.max_requests}，剩余 {len(questions) - index + 1} 题未运行。")
+            break
+        row = generate_one(question, lambda: retriever_for(question["question_type"] == "fact"), client, identity, args)
+        used += row["generation_requests"]
+        failed |= row["status"] == "error"
         write_jsonl(output_path, [row])
         print(f"[{index}/{len(questions)}] wrote {question['question_id']} -> {display_path(output_path)}")
         if row["answer"]:
             print(row["answer"])
+        if (row.get("error") or {}).get("http_status") in (401, 403):
+            break
         if args.sleep_seconds > 0 and index < len(questions):
             time.sleep(args.sleep_seconds)
+
+    if failed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
