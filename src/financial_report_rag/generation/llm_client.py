@@ -22,7 +22,7 @@ class OpenAIChatConfig:
 class OpenAIChatClient:
     """使用 OpenAI Python SDK 调用 Chat Completions。"""
 
-    def __init__(self, config: OpenAIChatConfig):
+    def __init__(self, config: OpenAIChatConfig, *, http_client=None):
         """初始化 OpenAI-compatible 客户端。"""
         self.config = config
         if not config.api_key:
@@ -36,6 +36,7 @@ class OpenAIChatClient:
             base_url=config.base_url,
             timeout=config.timeout,
             max_retries=config.max_retries,
+            http_client=http_client,
         )
 
     @classmethod
@@ -62,11 +63,21 @@ class OpenAIChatClient:
 
     def generate(self, messages: list[dict[str, str]]) -> str:
         """调用模型生成答案。"""
-        response = self.client.chat.completions.create(
+        response = self.generate_response(messages)
+        message = response.choices[0].message
+        return str(message.content or "").strip()
+
+    def generate_response(self, messages: list[dict[str, str]], *, response_format=None, extra_body=None):
+        """Expose the provider receipt for callers that need structured output or usage."""
+        options = {}
+        if response_format is not None:
+            options["response_format"] = response_format
+        if extra_body is not None:
+            options["extra_body"] = extra_body
+        return self.client.chat.completions.create(
             model=self.config.model,
             messages=messages,
             temperature=self.config.temperature,
             max_tokens=self.config.max_tokens,
+            **options,
         )
-        message = response.choices[0].message
-        return str(message.content or "").strip()

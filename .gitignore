@@ -35,3 +35,4 @@ logs/
 # Brain & understand-anything artifacts
 docs/brain/
 .understand-anything/
+/.env
