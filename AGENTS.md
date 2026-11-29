@@ -9,6 +9,8 @@
 
 ## Git 分支与发布规范
 
+所有 Feature 的开发前预审、合并前验收和阻断判定见 [Git Merge Gate v1.0](docs/DEVELOPMENT_MERGE_GATE.md)。本文件中的工作区保护、授权、财报 RAG 验收及正式发布要求继续适用。
+
 ### 分支职责
 
 - `main`：唯一的正式发布分支。只接收通过完整验收的 `develop` 发布候选。禁止直接开发，也禁止将 `feature/*` 直接合入。
