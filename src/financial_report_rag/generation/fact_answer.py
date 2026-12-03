@@ -168,11 +168,12 @@ def native_percentage_operand(target, amount, period, cites, sources, references
     return next(iter(matches))
 
 
-def calculate(calc, target, result_unit, value, sources, question, period, references):
+def calculate(calc, target, result_unit, value, sources, question, period, references, *, annual_headcount=None):
     left, right = calc["operands"]
     citations = []
     operands = []
     bound_cells = []
+    annual_tables = []
     verified_duplicates = set()
     ratio_rows = []
     native_difference = result_unit == "个百分点" and calc["op"] == "subtract" and any(
@@ -187,7 +188,20 @@ def calculate(calc, target, result_unit, value, sources, question, period, refer
         amount, unit = quantity(cell["value"], cell["unit"])
         used = [c for c in evidence(cell["evidence"], sources) if has_number(c["quote"], amount)]
         table_claim = any(_TABLE_CHUNK.fullmatch(references.get(c["ref"], {}).get("chunk_id", "")) for c in used)
-        if table_claim:
+        if annual_headcount:
+            year = annual_headcount[position]
+            cell_target = cell.get("target", "")
+            cell_period = cell.get("period", "")
+            if (unit != "人" or metric_text(compact(cell_target).removesuffix("(人)")) != metric_text(target)
+                    or metric_years(cell_period) != {year}):
+                raise ValueError("人数操作数与问题指定的指标或年度不符")
+            _, used = check_numeric_binding(target, amount, unit, cell_period, used, sources, question)
+            check_period(question, cell_period, amount, used, sources, False)
+            native = references.get(used[0]["ref"], {}).get("native_evidence_ref") or {}
+            if not native.get("doc_id") or not native.get("object_ref"):
+                raise ValueError("跨年度人数差额缺少已回读的原生表格")
+            annual_tables.append((native["doc_id"], native["object_ref"]))
+        elif table_claim:
             cell_target, cell_period = cell.get("target"), cell.get("period")
             if not isinstance(cell_target, str) or not isinstance(cell_period, str):
                 raise ValueError("表格操作数缺少可定位的指标或年度")
@@ -242,6 +256,8 @@ def calculate(calc, target, result_unit, value, sources, question, period, refer
         (left_doc, left_table, left_label, left_base), (right_doc, right_table, right_label, right_base) = ratio_rows
         if (left_doc, left_table, left_base) != (right_doc, right_table, right_base) or left_label == right_label:
             raise ValueError("百分点差额需要同表、同分母且不同的指标")
+    if annual_tables and (annual_tables[0] != annual_tables[1] or number(value) < 0):
+        raise ValueError("增加人数需要同一张表的两年原数且差额非负")
     (left_amount, u), (right_amount, v) = operands
     a, b = number(left_amount), number(right_amount)
     out = result_unit
@@ -584,10 +600,21 @@ def verified_fact(fact, question, sources, references, *, proven_operands=None, 
             raise ValueError("比较事实缺少与问题一致且经来源确认的主体")
     years, gaps, formula = set(), [], ""
     if calculation:
-        target = question_target(target, value, unit, question, used, references)
+        headcount = re.search(r"((?:19|20)\d{2})年([\u4e00-\u9fff]+?)(?:比|较)"
+                              r"((?:19|20)\d{2})年增加(?:了)?(?:多少|几)人[?？]?$", compact(question))
+        annual_headcount = None
+        if headcount and unit == "人" and calculation.get("op") == "subtract":
+            current, target, previous = headcount.groups()
+            if current <= previous or metric_years(period) != {current, previous}:
+                raise ValueError("人数差额的比较期间与问题不符")
+            annual_headcount = (current, previous)
+        else:
+            target = question_target(target, value, unit, question, used, references)
         if not re.search(r"算|相差|差额|之差|增加|减少|增长|比率|比值|倍|合计|之和|占比", question):
             raise ValueError("问题未要求此计算")
-        formula, operands, verified_duplicates = calculate(calculation, target, unit, value, sources, question, period, references)
+        formula, operands, verified_duplicates = calculate(
+            calculation, target, unit, value, sources, question, period, references, annual_headcount=annual_headcount
+        )
         used = operands
     else:
         link = linked_table_row(target, period, value, unit, used, sources, references, question)

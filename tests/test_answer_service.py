@@ -69,6 +69,34 @@ class AnswerServiceTests(unittest.TestCase):
         self.assertEqual(result["generation_requests"], 1)
         self.assertEqual(result["usage"]["total_tokens"], 30)
 
+    def test_annual_headcount_subtraction_uses_ordered_values_from_one_read_back_table(self):
+        query = "比亚迪2024年研发人员数量比2023年增加多少人？"
+        label = "研发人员数量（人）"
+        recent = f'2024年指标“{label}”的披露值为121,598（单位：人）。'
+        prior = f'2023年指标“{label}”的披露值为102,844（单位：人）。'
+        ex = execution("来源公司：比亚迪\n" + recent + "\n" + prior)
+        ex["formatted"].references[0]["native_evidence_ref"] = {"doc_id": "byd", "object_ref": "#/tables/32"}
+        operands = [
+            {"target": label, "period": year, "value": value, "unit": "人", "evidence": [{"ref": 3, "quote": quote}]}
+            for year, value, quote in (("2024年", "121,598", recent), ("2023年", "102,844", prior))
+        ]
+
+        def result_for(cells, value):
+            fact = {"target": "研发人员数量增加人数", "period": "2024年比2023年", "value": value, "unit": "人",
+                    "evidence": [{"ref": 3, "quote": recent}, {"ref": 3, "quote": prior}],
+                    "calculation": {"op": "subtract", "operands": cells}}
+            client = Mock()
+            client.generate_response.return_value = receipt({"facts": [fact], "missing": []})
+            return answer_from_evidence(query, "fact", ex, client_factory=lambda: client)
+
+        result = result_for(operands, "18,754")
+        self.assertEqual(result["status"], "answered", result["answer"])
+        self.assertIn("121,598人 − 102,844人", result["answer"])
+        self.assertEqual(result_for(operands[::-1], "-18,754")["status"], "error")
+        self.assertEqual(result_for(operands, "18,755")["status"], "error")
+        ex["formatted"].references[0].pop("native_evidence_ref")
+        self.assertEqual(result_for(operands, "18,754")["status"], "error")
+
     def test_omitted_second_question_gets_gap_and_keeps_known_value(self):
         for q in (QUERY + "净利润是多少？", "示例公司2025年营业收入和净利润分别是多少？"):
             with self.subTest(q=q):
