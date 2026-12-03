@@ -1,0 +1,23 @@
+{
+  "ok": true,
+  "id": "public-meeting",
+  "question": "董事会审议这份年报时，有董事缺席会议吗？",
+  "packet_sha256": "993be49fc11ef88af33aef5ec0566206d3f6fa4d77e80aa759b36b5d78472775",
+  "model_output": {
+    "status": "answered",
+    "findings": [
+      {
+        "text": "所有董事均已出席。",
+        "citations": [
+          {
+            "physical_page": 5,
+            "chunk_id": "p005-c00000",
+            "quote": "所有董事均已出席了审议本报告的董事会会议。"
+          }
+        ]
+      }
+    ],
+    "gaps": []
+  },
+  "origin": "synthetic public control; zero model calls"
+}

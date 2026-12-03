@@ -1,0 +1,19 @@
+{
+  "pdf_sha256":"710d8b2e08e37ba521f1c4071d2c3e2369d3cadabc21a45073215d9f72138b0b",
+  "physical_pages":268,
+  "extractor":"Poppler pdftotext default reading order, -enc UTF-8 -eol unix; U+000C physical-page separators; preserve page text including newlines",
+  "chunk_size":700,
+  "chunk_overlap":120,
+  "tokenizer":"jieba.lcut_for_search HMM=true; strip, lowercase, keep every nonempty token, corpus and query identical",
+  "bm25":{"k1":1.5,"b":0.75,"epsilon":0.25},
+  "ranking":"descending score, ties in ascending physical page and character offset; keep top k even when score zero",
+  "top_k":5,
+  "evidence_character_cap":3000,
+  "budget_rule":"ordered top-k, truncate final evidence text at the remaining character count; no metadata in the budget",
+  "model":"deepseek-flash",
+  "base_url":"https://api.deepseek.com",
+  "temperature":0,
+  "thinking":"disabled",
+  "max_tokens":1800,
+  "client_sha256":"a3e375aed72628b8314c6d0497dcf655483fdfdd6a187474b3c72891a95e705e"
+}
