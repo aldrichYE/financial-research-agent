@@ -431,9 +431,13 @@ def check_numeric_binding(target, value, unit, period, cited, sources, question)
                     for fragment in quote.splitlines() if has_number(fragment, value)):
                 continue
             normalized = unicodedata.normalize("NFKC", row)
+            disclosed = re.search(r'指标“([^”]+)”的披露值为([+−-]?[\d,.]+)', normalized)
+            declared = re.search(r"\(单位:\s*([^)]+)\)", normalized) if disclosed else None
             # Ordinary/parent text has no implicit table scope. A unit must
             # accompany the cited value; never use a unit from a different ref.
             local_units = {canonical_unit(m[0]) for m in UNIT.finditer(compact(row))}
+            if declared:
+                local_units.add(canonical_unit(declared[1]))
             if unit and compact(unit) not in local_units:
                 direct = "单位:" + compact(unit)
                 first = compact(body.splitlines()[0])
@@ -479,10 +483,8 @@ def check_numeric_binding(target, value, unit, period, cited, sources, question)
                 return {c[0] for c in columns if c[0] and c[1].strip() == name.strip()}, bound
             if columns:
                 continue
-            disclosed = re.search(r'指标“([^”]+)”的披露值为([+−-]?[\d,.]+)', normalized)
             if disclosed:
                 raw_label, raw_value = disclosed.groups()
-                declared = re.search(r"单位:\s*([^)，,)]+)", normalized)
                 if declared and canonical_unit(declared[1]) != unit:
                     continue
                 label_without_unit = re.sub(r"\(" + re.escape(unit) + r"\)$", "", raw_label) if unit else raw_label
@@ -533,9 +535,17 @@ def quarter(text):
     return int(marker) if marker.isdigit() else "一二三四".index(marker) + 1
 
 
-def question_target(target, value, question, used, references):
+def question_target(target, value, unit, question, used, references):
     if metric_text(target) in metric_text(question):
         return target
+    # A source may append the unit to its row label. Strip it for request
+    # matching only when it agrees with the explicit numeric claim unit.
+    label = unicodedata.normalize("NFKC", target)
+    if unit and NUMBER.fullmatch(compact(value)) and (UNIT.fullmatch(unit) or unit == "人"):
+        bare, separator, suffix = label.rpartition("(")
+        if separator and suffix.endswith(")") and canonical_unit(suffix[:-1]) == unit:
+            if metric_text(bare) and metric_text(bare) in metric_text(question):
+                return bare.strip()
     for cite in used:
         native = references.get(cite["ref"], {}).get("native_evidence_ref") or {}
         for row in native.get("cells", []):
@@ -574,7 +584,7 @@ def verified_fact(fact, question, sources, references, *, proven_operands=None, 
             raise ValueError("比较事实缺少与问题一致且经来源确认的主体")
     years, gaps, formula = set(), [], ""
     if calculation:
-        target = question_target(target, value, question, used, references)
+        target = question_target(target, value, unit, question, used, references)
         if not re.search(r"算|相差|差额|之差|增加|减少|增长|比率|比值|倍|合计|之和|占比", question):
             raise ValueError("问题未要求此计算")
         formula, operands, verified_duplicates = calculate(calculation, target, unit, value, sources, question, period, references)
@@ -584,7 +594,7 @@ def verified_fact(fact, question, sources, references, *, proven_operands=None, 
         if link is not None:
             target, used, years = link
         else:
-            target = question_target(target, value, question, used, references)
+            target = question_target(target, value, unit, question, used, references)
             years, used = check_numeric_binding(target, value, unit, period, used, sources, question)
             used = native_claim_evidence(used, sources, references, value, unit)
         check_cell(value, unit, used)

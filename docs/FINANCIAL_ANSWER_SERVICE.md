@@ -24,6 +24,8 @@ PYTHONPATH=src python scripts/generation/generate_answers.py \
 
 `--dry-run` 跳过生成，实际检索仍可能调用索引指定的 Embedding 服务。真实生成批次通过 `--max-requests` 限定次数，401 或 403 会终止后续题目。固定题册在 `configs/financial_answer_cases.json`，包含指标判据、物理页及归档哈希。部分题目的预期状态仅适用于指定的可见片段；用 CLI 重检整库时需要按实际证据另判。原固定 20 题仍通过 `evaluate_table_integration.py --daily-entry` 衡量检索覆盖。
 
+从 `develop` 的工作目录运行 `python -m streamlit run demo/app.py --server.address 127.0.0.1`。在环境中配置 `DEEPSEEK_API_KEY` 和可读取的 `FINANCIAL_RAG_INDEX_DIR`，并启动该索引清单指定的 Embedding 服务。本机验收使用 `mainline_evidence_recovery_v2_20261116T181736/index` 和 `127.0.0.1:11434` 的 Ollama `qwen3-embedding:0.6b`。勾选“只检索证据”可预览检索。取消勾选后询问“比亚迪 2024 年研发人员数量是多少？”，可用回答的对应引用打开原 PDF 的物理第 33 页或下载完整报告。
+
 ### 事实回答的规范化与证据范围
 
 题面用领属形式指定公司时，即使未给年份，也按已登记别名或明示名称核对来源主体。登记别名只映射到唯一主体，母公司与子公司的名称分别处理。“前五名供应商的采购额”等指标领属仍按财务口径处理。

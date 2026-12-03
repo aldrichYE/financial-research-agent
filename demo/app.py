@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import streamlit as st
+from streamlit import runtime
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -278,7 +279,7 @@ def render_pdf_downloads(references: list[dict], key_prefix: str = "pdf") -> Non
         st.info("本次没有可下载的 PDF 来源。")
         return
 
-    st.caption("按引用来源去重展示，点击按钮即可下载对应 PDF。")
+    st.caption("点击页码打开原 PDF，可另行下载完整报告。")
     columns = st.columns(2)
     for index, (source, source_path) in enumerate(sources.items()):
         column = columns[index % 2]
@@ -289,16 +290,28 @@ def render_pdf_downloads(references: list[dict], key_prefix: str = "pdf") -> Non
                 for ref in references
                 if str(ref.get("source") or "") == source
                 for page in (ref.get("pages") or [])
+                if isinstance(page, int) and page > 0
             }
         )
         page_text = ",".join(str(page) for page in pages) if pages else "-"
         with column:
             st.markdown(f"**{file_name}**")
             st.caption(f"引用页码：{page_text}")
-            if source_path.exists():
+            if source_path.is_file() and source_path.suffix.lower() == ".pdf":
+                pdf = read_pdf_bytes(str(source_path))
+                if pages and runtime.exists():
+                    # The same bytes are available inline as browser PDF media.
+                    # The download widget serves an attachment and cannot jump to a page.
+                    media_url = runtime.get_instance().media_file_mgr.add(
+                        pdf, "application/pdf", f"{key_prefix}_preview_{index}"
+                    )
+                    base = st.get_option("server.baseUrlPath").strip("/")
+                    url = "/".join(part for part in (base, media_url.lstrip("/")) if part)
+                    for page in pages:
+                        st.link_button(f"打开原 PDF · 物理第 {page} 页", f"/{url}#page={page}")
                 st.download_button(
                     label="下载 PDF",
-                    data=read_pdf_bytes(str(source_path)),
+                    data=pdf,
                     file_name=file_name,
                     mime="application/pdf",
                     key=f"{key_prefix}_download_{index}_{file_name}",
@@ -386,7 +399,7 @@ def render_result(result: dict) -> None:
         with reference_col:
             st.subheader("引用来源")
             render_references(result["references"])
-            st.subheader("PDF 下载")
+            st.subheader("原 PDF")
             render_pdf_downloads(result["references"])
 
     with evidence_tab:

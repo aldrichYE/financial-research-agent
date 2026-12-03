@@ -46,6 +46,21 @@ def answer(payload, *, query=QUERY, body=BODY):
 
 
 class AnswerServiceTests(unittest.TestCase):
+    def test_report_label_may_include_the_explicit_headcount_unit(self):
+        line = '2024年指标“研发人员数量（人）”的披露值为121,598（单位：人）。'
+        question = "比亚迪 2024 年研发人员数量是多少？"
+        body = f"来源公司：比亚迪\n指标期间：2024年\n{line}"
+        fact = {"target": "研发人员数量（人）", "period": "2024年", "value": "121,598", "unit": "人",
+                "evidence": [{"ref": 3, "quote": line}]}
+        actual = answer({"facts": [fact], "missing": []}, query=question, body=body)
+        self.assertEqual(actual["status"], "answered", actual["answer"])
+        self.assertIn("121,598人", actual["answer"])
+        self.assertEqual(actual["facts"][0]["period"], "2024年")
+        for conflict in ({"unit": "户"}, {"target": "研发人员数量（母公司）"}):
+            with self.subTest(conflict=conflict):
+                actual = answer({"facts": [{**fact, **conflict}], "missing": []}, query=question, body=body)
+                self.assertEqual(actual["status"], "error")
+
     def test_value_reference_and_receipt(self):
         result = answer(prediction())
         self.assertEqual(result["status"], "answered")
