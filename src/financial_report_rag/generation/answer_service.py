@@ -168,6 +168,12 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
         return _unavailable(result, "检索和范围检查后没有可用资料。")
 
     if question_type == "fact":
+        if not dry_run:
+            from .statement_row import printed_statement_answer
+            original = printed_statement_answer(query, fmt, coverage)
+            if original is not None:
+                result.update(original)
+                return result
         owners, aliases = {}, {}
         for document in coverage.get("documents", []):
             companies = document.get("companies", [])
