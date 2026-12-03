@@ -16,6 +16,10 @@
 
 ## 当前重点
 
+- [A + N1a 冻结检索与引文回读](../../scripts/experiments/naive_evidence/README.md)
+- [F01 原生文档关系](document_relations/f01.md)
+- [Docling B0 表结构重建](chunking/docling_b0.md)
+- [V3 冻结索引与 BM25 检索](v3/phase2_search.md)
 - 检索 baseline：`retrieval/retrieval_eval_baseline.md`
 - 混合召回调参：`retrieval/retrieval_eval_hybrid_tuned.md`
 - 阶段性总览：`summary.md`
