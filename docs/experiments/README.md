@@ -19,7 +19,9 @@
 - [A + N1a 冻结检索与引文回读](../../scripts/experiments/naive_evidence/README.md)
 - [F01 原生文档关系](document_relations/f01.md)
 - [Docling B0 表结构重建](chunking/docling_b0.md)
+- [Docling Phase 8 跨报告表格标注](chunking/docling_phase8.md)
 - [V3 冻结索引与 BM25 检索](v3/phase2_search.md)
+- [V3 冻结回答的主张核对](v3/frozen_claims.md)
 - 检索 baseline：`retrieval/retrieval_eval_baseline.md`
 - 混合召回调参：`retrieval/retrieval_eval_hybrid_tuned.md`
 - 阶段性总览：`summary.md`
