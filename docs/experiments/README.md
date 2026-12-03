@@ -17,6 +17,7 @@
 ## 当前重点
 
 - [A + N1a 冻结检索与引文回读](../../scripts/experiments/naive_evidence/README.md)
+- [N2 三种切片同题对照](../../scripts/experiments/n2_three_arm/README.md)
 - [F01 原生文档关系](document_relations/f01.md)
 - [Docling B0 表结构重建](chunking/docling_b0.md)
 - [Docling Phase 8 跨报告表格标注](chunking/docling_phase8.md)
