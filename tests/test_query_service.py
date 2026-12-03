@@ -1,6 +1,7 @@
 """Mock retrieval contracts; these do not substitute for live model acceptance."""
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -41,12 +42,12 @@ class QueryServiceTests(unittest.TestCase):
         self.assertIsNotNone(importlib.util.find_spec(name), "shared query path is missing")
         return importlib.import_module(name)
 
-    def run_query(self, query, retriever=None):
+    def run_query(self, query, retriever=None, question_type="fact"):
         module = self.module()
         retriever = retriever or FakeRetriever()
         identity = {"index_dir": "mock-index", "identity_id": "mock", "fact_chunk_count": 0}
         with patch.object(module, "configure_context_for_index", side_effect=lambda directory, config: config):
-            output = module.run_evidence_query(retriever, query, index_identity=identity)
+            output = module.run_evidence_query(retriever, query, question_type, index_identity=identity)
         return retriever, output
 
     def test_uncovered_period_keeps_diagnostic_candidates_out_of_model_context(self):
@@ -68,6 +69,39 @@ class QueryServiceTests(unittest.TestCase):
         self.assertEqual(output["record"]["embedding_usage"]["prompt_eval_count"], 17)
         self.assertEqual(output["record"]["context"], output["formatted"].text)
         self.assertTrue(output["record"]["context_trace"])
+
+    def test_legacy_table_reference_opens_registered_pdf_with_header_and_body_pages(self):
+        retriever = FakeRetriever()
+        hit = retriever.metadata[0]
+        with tempfile.TemporaryDirectory() as directory:
+            pdf = Path(directory) / "original.pdf"
+            pdf.write_bytes(b"%PDF-1.4\nfixture")
+            wrong = Path(directory) / "older.pdf"
+            wrong.write_bytes(b"%PDF-1.4\nother edition")
+            digest = hashlib.sha256(pdf.read_bytes()).hexdigest()
+            del hit["source"]
+            hit.update(kind="table_rows", source_sha256=digest, pages=[3], context_pages=[2, 3],
+                       source_refs=[{"page": 2, "quote": "单位：元"}, {"page": 3, "quote": "10"}])
+            retriever.metadata.extend([
+                {"doc_id": hit["doc_id"], "source": str(wrong)},
+                {"doc_id": "other-report", "source": str(pdf)},
+                {"doc_id": hit["doc_id"], "source": str(pdf)},
+            ])
+            for question_type in ("fact", "compare"):
+                with self.subTest(question_type=question_type):
+                    _, output = self.run_query("示例2025年营收", retriever, question_type)
+                    ref = output["record"]["references"][0]
+                    self.assertEqual(ref["source"], str(pdf))
+                    self.assertEqual(ref["pages"], [2, 3])
+                    self.assertEqual(ref["chunk_id"], hit["chunk_id"])
+            self.assertNotIn("source", hit)
+            self.assertEqual(hit["pages"], [3])
+
+            retriever.metadata.pop()  # Only the other document still names the valid PDF.
+            _, output = self.run_query("示例2025年营收", retriever)
+            self.assertEqual(output["record"]["references"][0]["source"], hit["doc_id"])
+            event = output["record"]["context_trace"]["candidates"][0]
+            self.assertEqual(event["source_resolution"], "no_matching_registered_pdf")
 
     def test_explicit_company_excludes_other_company_without_changing_candidates(self):
         retriever = FakeRetriever()

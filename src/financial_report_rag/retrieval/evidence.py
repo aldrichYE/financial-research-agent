@@ -8,6 +8,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+from datetime import date
 from pathlib import Path
 import subprocess
 import sys
@@ -238,18 +240,8 @@ def configure_context_for_index(index_dir: str | Path, config=None):
                    token_budget=config.token_budget if config.token_budget is not None else 4096)
 
 
-def assess_query_coverage(query: str, chunks: list[dict]) -> dict:
-    """Identify a provable *registered-report* coverage gap, not non-disclosure.
-
-    Only a single explicit company/year beyond every known report end is gated.
-    Publication dates, retrieval scores and document filenames are never period
-    evidence. Annual reports may contain quarterly/prior-year comparisons, so
-    absence of a quarterly document alone does not reject those questions.
-    Unknown/conflicting inventory remains unknown rather than becoming absent.
-    """
-    import re
-    from datetime import date
-
+def registered_documents(chunks: list[dict]) -> list[dict]:
+    """Collect document identities and source paths from the selected index."""
     documents = {}
     for chunk in chunks:
         doc_id = chunk.get("doc_id")
@@ -277,8 +269,20 @@ def assess_query_coverage(query: str, chunks: list[dict]) -> dict:
                 pass
         if chunk.get("source"):
             doc["sources"].add(str(chunk["source"]))
-    inventory = [{key: sorted(value) if isinstance(value, set) else value for key, value in doc.items()}
-                 for doc in documents.values()]
+    return [{key: sorted(value) if isinstance(value, set) else value for key, value in doc.items()}
+            for doc in documents.values()]
+
+
+def assess_query_coverage(query: str, chunks: list[dict]) -> dict:
+    """Identify a provable *registered-report* coverage gap, not non-disclosure.
+
+    Only a single explicit company/year beyond every known report end is gated.
+    Publication dates, retrieval scores and document filenames are never period
+    evidence. Annual reports may contain quarterly/prior-year comparisons, so
+    absence of a quarterly document alone does not reject those questions.
+    Unknown/conflicting inventory remains unknown rather than becoming absent.
+    """
+    inventory = registered_documents(chunks)
     result = {"code": "coverage_not_assessed", "allow_context": True,
               "scope": "registered_report_periods_not_full_metric_validation", "documents": inventory,
               "requested_period": None, "matched_companies": [], "message": ""}

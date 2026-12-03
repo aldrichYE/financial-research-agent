@@ -13,7 +13,7 @@ import threading
 import uuid
 
 from financial_report_rag.generation.context_formatter import ContextFormatConfig, format_contexts
-from .evidence import assess_query_coverage, configure_context_for_index
+from .evidence import assess_query_coverage, configure_context_for_index, registered_documents
 
 
 _QUERY_LOCK_INITIALIZATION = threading.Lock()
@@ -71,7 +71,11 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
                              "code": code, "reason": "retrieved_candidate_does_not_match_explicit_query_scope"})
         else:
             eligible.append(item)
-    formatted = format_contexts(eligible, config, query=query, question_type=routed.question_type)
+    documents = coverage.get("documents")
+    if documents is None:
+        documents = registered_documents(getattr(retriever, "metadata", []))
+    formatted = format_contexts(eligible, config, query=query, question_type=routed.question_type,
+                                document_sources={doc["doc_id"]: doc["sources"] for doc in documents})
     if rejected:
         formatted.skipped.extend(rejected)
         formatted.trace["coverage_rejections"] = rejected

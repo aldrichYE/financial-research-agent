@@ -7,6 +7,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
+from financial_report_rag.parsing.mineru_source import file_sha256
 from financial_report_rag.retrieval.parent_document import SearchLikeResult
 from financial_report_rag.retrieval.evidence import (
     count_context_tokens, has_complete_evidence_text, is_native_evidence,
@@ -71,6 +72,8 @@ def format_contexts(
     config: ContextFormatConfig | None = None,
     query: str = "",
     question_type: str = "",
+    *,
+    document_sources: dict[str, list[str]] | None = None,
 ) -> FormattedContexts:
     """把检索结果转换成带编号的资料块。"""
     config = config or ContextFormatConfig()
@@ -84,6 +87,7 @@ def format_contexts(
     seen: set[str] = set()
     total_chars = 0
     current_tokens = 0 if config.token_budget is not None else None
+    legacy_sources = {}
     included_inputs = results[:config.max_contexts]
     trace = {"schema": "financial.context_trace.v1", "query": query, "question_type": question_type,
              "config": {item.name: deepcopy(getattr(config, item.name)) for item in fields(config)
@@ -171,10 +175,21 @@ def format_contexts(
                   if evidence_ref is not None else {})
         verified_pages = (evidence_ref or {}).get("physical_pages") or ([evidence_ref["physical_page"]]
                           if evidence_ref and "physical_page" in evidence_ref else None)
+        source = record.get("pdf_path") or chunk.get("source")
+        pages = parse_pages(verified_pages or chunk.get("pages") or [])
+        if not source and not native and chunk.get("kind") == "table_rows" and document_sources is not None:
+            doc_id, digest = chunk.get("doc_id"), chunk.get("source_sha256")
+            document_version = (doc_id, digest)
+            if document_version not in legacy_sources:
+                legacy_sources[document_version] = _verified_legacy_source(document_sources.get(doc_id, []), digest)
+            source = legacy_sources[document_version]
+            if source:
+                pages = sorted(set(pages).union(parse_pages(chunk.get("context_pages"))))
+            event["source_resolution"] = "verified_pdf" if source else "no_matching_registered_pdf"
         context = FormattedContext(
             index=len(contexts) + 1,
-            source=str(record.get("pdf_path") or chunk.get("source") or chunk.get("doc_id") or ""),
-            pages=parse_pages(verified_pages or chunk.get("pages") or []),
+            source=str(source or chunk.get("doc_id") or ""),
+            pages=pages,
             chunk_id=chunk_id,
             score=float(result.score),
             text=text,
@@ -216,6 +231,21 @@ def format_contexts(
         token_count=token_count,
         trace=trace,
     )
+
+
+def _verified_legacy_source(paths: list[str], digest: str | None) -> str | None:
+    """Resolve only registered PDF paths whose bytes match the saved table."""
+    if not digest:
+        return None
+    project_root = Path(__file__).resolve().parents[3]
+    for source in paths:
+        path = project_root / source  # Matches the UI's project-relative source paths.
+        try:
+            if path.suffix.lower() == ".pdf" and path.is_file() and file_sha256(path) == digest:
+                return source
+        except OSError:
+            continue
+    return None
 
 
 def _context_candidates(results: list[SearchLikeResult], max_contexts: int, *, trace: list | None = None):
