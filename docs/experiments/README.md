@@ -20,6 +20,7 @@
 - [N2 三种切片同题对照](../../scripts/experiments/n2_three_arm/README.md)
 - [F01 原生文档关系](document_relations/f01.md)
 - [Docling B0 表结构重建](chunking/docling_b0.md)
+- [Docling Phase 7 三份年报表结构重建](chunking/docling_phase7_tables.md)
 - [Docling Phase 8 跨报告表格标注](chunking/docling_phase8.md)
 - [V3 冻结索引与 BM25 检索](v3/phase2_search.md)
 - [V3 冻结回答的主张核对](v3/frozen_claims.md)
