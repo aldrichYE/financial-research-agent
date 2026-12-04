@@ -27,7 +27,7 @@ class FakeRetriever:
                           "text": "2025年营业收入为10元。", "embedding_text": "来源：示例2025年报\n2025年营业收入为10元。"}]
         self.embedder = SimpleNamespace(requests=[], model_digest="mock-digest")
 
-    def retrieve(self, query, question_type):
+    def retrieve(self, query, question_type, *, allowed_doc_ids=None):
         self.calls.append((query, question_type))
         self.embedder.requests.append({"kind": "query", "prompt_eval_count": 17, "status": "completed"})
         return SimpleNamespace(results=[SearchResult(0.8, 1, self.metadata[0])],
@@ -50,15 +50,15 @@ class QueryServiceTests(unittest.TestCase):
             output = module.run_evidence_query(retriever, query, question_type, index_identity=identity)
         return retriever, output
 
-    def test_uncovered_period_keeps_diagnostic_candidates_out_of_model_context(self):
+    def test_uncovered_period_skips_retrieval_and_model_context(self):
         retriever, output = self.run_query("示例2026 Q1营收多少")
-        self.assertEqual(retriever.calls, [("示例2026 Q1营收多少", "fact")])
+        self.assertEqual(retriever.calls, [])
         self.assertFalse(output["coverage"]["allow_context"])
         self.assertEqual(output["formatted"].text, "")
         self.assertEqual(output["formatted"].references, [])
-        self.assertTrue(output["record"]["retrieval_trace"]["selected_child_results"])
-        self.assertEqual(output["record"]["skipped"][0]["code"], "outside_registered_report_periods")
-        self.assertEqual(output["record"]["embedding_usage"]["request_count"], 1)
+        self.assertEqual(output["record"]["retrieval_trace"]["selected_child_results"], [])
+        self.assertEqual(output["record"]["retrieval_trace"]["skipped_reason"], "outside_registered_report_periods")
+        self.assertEqual(output["record"]["embedding_usage"]["request_count"], 0)
 
     def test_covered_query_preserves_source_prefix_and_only_current_usage(self):
         retriever = FakeRetriever()
@@ -103,15 +103,16 @@ class QueryServiceTests(unittest.TestCase):
             event = output["record"]["context_trace"]["candidates"][0]
             self.assertEqual(event["source_resolution"], "no_matching_registered_pdf")
 
-    def test_explicit_company_excludes_other_company_without_changing_candidates(self):
+    def test_eligibility_defensively_rejects_candidates_outside_the_requested_scope(self):
         retriever = FakeRetriever()
         other = {**retriever.metadata[0], "chunk_id": "other-hit", "doc_id": "other-2025",
                  "company": "其他股份有限公司", "source": "other.pdf", "text": "其他公司收入99元。",
                  "embedding_text": "来源：其他公司2025年报\n其他公司收入99元。"}
         retriever.metadata.append(other)
         original = retriever.retrieve
-        def retrieve(query, question_type):
-            routed = original(query, question_type)
+        def retrieve(query, question_type, *, allowed_doc_ids):
+            self.assertEqual(allowed_doc_ids, {"example-2025"})
+            routed = original(query, question_type, allowed_doc_ids=allowed_doc_ids)
             routed.results.append(SearchResult(0.7, 2, other))
             routed.trace["selected_child_results"].append({"chunk": other})
             return routed
@@ -138,7 +139,7 @@ class QueryServiceTests(unittest.TestCase):
         first_inside, second_inside = threading.Event(), threading.Event()
 
         class ConcurrentRetriever(FakeRetriever):
-            def retrieve(self, query, question_type):
+            def retrieve(self, query, question_type, *, allowed_doc_ids=None):
                 self.calls.append((query, question_type))
                 token_count = 17 if query.endswith("甲") else 23
                 self.embedder.requests.append({"kind": "query", "prompt_eval_count": token_count,

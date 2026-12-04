@@ -44,6 +44,7 @@ class FormattedContext:
     text: str
     evidence_ref: dict | None = None
     fact_ids: list[str] = field(default_factory=list)
+    doc_id: str = ""
 
 
 @dataclass
@@ -195,6 +196,7 @@ def format_contexts(
             text=text,
             evidence_ref=evidence_ref,
             fact_ids=fact_ids,
+            doc_id=str(chunk.get("doc_id") or "") if document_sources is not None else "",
         )
         if config.token_budget is not None:
             proposed_tokens = count_context_tokens(render_context_text(contexts + [context]), tokenizer)
@@ -328,6 +330,8 @@ def context_reference(context: FormattedContext) -> dict:
         "chunk_id": context.chunk_id,
         "score": context.score,
     }
+    if context.doc_id:
+        reference["doc_id"] = context.doc_id
     if context.evidence_ref is not None:
         reference["native_evidence_ref"] = context.evidence_ref
     if context.fact_ids:

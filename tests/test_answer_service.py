@@ -521,7 +521,7 @@ class AnswerServiceTests(unittest.TestCase):
             page.button[-1].click().run()
             self.assertFalse(page.exception)
             ui = page.session_state["last_demo_result"]
-            cli = sys.modules["generate_answers"]
+            from scripts.generation import generate_answers as cli
             out = Path(identity["index_dir"]) / "cli.jsonl"
             with patch.object(sys, "argv", ["generate_answers.py", "--query", query, "--output", str(out),
                                             "--max-requests", "1"]):
