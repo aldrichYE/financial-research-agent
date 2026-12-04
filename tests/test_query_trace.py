@@ -32,8 +32,10 @@ def config(**values):
 class RoutedTraceTests(unittest.TestCase):
     def retriever(self):
         retriever = object.__new__(RoutedRetriever)
-        retriever.config = RoutedRetrieverConfig()
+        retriever.config = RoutedRetrieverConfig(retrieval_mode="hybrid")
         retriever.route_config = RoutedRetrievalConfig(fact_top_k=2)
+        retriever.metadata = []
+        retriever.documents = []
         a = hit("a", embedding_text="来源公司：A\n2024年证据")
         b = hit("b", 2, 0.7, "second")
         retriever.parent_store = ParentDocumentStore([a.chunk, b.chunk])

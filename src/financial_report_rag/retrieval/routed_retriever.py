@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from itertools import zip_longest
 from pathlib import Path
+from typing import Literal
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 
 from .bm25_store import BM25Store
 from .embeddings import EmbeddingConfig, FlagEmbeddingModel, embedding_config_from_manifest
+from .evidence import assess_query_coverage, registered_documents
 from .hybrid_retriever import HybridSearchResult
 from .hybrid_retriever import FusionMethod, fuse_results
 from .hybrid_retriever import result_key
@@ -57,6 +63,7 @@ class RoutedRetrieverConfig:
     fusion: FusionMethod = "weighted"
     rrf_k: int = 60
     vector_higher_is_better: bool = True
+    retrieval_mode: Literal["bm25", "auto", "hybrid"] = "bm25"
 
 
 @dataclass
@@ -88,8 +95,80 @@ def trace_results(results: list[SearchLikeResult]) -> list[dict]:
     return snapshots
 
 
+class EmbeddingUnavailableError(RuntimeError):
+    """A retrieval error with an endpoint and diagnostic safe to share."""
+
+
+def retrieval_error_detail(exc: BaseException) -> str:
+    """Describe known failures without exporting raw exception text or credentials."""
+    if isinstance(exc, EmbeddingUnavailableError):
+        return str(exc)
+    if isinstance(exc, HTTPError):
+        return f"HTTP {exc.code}"
+    if isinstance(exc, URLError) and isinstance(exc.reason, BaseException):
+        return retrieval_error_detail(exc.reason)
+    if isinstance(exc, ConnectionRefusedError):
+        return "Connection refused"
+    if isinstance(exc, TimeoutError):
+        return "Connection timed out"
+    if isinstance(exc, OSError) and isinstance(exc.errno, int):
+        return os.strerror(exc.errno)
+    if isinstance(exc, FileNotFoundError):
+        return "Required file could not be found"
+    if isinstance(exc, ImportError):
+        return "Required Python dependency could not be imported"
+    if isinstance(exc, json.JSONDecodeError):
+        return f"Invalid JSON at line {exc.lineno}, column {exc.colno}"
+    known_embedding_errors = {
+        "Embedding service returned an invalid response",
+        "Configured embedding model is not installed in Ollama",
+        "Embedding model digest differs from index identity",
+        "Embedding model changed during encoding",
+        "Invalid embedding response shape or nonfinite values",
+        "Embedding service returned a zero vector",
+    }
+    if isinstance(exc, (RuntimeError, ValueError)) and str(exc) in known_embedding_errors:
+        return str(exc)
+    return {
+        "URLError": "Embedding endpoint could not be reached",
+        "ValueError": "Invalid configuration or evidence data",
+        "RuntimeError": "A retrieval dependency failed at runtime",
+        "SystemExit": "A retrieval dependency exited before completing",
+    }.get(type(exc).__name__, f"{type(exc).__name__} while loading or querying retrieval resources")
+
+
+def _candidate_pool(chunks: list[dict], top_k: int, scopes: list[set[str] | None]) -> int:
+    """Overfetch enough to fill the smallest issuer slot even if its hits rank last."""
+    if scopes == [None]:
+        return top_k
+    sizes = [sum(1 for chunk in chunks if chunk.get("doc_id") in scope) for scope in scopes]
+    # A slot with no rows contributes no candidates.
+    return max((min(len(chunks), top_k + len(chunks) - size) for size in sizes if size), default=0)
+
+
+def _scoped_results(results: list[SearchResult], top_k: int, scope: set[str] | None) -> list[SearchResult]:
+    if scope is None:
+        return results[:top_k]
+    selected = [result for result in results if result.chunk.get("doc_id") in scope][:top_k]
+    return [replace(result, rank=rank) for rank, result in enumerate(selected, start=1)]
+
+
+def _interleave(batches):
+    return [result for row in zip_longest(*batches) for result in row if result is not None]
+
+
+def _legacy_table_matches(chunk: dict, query: str, year: str) -> bool:
+    if chunk.get("kind") != "table_rows":
+        return False
+    rows = [line.strip("|").split("|") for line in (chunk.get("bm25_text") or "").splitlines()
+            if line.startswith("|")]
+    if len(rows) < 3 or f"{year}年" not in {cell.strip() for cell in rows[0][1:]}:
+        return False
+    return any((label := row[0].strip()) and len(label) >= 4 and label in query for row in rows[2:])
+
+
 class RoutedRetriever:
-    """项目默认检索入口：混合召回、按题型 rerank、父文档回填。"""
+    """Shared retrieval for fact, compare and summary questions."""
 
     def __init__(
         self,
@@ -97,63 +176,144 @@ class RoutedRetriever:
         route_config: RoutedRetrievalConfig | None = None,
         base_dir: Path | str | None = None,
     ):
-        """加载索引、模型和父文档库，供后续多次查询复用。"""
         self.config = config or RoutedRetrieverConfig()
         self.route_config = route_config or RoutedRetrievalConfig()
+        if self.config.retrieval_mode not in {"bm25", "auto", "hybrid"}:
+            raise ValueError("retrieval_mode must be bm25, auto or hybrid")
         self.base_dir = Path(base_dir) if base_dir else Path.cwd()
         self.index_dir = self._resolve_path(self.config.index_dir)
         self.bm25_path = self._resolve_path(self.config.bm25_path) if self.config.bm25_path else self.index_dir / "bm25.pkl"
         self.manifest = load_index_manifest(self.index_dir)
         self.metadata = load_chunk_metadata(self.index_dir / "chunks_meta.jsonl")
-        self.embedder = self._load_embedder()
-        self.index = load_faiss_index(self.index_dir / f"faiss_{self.config.index_type}.index")
+        self.documents = registered_documents(self.metadata)
+        self.embedder = None
+        self.index = None
         self.bm25_store = BM25Store.load(self.bm25_path)
         self.parent_store = ParentDocumentStore(self.metadata)
         self._reranker: CrossEncoderReranker | None = None
 
-    def retrieve(self, query: str, question_type: str = "fact") -> RoutedRetrievalOutput:
-        """执行一次 routed 检索，返回最终结果和关键中间结果。"""
-        normalized_type = normalize_question_type(question_type)
+    def retrieve(self, query: str, question_type: str = "fact", *,
+                 allowed_doc_ids: set[str] | None = None,
+                 company_doc_ids: dict[str, set[str]] | None = None) -> RoutedRetrievalOutput:
+        kind = normalize_question_type(question_type)
+        if company_doc_ids is None and kind == "compare":
+            scope = assess_query_coverage(query, self.metadata, inventory=self.documents)
+            if allowed_doc_ids is None and "matched_doc_ids" in scope:
+                allowed_doc_ids = set(scope["matched_doc_ids"])
+            company_doc_ids = scope.get("matched_company_doc_ids", {})
+        groups = {company: set(ids) if allowed_doc_ids is None else set(ids) & allowed_doc_ids
+                  for company, ids in (company_doc_ids or {}).items()}
+        groups = {company: ids for company, ids in groups.items() if ids}
+        mode = self.config.retrieval_mode
+        if mode == "bm25" or allowed_doc_ids == set():
+            return self._retrieve(query, kind, allowed_doc_ids, groups, "bm25" if mode == "bm25" else "skipped")
+        try:
+            return self._retrieve(query, kind, allowed_doc_ids, groups, "hybrid")
+        except EmbeddingUnavailableError as exc:
+            if mode == "hybrid":
+                raise
+            return self._retrieve(query, kind, allowed_doc_ids, groups, "bm25_fallback", str(exc))
+
+    def _retrieve(self, query, kind, allowed_doc_ids, groups, actual, fallback_reason=None):
+        grouped = len(groups) >= 2
+        scopes = list(groups.values()) if grouped else [allowed_doc_ids]
         candidate_top_k = max_candidate_top_k(self.route_config)
-        vector_results = self.vector_search(query, top_k=candidate_top_k)
-        bm25_results = self.bm25_search(query, top_k=candidate_top_k)
-        trace = {"schema": "financial.routed_query_trace.v1", "query": query,
-                 "question_type": normalized_type, "config": asdict(self.config),
-                 "route_config": asdict(self.route_config), "candidate_top_k": candidate_top_k,
-                 "constraints": {"applied": [], "company": None, "period": None, "split": None,
-                                 "corpus_scope": "entire_loaded_index",
-                                 "note": "Query mentions are search terms; this retriever applies no company/period/split filter."},
-                 "dense_candidates": trace_results(vector_results),
-                 "bm25_candidates": trace_results(bm25_results)}
-        hybrid_results = self.hybrid_search(vector_results, bm25_results, top_k=candidate_top_k)
-        trace["fused_before_compare"] = trace_results(hybrid_results)
-        if normalized_type == "compare":
-            hybrid_results = self.expand_compare_candidates(query, hybrid_results)
-        rerank_results = self.compare_rerank(query, normalized_type, hybrid_results)
-        trace["hybrid_results"] = trace_results(hybrid_results)
-        trace["rerank_results"] = trace_results(rerank_results)
-        final_results = route_results(
-            normalized_type,
-            hybrid_results,
-            rerank_results,
-            parent_store=self.parent_store,
-            config=self.route_config,
-            trace=trace,
-        )
-        return RoutedRetrievalOutput(
-            query=query,
-            question_type=normalized_type,
-            strategy=strategy_name(normalized_type, self.route_config),
-            results=final_results,
-            hybrid_results=hybrid_results,
-            rerank_results=rerank_results,
-            trace=trace,
-        )
+        slot_top_k = self.route_config.compare_entity_top_k if grouped else candidate_top_k
+        if scopes == [None]:
+            bm25_top_k = vector_top_k = slot_top_k
+        else:
+            bm25_top_k = _candidate_pool(self.bm25_store.chunks, slot_top_k, scopes)
+            vector_top_k = _candidate_pool(self.metadata, slot_top_k, scopes) if actual == "hybrid" else 0
+        years = set(re.findall(r"(?<!\d)(20\d{2})\s*年", query))
+        annual_fact = (actual in {"bm25", "bm25_fallback"} and kind == "fact" and allowed_doc_ids and not grouped
+                       and len(years) == 1 and not re.search(r"季[度报]|[qQ]\s*[1-4]", query))
+        dense = self.vector_search(query, top_k=vector_top_k) if actual == "hybrid" and vector_top_k else []
+        # A literal row label can outrank the same words scattered through prose.
+        # Look for it across the issuer's ranked results before truncating the lane.
+        sparse = self.bm25_search(query, top_k=len(self.bm25_store.chunks) if annual_fact else bm25_top_k) if bm25_top_k else []
+        dense_slots = [_scoped_results(dense, slot_top_k, scope) for scope in scopes]
+        sparse_slots = [_scoped_results(sparse, slot_top_k, scope) for scope in scopes]
+        fused_slots = [
+            self.hybrid_search(vector, bm25, top_k=slot_top_k) if actual == "hybrid" else
+            [HybridSearchResult(hit.score, hit.rank, hit.chunk, bm25_score=hit.score, bm25_rank=hit.rank) for hit in bm25]
+            for vector, bm25 in zip(dense_slots, sparse_slots)
+        ]
+        fused = _interleave(fused_slots)
+        promotion = None
+        if annual_fact and self.route_config.fact_top_k > 0:
+            year = next(iter(years))
+            match = next((hit for hit in sparse if hit.chunk.get("doc_id") in allowed_doc_ids
+                          and _legacy_table_matches(hit.chunk, query, year)), None)
+            if match and all(item.chunk["chunk_id"] != match.chunk["chunk_id"]
+                             for item in fused[:self.route_config.fact_top_k]):
+                key = match.chunk["chunk_id"]
+                fused = [item for item in fused if item.chunk["chunk_id"] != key]
+                position = self.route_config.fact_top_k - 1
+                fused.insert(position, HybridSearchResult(match.score, match.rank, match.chunk,
+                                                          bm25_score=match.score, bm25_rank=match.rank))
+                fused = fused[:slot_top_k]
+                promotion = {"chunk_id": key, "original_corpus_rank": match.rank, "year": year,
+                             "reason": "literal_table_row_and_year_column"}
+        fused = [replace(item, rank=rank) for rank, item in enumerate(fused, start=1)]
+        trace = {"schema": "financial.routed_query_trace.v1", "query": query, "question_type": kind,
+                 "config": asdict(self.config), "route_config": asdict(self.route_config),
+                 "candidate_top_k": candidate_top_k,
+                 "retrieval_mode_requested": self.config.retrieval_mode, "retrieval_mode_actual": actual,
+                 "fallback_reason": fallback_reason,
+                 "constraints": {"applied": ["company"] if allowed_doc_ids is not None or grouped else [],
+                                 "company": sorted(allowed_doc_ids) if allowed_doc_ids is not None else None,
+                                 "company_slots": {company: sorted(ids) for company, ids in groups.items()} if grouped else {},
+                                 "period": None, "split": None,
+                                 "corpus_scope": "selected_documents" if allowed_doc_ids is not None or grouped else "entire_loaded_index"},
+                 "dense_candidates": trace_results(_interleave(dense_slots)),
+                 "bm25_candidates": trace_results(_interleave(sparse_slots)),
+                 "fused_before_compare": trace_results(fused)}
+        if promotion:
+            trace["legacy_table_promotion"] = promotion
+        rerank = []
+        rerank_compare = kind == "compare" and actual == "hybrid" and not grouped
+        if rerank_compare and allowed_doc_ids is None:
+            fused = self.expand_compare_candidates(query, fused)
+        if rerank_compare and fused:
+            rerank = self.compare_rerank(query, kind, fused)
+        trace.update(hybrid_results=trace_results(fused), rerank_results=trace_results(rerank))
+        final = route_results(kind, fused, rerank, self.parent_store, self.route_config,
+                              trace=trace, compare_without_rerank=not rerank_compare)
+        if grouped:
+            strategy = f"{actual}_company_slots_parent_window{self.route_config.parent_window_pages}"
+        elif actual == "hybrid":
+            strategy = strategy_name(kind, self.route_config)
+        else:
+            strategy = strategy_name(kind, self.route_config, mode=actual)
+        return RoutedRetrievalOutput(query, kind, strategy, final, fused, rerank, trace)
 
     def vector_search(self, query: str, top_k: int) -> list[SearchResult]:
-        """执行单条 query 的 FAISS 向量检索。"""
-        query_vector = self.embedder.encode_queries([query])
+        """Load dense resources only after a query passes scope checks."""
+        try:
+            if self.embedder is None:
+                self.embedder = self._load_embedder()
+            query_vector = self.embedder.encode_queries([query])
+        except (Exception, SystemExit) as exc:
+            # Backend exceptions may include the complete request URL.
+            raise EmbeddingUnavailableError(f"{self._embedding_backend_label()}: {retrieval_error_detail(exc)}") from None
+        if self.index is None:
+            self.index = load_faiss_index(self.index_dir / f"faiss_{self.config.index_type}.index")
         return search_index(self.index, self.metadata, query_vector, top_k=top_k)
+
+    def _embedding_backend_label(self) -> str:
+        try:
+            config = self._embedding_config()
+            if config.backend != "ollama":
+                return "Local embedding backend"
+            url = urlsplit(config.endpoint)
+            host = url.hostname
+            if not host or not re.fullmatch(r"[a-zA-Z0-9.:-]+", host):
+                return "Ollama embedding endpoint"
+            host = f"[{host}]" if ":" in host else host
+            port = f":{url.port}" if url.port is not None else ""
+            return f"Ollama embedding endpoint {host}{port}"
+        except (ValueError, TypeError, AttributeError):
+            return "Embedding backend"
 
     def bm25_search(self, query: str, top_k: int) -> list[SearchResult]:
         """执行单条 query 的 BM25 检索。"""
@@ -237,7 +397,12 @@ class RoutedRetriever:
 
     def _load_embedder(self) -> FlagEmbeddingModel:
         """根据索引 manifest 优先恢复 embedding 配置。"""
-        config = embedding_config_from_manifest(self.manifest, EmbeddingConfig(
+        config = self._embedding_config()
+        config.model_name = self._resolve_model_name(str(config.model_name))
+        return FlagEmbeddingModel(config)
+
+    def _embedding_config(self) -> EmbeddingConfig:
+        return embedding_config_from_manifest(self.manifest, EmbeddingConfig(
             model_name=self.config.embedding_model,
             backend=self.config.embedding_backend,
             batch_size=self.config.embedding_batch_size,
@@ -245,8 +410,6 @@ class RoutedRetriever:
             normalize=self.config.normalize_embeddings,
             use_fp16=self.config.use_fp16,
         ))
-        config.model_name = self._resolve_model_name(str(config.model_name))
-        return FlagEmbeddingModel(config)
 
     def _resolve_path(self, path_text: str) -> Path:
         """把项目相对路径转成绝对路径。"""
@@ -273,11 +436,13 @@ def route_results(
     parent_store: ParentDocumentStore,
     config: RoutedRetrievalConfig,
     trace: dict | None = None,
+    *,
+    compare_without_rerank: bool = False,
 ) -> list[SearchLikeResult]:
     """根据问题类型返回最终检索结果。"""
     question_type = normalize_question_type(question_type)
     if question_type == "compare":
-        selected: list[SearchLikeResult] = rerank_results[: config.compare_top_k]
+        selected: list[SearchLikeResult] = (hybrid_results if compare_without_rerank else rerank_results)[: config.compare_top_k]
     elif question_type == "summary":
         selected = select_source_diverse(
             hybrid_results[: config.summary_candidate_top_k],
@@ -358,9 +523,11 @@ def normalize_question_type(question_type: str) -> str:
     return "fact"
 
 
-def strategy_name(question_type: str, config: RoutedRetrievalConfig) -> str:
+def strategy_name(question_type: str, config: RoutedRetrievalConfig, mode: str = "hybrid") -> str:
     """给问题类型返回实际采用的 routed 策略名。"""
     question_type = normalize_question_type(question_type)
+    if question_type == "compare" and mode != "hybrid":
+        return f"{mode}_top{config.compare_top_k}_parent_window{config.parent_window_pages}"
     if question_type == "compare":
         return (
             f"hybrid_top{config.compare_candidate_top_k}"
@@ -368,8 +535,8 @@ def strategy_name(question_type: str, config: RoutedRetrievalConfig) -> str:
             f"_rerank_top{config.compare_top_k}_parent_window{config.parent_window_pages}"
         )
     if question_type == "summary":
-        return f"hybrid_top{config.summary_candidate_top_k}_source_diverse_top{config.summary_top_k}_parent_window{config.parent_window_pages}"
-    return f"hybrid_top{config.fact_top_k}_parent_window{config.parent_window_pages}"
+        return f"{mode}_top{config.summary_candidate_top_k}_source_diverse_top{config.summary_top_k}_parent_window{config.parent_window_pages}"
+    return f"{mode}_top{config.fact_top_k}_parent_window{config.parent_window_pages}"
 
 
 def load_index_manifest(index_dir: Path) -> dict:

@@ -7,128 +7,48 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 
 import streamlit as st
 
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
-GENERATION = ROOT / "scripts" / "generation"
-EVALUATION = ROOT / "scripts" / "evaluation"
-for path in (SRC, GENERATION, EVALUATION):
-    if str(path) not in sys.path:
-        sys.path.insert(0, str(path))
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
 
-import generate_answers as gen  # noqa: E402
-from financial_report_rag.generation.answer_service import FLASH_BASE_URL, FLASH_MODEL, answer_question  # noqa: E402
+from financial_report_rag.generation.answer_service import FLASH_BASE_URL, answer_question, default_deepseek_model  # noqa: E402
 from financial_report_rag.generation.llm_client import OpenAIChatClient, OpenAIChatConfig  # noqa: E402
 from financial_report_rag.retrieval.index_identity import read_index_identity  # noqa: E402
 from financial_report_rag.retrieval.query_service import persist_query_record  # noqa: E402
 
 
 DEFAULT_MAX_TOKENS = 1200
-MODEL_PROVIDERS = {
-    "GPT": {
-        "api_key_env": "OPENAI_API_KEY",
-        "base_url": "https://api.vveai.com/v1",
-        "model": "gpt-5.4-mini",
-    },
-    "DeepSeek": {
-        "api_key_env": "DEEPSEEK_API_KEY",
-        "base_url": FLASH_BASE_URL,
-        "model": FLASH_MODEL,
-    },
-}
 
 
 @dataclass(frozen=True)
 class DemoConfig:
-    """保存 Demo 使用的正式检索配置。"""
+    """Cache the configured mode and selected index identity."""
 
     index_dir: str = "data/processed/indexes/bge_large_zh_v15"
     index_type: str = "flat"
     bm25_path: str = ""
     index_identity: str = ""
-    embedding_model: str = "models/bge-large-zh-v1.5"
-    reranker_model: str = "models/bge-reranker-v2-m3"
-    compare_rewrite_file: str = "data/processed/query_rewrites/compare_financial_table_no_unit_rule.jsonl"
-
-
-def build_args(config: DemoConfig) -> SimpleNamespace:
-    """构造与生成脚本兼容的参数对象。"""
-    return SimpleNamespace(
-        dry_run=False,
-        index_dir=config.index_dir,
-        index_type=config.index_type,
-        bm25_path=config.bm25_path,
-        embedding_model=config.embedding_model,
-        embedding_backend="sentence-transformers",
-        embedding_batch_size=16,
-        embedding_max_length=512,
-        reranker_model=config.reranker_model,
-        reranker_backend="transformers",
-        reranker_batch_size=2,
-        reranker_max_length=512,
-        score_activation="none",
-        score_threshold=None,
-        relative_drop_threshold=None,
-        use_fp16=False,
-        no_normalize=False,
-        vector_weight=0.6,
-        bm25_weight=0.4,
-        fusion="weighted",
-        rrf_k=60,
-        parent_window_pages=1,
-        parent_max_chars=0,
-        fact_top_k=5,
-        compare_candidate_top_k=20,
-        compare_entity_top_k=8,
-        compare_rewrite_file=config.compare_rewrite_file,
-        compare_rewrite_top_k=8,
-        compare_rewrite_mode="separate",
-        compare_rewrite_per_query_keep=2,
-        compare_rewrite_include_merged=False,
-        compare_parent_fill=True,
-        compare_parent_fill_pool=12,
-        compare_coarse_to_fine_supplement=True,
-        compare_coarse_doc_top_n=2,
-        compare_coarse_adaptive_doc_ratio=3.0,
-        compare_coarse_page_top_k=12,
-        compare_coarse_per_entity_keep=4,
-        compare_coarse_guarantee_per_entity=4,
-        compare_top_k=5,
-        summary_candidate_top_k=50,
-        summary_top_k=8,
-        summary_per_source=2,
-        summary_subtopic_slots=False,
-        summary_subtopic_top_k=12,
-        summary_subtopic_max_queries=6,
-        summary_subtopic_guarantee_per_query=1,
-        summary_subtopic_per_query_keep=2,
-        summary_subtopic_per_source=1,
-        max_contexts=8,
-        max_chars_per_context=1800,
-        max_total_context_chars=9000,
-        summary_evidence_pack=False,
-        summary_evidence_points_per_context=6,
-        summary_evidence_max_chars=7000,
-    )
+    retrieval_mode: str = "bm25"
 
 
 @st.cache_resource(show_spinner=False)
-def load_retriever(config: DemoConfig, question_type: str = "fact"):
-    """Cache the selected index identity; fact needs no compare-only resources."""
-    args = build_args(config)
-    if question_type == "fact":
-        return gen.build_fact_retriever(args)
-    return gen.build_retriever(args)
+def load_retriever(config: DemoConfig):
+    from financial_report_rag.retrieval.routed_retriever import RoutedRetriever, RoutedRetrieverConfig
+
+    settings = RoutedRetrieverConfig(index_dir=config.index_dir, index_type=config.index_type,
+                                     bm25_path=config.bm25_path, retrieval_mode=config.retrieval_mode)
+    return RoutedRetriever(settings, base_dir=ROOT)
 
 
 def render_index_identity(identity: dict) -> None:
     st.caption(f"所用索引：{identity['index_dir']}")
     st.caption(f"索引身份：{identity['identity_id']}")
-    st.caption(f"Embedding：{identity['model']}（{identity['backend']}） · "
+    st.caption(f"索引登记的 Embedding：{identity['model']}（{identity['backend']}） · "
                f"片段：{identity['chunk_count']} · 事实块：{identity['fact_chunk_count']}")
     with st.expander("索引登记与文件校验", expanded=False):
         st.json(identity)
@@ -146,35 +66,6 @@ def build_client(api_key: str, base_url: str, model: str, timeout: float, max_to
             timeout=timeout, max_retries=0,
         )
     )
-
-
-def render_provider_config(default_timeout: int) -> dict:
-    """在侧边栏渲染模型服务选择和超时设置。"""
-    provider_name = st.segmented_control(
-        "模型服务",
-        options=list(MODEL_PROVIDERS.keys()),
-        default="DeepSeek",
-        width="stretch",
-    )
-    provider = MODEL_PROVIDERS[str(provider_name or "DeepSeek")]
-    timeout = st.number_input("超时秒数", min_value=10, max_value=300, value=default_timeout, step=10)
-    st.caption(
-        "\n".join(
-            [
-                f"API Key：`{provider['api_key_env']}`",
-                f"Base URL：`{provider['base_url']}`",
-                f"模型：`{provider['model']}`",
-            ]
-        )
-    )
-    return {
-        "provider": provider_name,
-        "api_key_env": provider["api_key_env"],
-        "base_url": provider["base_url"],
-        "model": provider["model"],
-        "timeout": float(timeout),
-        "max_tokens": DEFAULT_MAX_TOKENS,
-    }
 
 
 def apply_page_style() -> None:
@@ -361,11 +252,14 @@ def render_result(result: dict) -> None:
         render_index_identity(result["index_identity"])
     if result.get("formatted") is None:
         st.error(result["answer"])
+        if (detail := (result.get("error") or {}).get("detail")):
+            st.caption(detail)
         return
     coverage = result.get("coverage", {})
     if coverage.get("allow_context") is False:
         st.warning(coverage["message"])
-    st.success(f"检索完成：策略 `{result['strategy']}`，进入上下文资料 {len(result['formatted'].contexts)} 条。")
+    else:
+        st.success(f"检索完成：策略 `{result['strategy']}`，进入上下文资料 {len(result['formatted'].contexts)} 条。")
     render_status_cards(
         [
             ("问题类型", result["question_type"]),
@@ -415,6 +309,14 @@ def render_result(result: dict) -> None:
                                file_name="financial_rag_retrieval_record.json", mime="application/json")
 
 
+def show_actual_mode(slot, record: dict) -> None:
+    mode = record.get("retrieval_mode_actual")
+    if mode == "bm25_fallback":
+        slot.warning(f"实际检索模式：{mode}。{record['fallback_reason']}")
+    else:
+        slot.caption(f"实际检索模式：{mode or '检索失败'}")
+
+
 def main() -> None:
     """启动 Streamlit 页面。"""
     st.set_page_config(page_title="金融研报 RAG Demo", layout="wide")
@@ -443,21 +345,13 @@ def main() -> None:
         except (OSError, ValueError, TypeError) as exc:
             index_error = str(exc)
             st.error(f"所选索引不可用：{index_error}")
-        st.caption("事实题使用既有 hybrid Top5 + parent window 路线。比较/汇总保留原有路线。")
+        retrieval_mode = st.selectbox("检索模式", ["bm25", "auto", "hybrid"], key="retrieval_mode")
+        actual_mode = st.empty()
+        actual_mode.caption("实际检索模式：待查询")
         dry_run = st.checkbox("只检索证据（不调用生成模型）", value=True, key="retrieval_only")
-        provider_config = render_provider_config(default_timeout=90)
-
-        st.divider()
-        st.subheader("正式检索路线")
-        st.code(
-            "\n".join(
-                [
-                    "fact: hybrid Top5 + parent window",
-                    "compare: query rewrite + entity slots + rerank + parent fill",
-                    "summary: hybrid Top50 + source diverse Top8",
-                ]
-            )
-        )
+        model = default_deepseek_model()
+        timeout = st.number_input("超时秒数", min_value=10, max_value=300, value=90, step=10)
+        st.caption(f"DeepSeek 模型：{model}")
 
     samples = sample_questions()
     st.subheader("示例问题")
@@ -484,11 +378,13 @@ def main() -> None:
         st.info("请在左侧明确选择可用索引。当前未加载其他索引。")
         return
     config = DemoConfig(index_dir=identity["index_dir"], bm25_path=identity["bm25_path"],
-                        index_identity=identity["identity_id"])
+                        index_identity=identity["identity_id"], retrieval_mode=retrieval_mode)
 
     if not run:
         last_result = st.session_state.get("last_demo_result")
-        if last_result and last_result.get("index_identity", {}).get("identity_id") == identity["identity_id"]:
+        if (last_result and last_result.get("index_identity", {}).get("identity_id") == identity["identity_id"]
+                and last_result.get("run_record", {}).get("retrieval_mode_requested") == retrieval_mode):
+            show_actual_mode(actual_mode, last_result["run_record"])
             st.caption("以下为当前索引的上一次问答结果。修改问题后，请重新点击“开始问答”刷新。")
             render_result(last_result)
         else:
@@ -499,15 +395,17 @@ def main() -> None:
         st.warning("请先输入问题。")
         return
 
-    api_key = "" if dry_run else os.getenv(provider_config["api_key_env"], "")
     def client():
-        return build_client(api_key, provider_config["base_url"], provider_config["model"],
-                            provider_config["timeout"], provider_config["max_tokens"])
+        return build_client(os.getenv("DEEPSEEK_API_KEY", ""), FLASH_BASE_URL, model, float(timeout), DEFAULT_MAX_TOKENS)
 
     with st.spinner("正在检索及核对证据..."):
-        result, execution = answer_question(lambda: load_retriever(config, question_type), query.strip(), question_type,
+        result, execution = answer_question(lambda: load_retriever(config), query.strip(), question_type,
                                             index_identity=identity, client_factory=client, dry_run=dry_run)
-    record = execution["record"] if execution else {"index_identity": identity, "query": query.strip()}
+    record = execution["record"] if execution else {
+        "index_identity": identity, "query": query.strip(), "retrieval_mode_requested": retrieval_mode,
+        "retrieval_mode_actual": None, "fallback_reason": None,
+    }
+    show_actual_mode(actual_mode, record)
     run_record = retrieval_run_record({"query_record": record})
     run_record.update(answer_status=result["status"], answer=result["answer"], answer_references=result["references"],
                       generation_requests=result["generation_requests"], generation_usage=result["usage"],

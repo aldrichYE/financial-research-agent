@@ -81,12 +81,15 @@ class FakeRoutedRetriever:
     calls = []
     queries = []
 
-    def __init__(self, config, route_config, base_dir):
+    def __init__(self, config, route_config=None, base_dir=None):
+        from financial_report_rag.retrieval.routed_retriever import RoutedRetrievalConfig
+        self.config = config
+        route_config = route_config or RoutedRetrievalConfig()
         self.index_dir = Path(config.index_dir)
         self.embedder = SimpleNamespace(requests=[{"kind": "old-cached-query", "prompt_eval_count": 999}], model_digest="mock-digest")
         self.calls.append((config, route_config, base_dir))
 
-    def retrieve(self, query, question_type):
+    def retrieve(self, query, question_type, **scope):
         self.queries.append((query, question_type))
         self.embedder.requests.append({"kind": "query", "texts": 1, "status": "completed", "prompt_eval_count": 17,
                                        "truncate": False, "elapsed_seconds": 0.001})
@@ -118,6 +121,7 @@ class DailyAppTests(unittest.TestCase):
             record = app.session_state["last_demo_result"]["run_record"]
             self.assertEqual(record["context"], "")
             self.assertFalse(record["coverage"]["allow_context"])
+            self.assertEqual(record["retrieval_mode_actual"], "skipped")
             self.assertTrue(any("覆盖缺口" in item.value for item in app.warning))
 
     def test_explicit_index_fact_route_and_retrieval_only_default(self):
@@ -129,9 +133,10 @@ class DailyAppTests(unittest.TestCase):
             self.assertEqual(len(app.exception), 0)
             self.assertEqual(app.text_input(key="index_directory").value, str(index))
             self.assertTrue(app.checkbox(key="retrieval_only").value)
-            import sys
-            with patch.object(sys.modules["generate_answers"], "build_retriever", side_effect=AssertionError("Fact route must not load compare resources")):
-                app.button[-1].click().run()
+            self.assertEqual(app.selectbox(key="retrieval_mode").value, "bm25")
+            self.assertTrue(any("DeepSeek 模型：deepseek-chat" in caption.value for caption in app.caption))
+            app.button[-1].click().run()
+            self.assertTrue(any("实际检索模式：bm25" in caption.value for caption in app.caption))
             self.assertEqual(len(app.exception), 0)
             self.assertEqual(len(app.success), 1)
             selected, route, base = FakeRoutedRetriever.calls[-1]
@@ -179,27 +184,19 @@ class DailyAppTests(unittest.TestCase):
                                  "skipped", "embedding_usage", "elapsed_seconds", "retrieval_trace", "context_trace",
                                  "coverage", "runtime"} <= set(record))
 
-    def test_compare_and_summary_keep_existing_generation_retriever(self):
-        import sys
-        index, _ = fixture_index()
-        seen = []
-        class ExistingRoute:
-            index_dir = index
-            def retrieve_question(self, question):
-                return SimpleNamespace(results=[], question_type=question["question_type"], strategy="unchanged-existing-route")
-        def builder(args):
-            seen.append(args)
-            return ExistingRoute()
-        with patch.dict(os.environ, {"FINANCIAL_RAG_INDEX_DIR": str(index)}):
+    def test_all_question_types_reuse_the_cached_retriever(self):
+        index, _ = fixture_index(marker="shared-router")
+        with patch.dict(os.environ, {"FINANCIAL_RAG_INDEX_DIR": str(index), "DEEPSEEK_MODEL": "fixture-model"}), \
+             patch("financial_report_rag.retrieval.routed_retriever.RoutedRetriever", FakeRoutedRetriever):
             app = self.app(index).run()
-            with patch.object(sys.modules["generate_answers"], "build_retriever", builder),                  patch("financial_report_rag.retrieval.routed_retriever.RoutedRetriever", side_effect=AssertionError("Non-fact route must stay unchanged")):
-                for kind in ("compare", "summary"):
-                    app.radio[0].set_value(kind).run()
-                    app.button[-1].click().run()
-                    self.assertEqual(len(app.exception), 0)
-                    self.assertEqual(seen[-1].compare_rewrite_file, "data/processed/query_rewrites/compare_financial_table_no_unit_rule.jsonl")
-                    self.assertTrue(seen[-1].compare_coarse_to_fine_supplement)
-                    self.assertEqual((seen[-1].vector_weight, seen[-1].bm25_weight), (0.6, 0.4))
+            self.assertTrue(any("DeepSeek 模型：fixture-model" in caption.value for caption in app.caption))
+            start = len(FakeRoutedRetriever.calls)
+            for kind in ("fact", "compare", "summary"):
+                app.radio[0].set_value(kind).run()
+                app.button[-1].click().run()
+                self.assertEqual(len(app.exception), 0)
+                self.assertEqual(FakeRoutedRetriever.queries[-1][1], kind)
+            self.assertEqual(len(FakeRoutedRetriever.calls) - start, 1)
 
     def test_native_index_uses_token_budget_without_legacy_character_caps(self):
         index, _ = fixture_index(native=True)

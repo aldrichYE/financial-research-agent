@@ -5,9 +5,13 @@ choose a PDF, parse cache, tokenizer, or association file to open.
 """
 from __future__ import annotations
 
+from financial_report_rag.data.company_identity import CompanyDirectory
+
 import hashlib
 import json
 import os
+import re
+from datetime import date
 from pathlib import Path
 import subprocess
 import sys
@@ -238,18 +242,8 @@ def configure_context_for_index(index_dir: str | Path, config=None):
                    token_budget=config.token_budget if config.token_budget is not None else 4096)
 
 
-def assess_query_coverage(query: str, chunks: list[dict]) -> dict:
-    """Identify a provable *registered-report* coverage gap, not non-disclosure.
-
-    Only a single explicit company/year beyond every known report end is gated.
-    Publication dates, retrieval scores and document filenames are never period
-    evidence. Annual reports may contain quarterly/prior-year comparisons, so
-    absence of a quarterly document alone does not reject those questions.
-    Unknown/conflicting inventory remains unknown rather than becoming absent.
-    """
-    import re
-    from datetime import date
-
+def registered_documents(chunks: list[dict]) -> list[dict]:
+    """Collect document identities and source paths from the selected index."""
     documents = {}
     for chunk in chunks:
         doc_id = chunk.get("doc_id")
@@ -277,8 +271,20 @@ def assess_query_coverage(query: str, chunks: list[dict]) -> dict:
                 pass
         if chunk.get("source"):
             doc["sources"].add(str(chunk["source"]))
-    inventory = [{key: sorted(value) if isinstance(value, set) else value for key, value in doc.items()}
-                 for doc in documents.values()]
+    return [{key: sorted(value) if isinstance(value, set) else value for key, value in doc.items()}
+            for doc in documents.values()]
+
+
+def assess_query_coverage(query: str, chunks: list[dict], *, inventory: list[dict] | None = None) -> dict:
+    """Identify a provable *registered-report* coverage gap, not non-disclosure.
+
+    Only a single explicit company/year beyond every known report end is gated.
+    Publication dates, retrieval scores and document filenames are never period
+    evidence. Annual reports may contain quarterly/prior-year comparisons, so
+    absence of a quarterly document alone does not reject those questions.
+    Unknown/conflicting inventory remains unknown rather than becoming absent.
+    """
+    inventory = registered_documents(chunks) if inventory is None else inventory
     result = {"code": "coverage_not_assessed", "allow_context": True,
               "scope": "registered_report_periods_not_full_metric_validation", "documents": inventory,
               "requested_period": None, "matched_companies": [], "message": ""}
@@ -295,25 +301,24 @@ def assess_query_coverage(query: str, chunks: list[dict]) -> dict:
             continue
         years.add(match.group(1))
 
-    def identifies_company(alias):
-        # A short name prefix is not proof of a subsidiary's identity. Accept
-        # an explicit separator/year or ordinary possessive connective only.
-        for match in re.finditer(re.escape(alias), query, re.I):
-            tail = query[match.end():]
-            if not tail or not re.match(r"[A-Za-z\u4e00-\u9fff]", tail) or tail[0] in "的在于":
-                return True
-        return False
-
-    matching = {company for doc in inventory
-                if any(alias and identifies_company(alias) for alias in doc["aliases"])
-                for company in doc["companies"]}
-    result["matched_companies"] = sorted(matching)
+    directory = CompanyDirectory(inventory)
+    result["documents"] = [
+        {**doc, "aliases": sorted(set(doc["aliases"]) | directory.aliases_for(doc["companies"][0]))}
+        if len(doc["companies"]) == 1 else doc for doc in inventory
+    ]
+    match = directory.match_query(query)
+    matching = match.companies if match.status in {"unique", "multiple"} else ()
+    result["matched_companies"] = list(matching)
+    result["company_match_status"] = match.status
+    groups = {company: [doc["doc_id"] for doc in inventory if doc["companies"] == [company]]
+              for company in matching}
+    if groups and all(groups.values()):
+        result["matched_company_doc_ids"] = groups
+        result["matched_doc_ids"] = sorted({doc_id for ids in groups.values() for doc_id in ids})
     if len(matching) != 1:
         return result
-    company = next(iter(matching))
+    company = matching[0]
     selected = [doc for doc in inventory if company in doc["companies"]]
-    if selected and all(len(doc["companies"]) == 1 for doc in selected):
-        result["matched_doc_ids"] = [doc["doc_id"] for doc in selected]
     if len(years) != 1 or re.search(r"预测|预计|计划|目标|指引|预算|展望", query):
         return result
     if not selected or any(len(doc["periods"]) != 1 or len(doc["companies"]) != 1 for doc in selected):

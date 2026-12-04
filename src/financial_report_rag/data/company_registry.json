@@ -1,0 +1,74 @@
+{
+  "schema": "financial.verified_company_aliases.v1",
+  "companies": [
+    {
+      "legal_name": "上海汽车集团股份有限公司",
+      "aliases": [
+        "上汽集团",
+        "上汽",
+        "600104"
+      ],
+      "source": {
+        "document_id": "saic_2024_c980b2d827f3",
+        "physical_pages": [
+          1,
+          4,
+          5
+        ],
+        "pdf_sha256": "c980b2d827f372b5b90742e299d609345c83342584901c96ea95891c43f4ab3f"
+      },
+      "search_aliases": [
+        "上汽集團",
+        "上海汽车",
+        "上海汽車",
+        "SAIC Motor"
+      ]
+    },
+    {
+      "legal_name": "比亚迪股份有限公司",
+      "aliases": [
+        "比亚迪",
+        "比亚迪股份",
+        "BYD",
+        "BYD COMPANY LIMITED",
+        "002594",
+        "01211",
+        "81211"
+      ],
+      "source": {
+        "document_id": "byd_2024_e9c2d7fdd088",
+        "physical_pages": [
+          9
+        ],
+        "pdf_sha256": "e9c2d7fdd088e151ccb6c8ad3d95587b2b014b10f2c9731508d23ce07fde4de3"
+      },
+      "search_aliases": [
+        "比亞迪",
+        "比亞迪股份"
+      ]
+    },
+    {
+      "legal_name": "重庆长安汽车股份有限公司",
+      "aliases": [
+        "长安汽车",
+        "长安B",
+        "Chongqing Changan Automobile Company Limited",
+        "000625",
+        "200625"
+      ],
+      "source": {
+        "document_id": "changan_2024_56d524e8d25e",
+        "physical_pages": [
+          5
+        ],
+        "pdf_sha256": "56d524e8d25eb12a1b966450e45e3c475f9203aee4861217bae566a05b8a24cb"
+      },
+      "search_aliases": [
+        "长安",
+        "長安",
+        "長安汽車",
+        "Changan Automobile"
+      ]
+    }
+  ]
+}

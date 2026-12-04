@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 
 from financial_report_rag.retrieval.query_service import run_evidence_query
+from financial_report_rag.retrieval.routed_retriever import retrieval_error_detail
 from .fact_answer import FACT_PROTOCOL, NUMBER, compact, company_key, metric_text, metric_years, ref_number, validate_facts
 from .context_formatter import render_context_text
 from .prompt_builder import SYSTEM_PROMPT, build_answer_messages, build_summary_evidence_messages
@@ -13,6 +15,10 @@ from .summary_evidence import build_summary_evidence_pack
 
 FLASH_MODEL = "deepseek-flash"
 FLASH_BASE_URL = "https://api.deepseek.com"
+
+
+def default_deepseek_model() -> str:
+    return os.getenv("DEEPSEEK_MODEL") or "deepseek-chat"
 
 
 def _base_result(query, kind, identity):
@@ -266,12 +272,13 @@ def answer_question(retriever_factory, query, question_type="fact", *, index_ide
     """Run one query. The second return value is its retrieval receipt for UI/CLI auditing."""
     try:
         retriever = retriever_factory()
-        adapter = (lambda r, q: r.retrieve_question(q)) if question_type != "fact" else None
         execution = run_evidence_query(retriever, query, question_type, index_identity=index_identity,
-                                       retrieve=adapter, question_id=question_id, context_config=context_config)
+                                       question_id=question_id, context_config=context_config)
     except (Exception, SystemExit) as exc:
-        return _error(_base_result(query, question_type, index_identity), "retrieval",
-                      "所选索引检索或证据回读失败。", exc), None
+        result = _error(_base_result(query, question_type, index_identity), "retrieval",
+                        "所选索引检索或证据回读失败。", exc)
+        result["error"]["detail"] = retrieval_error_detail(exc)
+        return result, None
     try:
         result = answer_from_evidence(query, question_type, execution, client_factory=client_factory,
                                       dry_run=dry_run, summary_config=summary_config)

@@ -12,7 +12,6 @@ import time
 from dataclasses import fields
 from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
 
 
 def find_project_root() -> Path:
@@ -27,17 +26,11 @@ ROOT = find_project_root()
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
-EVALUATION = ROOT / "scripts" / "evaluation"
-if str(EVALUATION) not in sys.path:
-    sys.path.insert(0, str(EVALUATION))
-
-import evaluate_retrieval as eval_base  # noqa: E402
-import evaluate_routed_retrieval as routed_eval  # noqa: E402
 
 from financial_report_rag.generation.context_formatter import ContextFormatConfig  # noqa: E402
 from financial_report_rag.retrieval.index_identity import read_index_identity  # noqa: E402
 from financial_report_rag.generation.llm_client import OpenAIChatClient, OpenAIChatConfig  # noqa: E402
-from financial_report_rag.generation.answer_service import FLASH_MODEL, FLASH_BASE_URL, answer_question  # noqa: E402
+from financial_report_rag.generation.answer_service import answer_question, default_deepseek_model  # noqa: E402
 from financial_report_rag.generation.provider import resolve_provider_route  # noqa: E402
 from financial_report_rag.generation.summary_evidence import SummaryEvidenceConfig  # noqa: E402
 
@@ -69,6 +62,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--index-dir", default=os.getenv("FINANCIAL_RAG_INDEX_DIR", "data/processed/indexes/bge_large_zh_v15"))
     parser.add_argument("--index-type", choices=["flat", "ivf", "hnsw"], default="flat")
     parser.add_argument("--bm25-path", default="")
+    parser.add_argument("--retrieval-mode", choices=["bm25", "auto", "hybrid"], default="bm25",
+                        help="BM25、向量服务失败时降级，或严格混合检索。")
     parser.add_argument("--embedding-model", default="models/bge-large-zh-v1.5")
     parser.add_argument("--embedding-backend", choices=["sentence-transformers", "flagembedding", "ollama"], default="sentence-transformers")
     parser.add_argument("--embedding-batch-size", type=int, default=16)
@@ -92,29 +87,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fact-top-k", type=int, default=5)
     parser.add_argument("--compare-candidate-top-k", type=int, default=20)
     parser.add_argument("--compare-entity-top-k", type=int, default=8)
-    parser.add_argument("--compare-rewrite-file", default="", help="可选：compare query rewrite JSONL。")
-    parser.add_argument("--compare-rewrite-top-k", type=int, default=8)
-    parser.add_argument("--compare-rewrite-mode", choices=["separate", "supplement"], default="separate")
-    parser.add_argument("--compare-rewrite-per-query-keep", type=int, default=2)
-    parser.add_argument("--compare-rewrite-include-merged", action="store_true")
-    parser.add_argument("--compare-parent-fill", action="store_true")
-    parser.add_argument("--compare-parent-fill-pool", type=int, default=12)
-    parser.add_argument("--compare-coarse-to-fine-supplement", action="store_true")
-    parser.add_argument("--compare-coarse-doc-top-n", type=int, default=2)
-    parser.add_argument("--compare-coarse-adaptive-doc-ratio", type=float, default=3.0)
-    parser.add_argument("--compare-coarse-page-top-k", type=int, default=12)
-    parser.add_argument("--compare-coarse-per-entity-keep", type=int, default=4)
-    parser.add_argument("--compare-coarse-guarantee-per-entity", type=int, default=1)
     parser.add_argument("--compare-top-k", type=int, default=5)
     parser.add_argument("--summary-candidate-top-k", type=int, default=50)
     parser.add_argument("--summary-top-k", type=int, default=8)
     parser.add_argument("--summary-per-source", type=int, default=2)
-    parser.add_argument("--summary-subtopic-slots", action="store_true", help="实验开关：summary 子主题槽位。默认不启用。")
-    parser.add_argument("--summary-subtopic-top-k", type=int, default=12)
-    parser.add_argument("--summary-subtopic-max-queries", type=int, default=6)
-    parser.add_argument("--summary-subtopic-guarantee-per-query", type=int, default=1)
-    parser.add_argument("--summary-subtopic-per-query-keep", type=int, default=2)
-    parser.add_argument("--summary-subtopic-per-source", type=int, default=1)
 
     parser.add_argument("--max-contexts", type=int, default=8)
     parser.add_argument("--max-chars-per-context", type=int, default=None)
@@ -141,222 +117,22 @@ def display_path(path: Path) -> str:
         return str(path)
 
 
-class GenerationRoutedRetriever:
-    """生成阶段复用 routed 检索评测中已经验证的完整流程。"""
-
-    def __init__(self, args: argparse.Namespace):
-        """一次性加载索引、BM25、embedding、reranker 和 rewrite 缓存。"""
-        self.args = normalize_retrieval_args(args)
-        self.config = routed_eval.routed_config_from_args(self.args)
-        self.index_dir = resolve_path(self.args.index_dir)
-        self.bm25_path = resolve_path(self.args.bm25_path) if self.args.bm25_path else self.index_dir / "bm25.pkl"
-        self.compare_rewrite_path = resolve_path(self.args.compare_rewrite_file) if self.args.compare_rewrite_file else None
-        if self.compare_rewrite_path and not self.compare_rewrite_path.exists():
-            raise SystemExit(f"Compare rewrite file not found: {self.compare_rewrite_path}")
-        self.rewrite_by_id = (
-            routed_eval.load_compare_rewrites(self.compare_rewrite_path)
-            if self.compare_rewrite_path
-            else {}
-        )
-        self.embedder, self.index, self.metadata, _manifest = routed_eval.load_vector_resources(self.args, self.index_dir)
-        if not self.bm25_path.exists():
-            raise SystemExit(f"BM25 index not found: {self.bm25_path}")
-        self.bm25_store = routed_eval.BM25Store.load(self.bm25_path)
-        self.parent_store = routed_eval.ParentDocumentStore(self.metadata)
-        self._reranker = None
-
-    def retrieve_question(self, question: dict) -> SimpleNamespace:
-        """按题目字典执行一次检索，保留与旧生成脚本兼容的输出字段。"""
-        sample = eval_base.EvalSample(
-            question_id=str(question.get("question_id") or "manual_001"),
-            question_type=str(question.get("question_type") or "fact"),
-            query=str(question.get("query") or ""),
-            answer="",
-            evidences=[],
-            raw=question,
-        )
-        return self.retrieve_sample(sample)
-
-    def retrieve_sample(self, sample: eval_base.EvalSample) -> SimpleNamespace:
-        """复刻 evaluate_routed_retrieval.py 的单样本 routed 流程。"""
-        candidate_top_k = routed_eval.max_candidate_top_k(self.config)
-        vector_results = routed_eval.run_vector_searches(
-            [sample],
-            self.embedder,
-            self.index,
-            self.metadata,
-            top_k=candidate_top_k,
-        )
-        bm25_results = {sample.question_id: self.bm25_store.search(sample.query, top_k=candidate_top_k)}
-        hybrid_results = routed_eval.run_hybrid_searches(
-            self.args,
-            [sample],
-            vector_results,
-            bm25_results,
-            top_k=candidate_top_k,
-        )
-        hybrid_results, compare_rerank_results = self.run_compare_rerank(sample, hybrid_results)
-        hybrid_results = routed_eval.expand_summary_hybrid_results(
-            self.args,
-            [sample],
-            self.embedder,
-            self.index,
-            self.metadata,
-            self.bm25_store,
-            hybrid_results,
-            self.config,
-        )
-        routed_results = routed_eval.run_routed_searches(
-            [sample],
-            hybrid_results,
-            compare_rerank_results,
-            self.parent_store,
-            self.config,
-            args=self.args,
-        )
-        return SimpleNamespace(
-            query=sample.query,
-            question_type=sample.question_type,
-            strategy=routed_eval.routed_strategy_name(sample.question_type, self.args, self.config),
-            results=routed_results.get(sample.question_id, []),
-            hybrid_results=hybrid_results.get(sample.question_id, []),
-            rerank_results=compare_rerank_results.get(sample.question_id, []),
-        )
-
-    def run_compare_rerank(
-        self,
-        sample: eval_base.EvalSample,
-        hybrid_results: dict[str, list],
-    ) -> tuple[dict[str, list], dict[str, list]]:
-        """为单条 compare 问题执行最新的 rewrite、粗到细槽位和 rerank 流程。"""
-        if sample.question_type != "compare":
-            return hybrid_results, {}
-        if self.rewrite_by_id and self.args.compare_rewrite_mode == "separate":
-            return hybrid_results, {sample.question_id: self.rerank_compare_with_rewrites(sample, hybrid_results)}
-
-        expanded = routed_eval.expand_compare_hybrid_results(
-            self.args,
-            [sample],
-            self.embedder,
-            self.index,
-            self.metadata,
-            self.bm25_store,
-            hybrid_results,
-            self.config,
-            self.rewrite_by_id,
-        )
-        merge_top_k = routed_eval.compare_merge_top_k(self.args, self.config)
-        base_reranked = self.reranker.rerank(
-            sample.query,
-            expanded.get(sample.question_id, []),
-            top_k=merge_top_k if self.args.compare_coarse_to_fine_supplement else self.config.compare_top_k,
-        )
-        coarse_guaranteed, coarse_supplemental = routed_eval.run_compare_coarse_to_fine_slots(
-            self.args,
-            sample,
-            self.metadata,
-            self.reranker,
-            self.rewrite_by_id,
-            self.config,
-        )
-        merged = (
-            routed_eval.merge_rerank_results([*coarse_guaranteed, *coarse_supplemental], base_reranked, top_k=merge_top_k)
-            if coarse_guaranteed or coarse_supplemental
-            else base_reranked
-        )
-        return expanded, {sample.question_id: merged}
-
-    def rerank_compare_with_rewrites(
-        self,
-        sample: eval_base.EvalSample,
-        hybrid_results: dict[str, list],
-    ) -> list:
-        """复用 17 号实验的 compare 子查询配额、raw entity slots 和 parent fill 候选池。"""
-        rewrite = self.rewrite_by_id.get(sample.question_id)
-        base_results = hybrid_results.get(sample.question_id, [])[: self.config.compare_candidate_top_k]
-        merge_top_k = routed_eval.compare_merge_top_k(self.args, self.config)
-        original_reranked = self.reranker.rerank(sample.query, base_results, top_k=merge_top_k)
-        coarse_guaranteed, coarse_supplemental = routed_eval.run_compare_coarse_to_fine_slots(
-            self.args,
-            sample,
-            self.metadata,
-            self.reranker,
-            self.rewrite_by_id,
-            self.config,
-        )
-        if rewrite is None:
-            return (
-                routed_eval.merge_rerank_results(
-                    [*coarse_guaranteed, *coarse_supplemental],
-                    original_reranked,
-                    top_k=merge_top_k,
-                )
-                if coarse_guaranteed or coarse_supplemental
-                else original_reranked
-            )
-
-        per_query_results = []
-        for subquery, entity in routed_eval.compare_rewrite_subqueries_with_entities(
-            rewrite,
-            include_merged=self.args.compare_rewrite_include_merged,
-        ):
-            subquery_hybrid = routed_eval.recall_hybrid_for_query(
-                self.args,
-                subquery,
-                self.embedder,
-                self.index,
-                self.metadata,
-                self.bm25_store,
-                top_k=self.args.compare_rewrite_top_k,
-            )
-            reranked = self.reranker.rerank(
-                subquery,
-                subquery_hybrid,
-                top_k=max(self.args.compare_rewrite_per_query_keep, self.config.compare_top_k),
-            )
-            per_query_results.append(routed_eval.prefer_entity_results(reranked, entity))
-
-        quota_selected = routed_eval.interleave_rewrite_results(
-            per_query_results,
-            per_query_keep=self.args.compare_rewrite_per_query_keep,
-        )
-        return routed_eval.merge_rerank_results(
-            [*coarse_guaranteed, *quota_selected, *coarse_supplemental],
-            original_reranked,
-            top_k=merge_top_k,
-        )
-
-    @property
-    def reranker(self):
-        """懒加载并复用 reranker，避免批量生成时重复加载模型。"""
-        if self._reranker is None:
-            self._reranker = routed_eval.build_reranker(self.args)
-        return self._reranker
-
-
-def normalize_retrieval_args(args: argparse.Namespace) -> argparse.Namespace:
-    """补齐复用评测脚本所需的参数别名。"""
-    args.max_length = args.embedding_max_length
-    return args
-
-
-def build_retriever(args: argparse.Namespace) -> GenerationRoutedRetriever:
-    """构建生成阶段 routed 检索器。"""
-    return GenerationRoutedRetriever(args)
-
-
-def build_fact_retriever(args):
-    """Shared fact route; loading it does not require compare resources."""
-    from financial_report_rag.retrieval.routed_retriever import RoutedRetriever, RoutedRetrieverConfig
+def build_retriever(args: argparse.Namespace):
+    """Build the shared retriever for all question types."""
+    from financial_report_rag.retrieval.routed_retriever import (
+        RoutedRetrievalConfig, RoutedRetriever, RoutedRetrieverConfig,
+    )
     settings = {f.name: getattr(args, f.name) for f in fields(RoutedRetrieverConfig) if hasattr(args, f.name)}
     settings["normalize_embeddings"] = not args.no_normalize
-    return RoutedRetriever(RoutedRetrieverConfig(**settings),
-                           route_config=routed_eval.routed_config_from_args(args), base_dir=ROOT)
+    route = {f.name: getattr(args, f.name) for f in fields(RoutedRetrievalConfig)}
+    return RoutedRetriever(RoutedRetrieverConfig(**settings), RoutedRetrievalConfig(**route), base_dir=ROOT)
 
 
 def resolve_provider(args: argparse.Namespace) -> tuple[str, str, str]:
-    return resolve_provider_route(provider=getattr(args, "provider", None), key_env=args.api_key_env,
-                                  base_url=args.base_url, model=args.model)
+    provider = getattr(args, "provider", None)
+    deepseek = provider == "deepseek" or (provider is None and args.api_key_env in (None, "DEEPSEEK_API_KEY"))
+    model = args.model or (default_deepseek_model() if deepseek else "")
+    return resolve_provider_route(provider=provider, key_env=args.api_key_env, base_url=args.base_url, model=model)
 
 
 def build_llm_client(args: argparse.Namespace) -> OpenAIChatClient | None:
@@ -451,7 +227,11 @@ def generate_one(question, retriever_factory, client_factory, identity, args):
             "context_token_count": record.get("token_count"), "context_skipped": record.get("skipped", []),
             "context_text": record.get("context", "") if args.dry_run else "",
             "context_references": record.get("references", []),
-            "embedding_usage": record.get("embedding_usage")}
+            "embedding_usage": record.get("embedding_usage"),
+            "coverage": record.get("coverage", {}).get("code"),
+            "retrieval_mode_requested": record.get("retrieval_mode_requested", args.retrieval_mode),
+            "retrieval_mode_actual": record.get("retrieval_mode_actual"),
+            "fallback_reason": record.get("fallback_reason")}
 
 
 def write_jsonl(path: Path, rows: list[dict]) -> None:
@@ -475,11 +255,11 @@ def main() -> None:
     if not questions:
         raise SystemExit("没有可处理的问题。")
 
-    @lru_cache(maxsize=2)
-    def retriever_for(fact):
+    @lru_cache(maxsize=1)
+    def retriever():
         if index_problem is not None:
             raise index_problem
-        return build_fact_retriever(args) if fact else build_retriever(args)
+        return build_retriever(args)
 
     @lru_cache(maxsize=1)
     def client():
@@ -500,14 +280,17 @@ def main() -> None:
         if not args.dry_run and args.max_requests is not None and used >= args.max_requests:
             print(f"生成预算已用 {used}/{args.max_requests}，剩余 {len(questions) - index + 1} 题未运行。")
             break
-        row = generate_one(question, lambda: retriever_for(question["question_type"] == "fact"), client, identity, args)
+        row = generate_one(question, retriever, client, identity, args)
         used += row["generation_requests"]
         failed |= row["status"] == "error"
         write_jsonl(output_path, [row])
         print(f"[{index}/{len(questions)}] wrote {question['question_id']} -> {display_path(output_path)}")
         if row["answer"]:
             print(row["answer"])
-        if (row.get("error") or {}).get("http_status") in (401, 403):
+        error = row.get("error") or {}
+        if error.get("detail"):
+            print(error["detail"], file=sys.stderr)
+        if error.get("http_status") in (401, 403):
             break
         if args.sleep_seconds > 0 and index < len(questions):
             time.sleep(args.sleep_seconds)
