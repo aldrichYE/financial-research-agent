@@ -5,12 +5,14 @@ from __future__ import annotations
 import pickle
 import re
 from dataclasses import dataclass
+from math import log1p
 from pathlib import Path
 from typing import Iterable, Literal
 
 import numpy as np
 from rank_bm25 import BM25Okapi
 
+from .evidence import is_native_evidence
 from .vector_store import SearchResult
 
 TokenizerName = Literal["jieba", "fallback"]
@@ -27,6 +29,24 @@ class BM25BuildInfo:
     token_count: int
     tokenizer: str
     include_source: bool
+
+
+def is_table_chunk(chunk: dict) -> bool:
+    """Recognize table structure using registered chunk metadata."""
+    return (bool(chunk.get("has_table"))
+            or chunk.get("chunk_type") in ("table", "table_fact")
+            or chunk.get("kind") in ("table_rows", "table")
+            or is_native_evidence(chunk))
+
+
+class _ChannelBM25(BM25Okapi):
+    def _calc_idf(self, document_frequencies):
+        # Positive BM25 IDF keeps matching terms in a small lane meaningful,
+        # even when the lane consists of just one table.
+        self.idf = {
+            term: log1p((self.corpus_size - frequency + 0.5) / (frequency + 0.5))
+            for term, frequency in document_frequencies.items()
+        }
 
 
 class BM25Store:
@@ -49,6 +69,7 @@ class BM25Store:
         self.tokenizer = tokenizer
         self.include_source = include_source
         self.bm25 = BM25Okapi(tokenized_corpus)
+        self._channels: dict[bool, tuple[list[dict], BM25Okapi] | None] = {}
 
     @classmethod
     def from_chunks(
@@ -114,6 +135,47 @@ class BM25Store:
             SearchResult(score=float(scores[idx]), rank=rank, chunk=self.chunks[int(idx)])
             for rank, idx in enumerate(indices, start=1)
         ]
+
+
+    def search_prose(self, query: str, top_k: int = 5, *, allowed_doc_ids: set[str] | None = None) -> list[SearchResult]:
+        return self._search_channel(query, top_k, allowed_doc_ids, table=False)
+
+    def search_tables(self, query: str, top_k: int = 5, *, allowed_doc_ids: set[str] | None = None) -> list[SearchResult]:
+        return self._search_channel(query, top_k, allowed_doc_ids, table=True)
+
+    def _search_channel(self, query, top_k, allowed_doc_ids, *, table):
+        if top_k <= 0 or allowed_doc_ids == set():
+            return []
+        tokens = tokenize_for_search(query, tokenizer=self.tokenizer)
+        if not tokens:
+            return []
+        if table not in self._channels:
+            selected = [(chunk, terms) for chunk, terms in zip(self.chunks, self.tokenized_corpus, strict=True)
+                        if is_table_chunk(chunk) == table]
+            rows = [chunk for chunk, _ in selected]
+            corpus = [terms for _, terms in selected]
+            self._channels[table] = (rows, _ChannelBM25(corpus)) if any(corpus) else None
+        channel = self._channels[table]
+        if channel is None:
+            return []
+        rows, bm25 = channel
+        scores = np.asarray(bm25.get_scores(tokens), dtype="float32")
+        results, seen = [], set()
+        for idx in np.argsort(scores)[::-1]:
+            chunk = rows[idx]
+            if allowed_doc_ids is not None and chunk.get("doc_id") not in allowed_doc_ids:
+                continue
+            if table and scores[idx] <= 0:
+                break
+            key = chunk.get("chunk_id")
+            if key in seen:
+                continue
+            if key:
+                seen.add(key)
+            results.append(SearchResult(float(scores[idx]), len(results) + 1, chunk))
+            if len(results) == top_k:
+                break
+        return results
 
 
 def chunk_search_text(chunk: dict, include_source: bool = False) -> str:

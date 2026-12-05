@@ -96,7 +96,7 @@ class FakeRoutedRetriever:
         chunk = {"chunk_id": "mock-daily-hit", "doc_id": "mock-report", "source": "mock.pdf", "pages": [31],
                  "text": "mock原文", "embedding_text": "来源公司：测试公司\n客户占比0.00%；供应商占比1.15%"}
         return SimpleNamespace(results=[SearchResult(score=0.8, rank=1, chunk=chunk)], question_type=question_type,
-                               strategy="hybrid_top5_parent_window1", hybrid_results=[], rerank_results=[])
+                               strategy="bm25_top6_parent_window0", hybrid_results=[], rerank_results=[])
 
 
 @unittest.skipUnless(importlib.util.find_spec("streamlit"), "Streamlit is required for actual AppTest controls")
@@ -145,7 +145,8 @@ class DailyAppTests(unittest.TestCase):
             self.assertEqual(selected.index_dir, str(index))
             self.assertEqual(selected.bm25_path, str(index / "bm25.pkl"))
             self.assertEqual((selected.vector_weight, selected.bm25_weight), (0.6, 0.4))
-            self.assertEqual((route.fact_top_k, route.summary_candidate_top_k, route.parent_window_pages), (5, 50, 1))
+            self.assertEqual((route.fact_top_k, route.compare_top_k, route.summary_candidate_top_k,
+                              route.parent_window_pages), (6, 6, 50, 0))
             self.assertTrue(any(str(index) in caption.value for caption in app.caption))
             generate.assert_not_called()
 

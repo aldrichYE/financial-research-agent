@@ -27,15 +27,16 @@ from .vector_store import SearchResult, load_chunk_metadata, load_faiss_index, s
 class RoutedRetrievalConfig:
     """保存当前实验采用的任务路由策略。"""
 
-    parent_window_pages: int = 1
+    parent_window_pages: int = 0
     parent_max_chars: int = 0
-    fact_top_k: int = 5
+    fact_top_k: int = 6
     compare_candidate_top_k: int = 20
     compare_entity_top_k: int = 8
-    compare_top_k: int = 5
+    compare_top_k: int = 6
     summary_candidate_top_k: int = 50
     summary_top_k: int = 8
     summary_per_source: int = 2
+    table_channel_top_k: int = 2
 
 
 @dataclass
@@ -157,14 +158,40 @@ def _interleave(batches):
     return [result for row in zip_longest(*batches) for result in row if result is not None]
 
 
-def _legacy_table_matches(chunk: dict, query: str, year: str) -> bool:
-    if chunk.get("kind") != "table_rows":
-        return False
-    rows = [line.strip("|").split("|") for line in (chunk.get("bm25_text") or "").splitlines()
-            if line.startswith("|")]
-    if len(rows) < 3 or f"{year}年" not in {cell.strip() for cell in rows[0][1:]}:
-        return False
-    return any((label := row[0].strip()) and len(label) >= 4 and label in query for row in rows[2:])
+def _merge_bm25_channels(prose: list[SearchResult], tables: list[SearchResult], top_k: int,
+                         table_quota: int) -> list[SearchResult]:
+    """Interleave independent ranks and use available hits when a lane runs short."""
+    if tables:
+        table_keys = {result_key(hit.chunk) for hit in tables}
+        prose = [hit for hit in prose if hit.score > 0 and result_key(hit.chunk) not in table_keys]
+    ordered = _interleave((prose, tables[:table_quota])) + tables[table_quota:]
+    unique = {}
+    for hit in ordered:
+        unique.setdefault(result_key(hit.chunk), hit)
+        if len(unique) == top_k:
+            break
+    return [replace(hit, rank=rank) for rank, hit in enumerate(unique.values(), start=1)]
+
+
+def _protect_table_prefix(ranked, tables, top_k: int, quota: int):
+    """Keep ranked results unless a protected table needs a place before the cutoff."""
+    if not quota or not tables:
+        return ranked
+    prefix = ranked[:top_k]
+    prefix_keys = {result_key(hit.chunk) for hit in prefix}
+    table_keys = {result_key(hit.chunk) for hit in tables}
+    missing = quota - len(prefix_keys & table_keys)
+    if missing <= 0:
+        return ranked
+    add = [hit for hit in tables if result_key(hit.chunk) not in prefix_keys][:missing]
+    evict = len(prefix) + len(add) - top_k
+    if evict > 0:
+        positions = [index for index, hit in enumerate(prefix) if result_key(hit.chunk) not in table_keys]
+        dropped = set(positions[-evict:])
+        prefix = [hit for index, hit in enumerate(prefix) if index not in dropped]
+    prefix.extend(add)
+    kept = {result_key(hit.chunk) for hit in prefix}
+    return prefix + [hit for hit in ranked if result_key(hit.chunk) not in kept]
 
 
 class RoutedRetriever:
@@ -219,42 +246,51 @@ class RoutedRetriever:
         scopes = list(groups.values()) if grouped else [allowed_doc_ids]
         candidate_top_k = max_candidate_top_k(self.route_config)
         slot_top_k = self.route_config.compare_entity_top_k if grouped else candidate_top_k
-        if scopes == [None]:
-            bm25_top_k = vector_top_k = slot_top_k
-        else:
-            bm25_top_k = _candidate_pool(self.bm25_store.chunks, slot_top_k, scopes)
-            vector_top_k = _candidate_pool(self.metadata, slot_top_k, scopes) if actual == "hybrid" else 0
-        years = set(re.findall(r"(?<!\d)(20\d{2})\s*年", query))
-        annual_fact = (actual in {"bm25", "bm25_fallback"} and kind == "fact" and allowed_doc_ids and not grouped
-                       and len(years) == 1 and not re.search(r"季[度报]|[qQ]\s*[1-4]", query))
-        dense = self.vector_search(query, top_k=vector_top_k) if actual == "hybrid" and vector_top_k else []
-        # A literal row label can outrank the same words scattered through prose.
-        # Look for it across the issuer's ranked results before truncating the lane.
-        sparse = self.bm25_search(query, top_k=len(self.bm25_store.chunks) if annual_fact else bm25_top_k) if bm25_top_k else []
+        target_top_k = {"fact": self.route_config.fact_top_k, "compare": self.route_config.compare_top_k,
+                        "summary": self.route_config.summary_top_k}[kind]
+        slot_targets = [min(slot_top_k, (target_top_k + len(scopes) - 1 - position) // len(scopes))
+                        for position in range(len(scopes))]
+        metadata = getattr(self, "metadata", [])
+        store = getattr(self, "bm25_store", None)
+        dual_channel = store is not None and self.route_config.table_channel_top_k > 0
+        vector_top_k = (_candidate_pool(metadata, slot_top_k, scopes)
+                        if actual == "hybrid" else 0)
+        dense = self.vector_search(query, top_k=vector_top_k) if vector_top_k else []
         dense_slots = [_scoped_results(dense, slot_top_k, scope) for scope in scopes]
-        sparse_slots = [_scoped_results(sparse, slot_top_k, scope) for scope in scopes]
-        fused_slots = [
-            self.hybrid_search(vector, bm25, top_k=slot_top_k) if actual == "hybrid" else
-            [HybridSearchResult(hit.score, hit.rank, hit.chunk, bm25_score=hit.score, bm25_rank=hit.rank) for hit in bm25]
-            for vector, bm25 in zip(dense_slots, sparse_slots)
-        ]
-        fused = _interleave(fused_slots)
-        promotion = None
-        if annual_fact and self.route_config.fact_top_k > 0:
-            year = next(iter(years))
-            match = next((hit for hit in sparse if hit.chunk.get("doc_id") in allowed_doc_ids
-                          and _legacy_table_matches(hit.chunk, query, year)), None)
-            if match and all(item.chunk["chunk_id"] != match.chunk["chunk_id"]
-                             for item in fused[:self.route_config.fact_top_k]):
-                key = match.chunk["chunk_id"]
-                fused = [item for item in fused if item.chunk["chunk_id"] != key]
-                position = self.route_config.fact_top_k - 1
-                fused.insert(position, HybridSearchResult(match.score, match.rank, match.chunk,
-                                                          bm25_score=match.score, bm25_rank=match.rank))
-                fused = fused[:slot_top_k]
-                promotion = {"chunk_id": key, "original_corpus_rank": match.rank, "year": year,
-                             "reason": "literal_table_row_and_year_column"}
-        fused = [replace(item, rank=rank) for rank, item in enumerate(fused, start=1)]
+
+        prose_slots, table_slots, quotas = [], [], []
+        if dual_channel:
+            sparse_slots = []
+            for scope, target in zip(scopes, slot_targets, strict=True):
+                prose = store.search_prose(query, top_k=slot_top_k, allowed_doc_ids=scope)
+                tables = store.search_tables(query, top_k=slot_top_k, allowed_doc_ids=scope)
+                quota = min(len(tables), self.route_config.table_channel_top_k, target // 2)
+                prose_slots.append(prose)
+                table_slots.append(tables)
+                quotas.append(quota)
+                sparse_slots.append(_merge_bm25_channels(prose, tables, slot_top_k, quota))
+        else:
+            bm25_top_k = _candidate_pool(store.chunks if store is not None else metadata, slot_top_k, scopes)
+            sparse = self.bm25_search(query, top_k=bm25_top_k) if bm25_top_k else []
+            sparse_slots = [_scoped_results(sparse, slot_top_k, scope) for scope in scopes]
+
+        fused_slots = []
+        for position, (vector, bm25) in enumerate(zip(dense_slots, sparse_slots, strict=True)):
+            if actual != "hybrid":
+                fused_slots.append([
+                    HybridSearchResult(hit.score, hit.rank, hit.chunk, bm25_score=hit.score, bm25_rank=hit.rank)
+                    for hit in bm25
+                ])
+                continue
+            quota = quotas[position] if dual_channel else 0
+            fusion_top_k = len(vector) + len(bm25) if quota else slot_top_k
+            ranked = self.hybrid_search(vector, bm25, top_k=fusion_top_k)
+            if quota:
+                eligible = {result_key(hit.chunk) for hit in table_slots[position]}
+                tables = [hit for hit in ranked if result_key(hit.chunk) in eligible]
+                ranked = _protect_table_prefix(ranked, tables, slot_targets[position], quota)
+            fused_slots.append(ranked[:slot_top_k])
+        fused = [replace(item, rank=rank) for rank, item in enumerate(_interleave(fused_slots), start=1)]
         trace = {"schema": "financial.routed_query_trace.v1", "query": query, "question_type": kind,
                  "config": asdict(self.config), "route_config": asdict(self.route_config),
                  "candidate_top_k": candidate_top_k,
@@ -267,9 +303,10 @@ class RoutedRetriever:
                                  "corpus_scope": "selected_documents" if allowed_doc_ids is not None or grouped else "entire_loaded_index"},
                  "dense_candidates": trace_results(_interleave(dense_slots)),
                  "bm25_candidates": trace_results(_interleave(sparse_slots)),
+                 "dual_channel_enabled": dual_channel,
+                 "prose_candidates": trace_results(_interleave(prose_slots)),
+                 "table_candidates": trace_results(_interleave(table_slots)),
                  "fused_before_compare": trace_results(fused)}
-        if promotion:
-            trace["legacy_table_promotion"] = promotion
         rerank = []
         rerank_compare = kind == "compare" and actual == "hybrid" and not grouped
         if rerank_compare and allowed_doc_ids is None:
@@ -277,8 +314,14 @@ class RoutedRetriever:
         if rerank_compare and fused:
             rerank = self.compare_rerank(query, kind, fused)
         trace.update(hybrid_results=trace_results(fused), rerank_results=trace_results(rerank))
+        protected_tables = []
+        if dual_channel and (kind == "summary" or rerank_compare):
+            table_keys = {result_key(hit.chunk) for tables, quota in zip(table_slots, quotas, strict=True)
+                          for hit in tables[:quota]}
+            protected_tables = [hit for hit in fused if result_key(hit.chunk) in table_keys]
         final = route_results(kind, fused, rerank, self.parent_store, self.route_config,
-                              trace=trace, compare_without_rerank=not rerank_compare)
+                              trace=trace, compare_without_rerank=not rerank_compare,
+                              protected_tables=protected_tables)
         if grouped:
             strategy = f"{actual}_company_slots_parent_window{self.route_config.parent_window_pages}"
         elif actual == "hybrid":
@@ -438,6 +481,7 @@ def route_results(
     trace: dict | None = None,
     *,
     compare_without_rerank: bool = False,
+    protected_tables: list[HybridSearchResult] | None = None,
 ) -> list[SearchLikeResult]:
     """根据问题类型返回最终检索结果。"""
     question_type = normalize_question_type(question_type)
@@ -452,12 +496,16 @@ def route_results(
     else:
         selected = hybrid_results[: config.fact_top_k]
 
+    if protected_tables:
+        limit = config.summary_top_k if question_type == "summary" else config.compare_top_k
+        selected = _protect_table_prefix(selected, protected_tables, limit, len(protected_tables))[:limit]
+        selected = [replace(hit, rank=rank) for rank, hit in enumerate(selected, start=1)]
     if trace is not None:
         trace["selected_child_results"] = trace_results(selected)
     expanded = expand_results_to_parents(
         selected,
         parent_store=parent_store,
-        mode="window",
+        mode="window" if config.parent_window_pages > 0 else "page",
         window_pages=config.parent_window_pages,
         max_chars=config.parent_max_chars,
         top_k=None,

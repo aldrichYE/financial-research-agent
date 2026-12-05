@@ -35,14 +35,14 @@ class Stage1RetrievalTests(unittest.TestCase):
         (self.directory / "index_manifest.json").write_text(
             '{"embedding":{"backend":"ollama","endpoint":"http://127.0.0.1:11434"}}')
 
-    def retriever(self, mode=None):
+    def retriever(self, mode=None, *, fact_top_k=1):
         settings = {"index_dir": str(self.directory)}
         if mode:
             settings["retrieval_mode"] = mode
         corpus = BM25Store.from_chunks(self.chunks, tokenizer="fallback")
         with patch(f"{ROUTED}.load_chunk_metadata", return_value=self.chunks), \
              patch(f"{ROUTED}.BM25Store.load", return_value=corpus):
-            return RoutedRetriever(RoutedRetrieverConfig(**settings), RoutedRetrievalConfig(fact_top_k=1))
+            return RoutedRetriever(RoutedRetrieverConfig(**settings), RoutedRetrievalConfig(fact_top_k=fact_top_k))
 
     def test_default_bm25_does_not_initialize_dense_resources(self):
         with patch(f"{ROUTED}.FlagEmbeddingModel") as embed, patch(f"{ROUTED}.load_faiss_index") as faiss:
@@ -88,7 +88,7 @@ class Stage1RetrievalTests(unittest.TestCase):
         self.assertEqual([hit["chunk"]["doc_id"] for hit in scoped.trace["bm25_candidates"]], ["byd"])
         self.assertEqual(retriever.retrieve("revenue", allowed_doc_ids=set()).results, [])
 
-    def test_exact_legacy_row_survives_lower_bm25_rank(self):
+    def test_old_table_rows_keep_a_slot_despite_lower_single_pool_bm25_rank(self):
         label = "经营活动产生的现金流量净额"
         table = {**self.other, "chunk_id": "table", "kind": "table_rows",
                  "bm25_text": f"| 主要会计数据 | 2024年 |\n| - | - |\n| {label} | 100.00 |"}
@@ -97,11 +97,13 @@ class Stage1RetrievalTests(unittest.TestCase):
             for i in range(60)
         ]
         self.chunks += [report("neutral", "其他股份有限公司", "unrelated vocabulary", i) for i in range(70)]
-        retriever = self.retriever()
-        query = f"上汽2024年{label}是多少？"
+        retriever = self.retriever(fact_top_k=2)
+        query = f"上汽{label}是多少？"
         self.assertNotEqual(retriever.bm25_search(query, 1)[0].chunk["chunk_id"], "table")
         execution = run_evidence_query(retriever, query, index_identity={})
-        self.assertEqual(execution["record"]["retrieval_trace"]["selected_child_results"][0]["chunk_id"], "table")
+        trace = execution["record"]["retrieval_trace"]
+        self.assertIn("table", [hit["chunk_id"] for hit in trace["selected_child_results"]])
+        self.assertEqual([hit["chunk_id"] for hit in trace["table_candidates"]], ["table"])
 
     def test_retrieval_error_detail_does_not_leak_credentials(self):
         endpoint = "http://account:secret-password@127.0.0.1:11434?token=secret-token"
