@@ -82,12 +82,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fusion", choices=["weighted", "rrf"], default="weighted")
     parser.add_argument("--rrf-k", type=int, default=60)
 
-    parser.add_argument("--parent-window-pages", type=int, default=1)
+    parser.add_argument("--parent-window-pages", type=int, default=0)
     parser.add_argument("--parent-max-chars", type=int, default=0)
-    parser.add_argument("--fact-top-k", type=int, default=5)
+    parser.add_argument("--fact-top-k", type=int, default=6)
     parser.add_argument("--compare-candidate-top-k", type=int, default=20)
     parser.add_argument("--compare-entity-top-k", type=int, default=8)
-    parser.add_argument("--compare-top-k", type=int, default=5)
+    parser.add_argument("--compare-top-k", type=int, default=6)
     parser.add_argument("--summary-candidate-top-k", type=int, default=50)
     parser.add_argument("--summary-top-k", type=int, default=8)
     parser.add_argument("--summary-per-source", type=int, default=2)
@@ -124,7 +124,7 @@ def build_retriever(args: argparse.Namespace):
     )
     settings = {f.name: getattr(args, f.name) for f in fields(RoutedRetrieverConfig) if hasattr(args, f.name)}
     settings["normalize_embeddings"] = not args.no_normalize
-    route = {f.name: getattr(args, f.name) for f in fields(RoutedRetrievalConfig)}
+    route = {f.name: getattr(args, f.name) for f in fields(RoutedRetrievalConfig) if hasattr(args, f.name)}
     return RoutedRetriever(RoutedRetrieverConfig(**settings), RoutedRetrievalConfig(**route), base_dir=ROOT)
 
 
