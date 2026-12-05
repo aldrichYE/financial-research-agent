@@ -6,6 +6,13 @@ import os
 from dataclasses import dataclass
 
 
+DEFAULT_MAX_TOKENS = 2400
+
+
+class MissingAPIKeyError(RuntimeError):
+    pass
+
+
 @dataclass
 class OpenAIChatConfig:
     """保存 OpenAI-compatible API 调用参数。"""
@@ -14,7 +21,7 @@ class OpenAIChatConfig:
     base_url: str = "https://api.vveai.com/v1"
     model: str = "gpt-4o-mini"
     temperature: float = 0.0
-    max_tokens: int = 800
+    max_tokens: int = DEFAULT_MAX_TOKENS
     timeout: float = 120.0
     max_retries: int = 5
 
@@ -26,7 +33,7 @@ class OpenAIChatClient:
         """初始化 OpenAI-compatible 客户端。"""
         self.config = config
         if not config.api_key:
-            raise RuntimeError("未找到 API Key，请设置 OPENAI_API_KEY 或通过命令行传入。")
+            raise MissingAPIKeyError("未配置 API Key，请检查对应环境变量（如 DEEPSEEK_API_KEY）。")
         try:
             from openai import OpenAI
         except ImportError as exc:
@@ -46,7 +53,7 @@ class OpenAIChatClient:
         base_url_env: str = "OPENAI_BASE_URL",
         model_env: str = "OPENAI_MODEL",
         temperature: float = 0.0,
-        max_tokens: int = 800,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
         timeout: float = 120.0,
     ) -> "OpenAIChatClient":
         """从环境变量创建客户端。"""
