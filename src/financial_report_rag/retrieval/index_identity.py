@@ -10,6 +10,9 @@ import json
 from pathlib import Path
 
 
+BM25_INDEX_SCHEMA = "financial.bm25_index.v1"
+
+
 def _file_hash(path: Path) -> str:
     with path.open("rb") as handle:
         return hashlib.file_digest(handle, "sha256").hexdigest()
@@ -26,20 +29,29 @@ def read_index_identity(index_dir: str | Path, *, index_type: str = "flat", bm25
         raise ValueError("索引 manifest 必须为对象")
     if receipt.get("status") not in (None, "complete"):
         raise ValueError(f"所选索引尚未完成：{receipt.get('status')}")
-    embedding = receipt.get("embedding") or {}
-    model = embedding.get("model", receipt.get("model"))
-    backend = embedding.get("backend", receipt.get("backend"))
+    bm25_only = receipt.get("schema") == BM25_INDEX_SCHEMA
+    if bm25_only:
+        if receipt.get("index_mode") != "bm25" or receipt.get("status") != "complete":
+            raise ValueError("纯 BM25 索引必须登记 index_mode=bm25 和 status=complete")
+        counts = tuple(receipt.get(key) for key in ("chunk_count", "table_chunk_count", "prose_chunk_count"))
+        if any(type(count) is not int or count < 0 for count in counts) or counts[0] != sum(counts[1:]):
+            raise ValueError("纯 BM25 索引的正文和表格块计数无效")
+    embedding = {} if bm25_only else receipt.get("embedding") or {}
+    model = "bm25_only" if bm25_only else embedding.get("model", receipt.get("model"))
+    backend = "none" if bm25_only else embedding.get("backend", receipt.get("backend"))
     if not model or not backend:
         raise ValueError("所选索引未登记 embedding model/backend，不能使用默认模型替代")
     if index_type not in ("flat", "ivf", "hnsw"):
         raise ValueError("不支持的索引类型")
     artifacts = {
-        f"faiss_{index_type}.index": directory / f"faiss_{index_type}.index",
         "chunks_meta.jsonl": directory / "chunks_meta.jsonl",
         "bm25.pkl": Path(bm25_path).expanduser().resolve() if bm25_path else directory / "bm25.pkl",
     }
+    if not bm25_only:
+        artifacts = {f"faiss_{index_type}.index": directory / f"faiss_{index_type}.index", **artifacts}
     recorded_hashes = receipt.get("artifact_sha256") or {}
-    if receipt.get("schema") == "financial.mainline_index.v1" and not set(artifacts) <= set(recorded_hashes):
+    require_hashes = bm25_only or receipt.get("schema") == "financial.mainline_index.v1"
+    if require_hashes and not set(artifacts) <= set(recorded_hashes):
         raise ValueError("正式索引缺少必要的 artifact 哈希登记")
     actual_hashes = {}
     for name, path in artifacts.items():
@@ -49,7 +61,7 @@ def read_index_identity(index_dir: str | Path, *, index_type: str = "flat", bm25
         if name in recorded_hashes and recorded_hashes[name] != actual_hashes[name]:
             raise ValueError(f"所选索引文件与登记哈希不一致：{name}")
     registry_path, registry_hash = None, None
-    if receipt.get("evidence_manifest_sha256") or receipt.get("fact_chunk_count", 0):
+    if not bm25_only and (receipt.get("evidence_manifest_sha256") or receipt.get("fact_chunk_count", 0)):
         registry = directory / "evidence_manifest.json"
         if not registry.is_file() and receipt.get("evidence_manifest"):
             registry = Path(receipt["evidence_manifest"])
@@ -74,5 +86,8 @@ def read_index_identity(index_dir: str | Path, *, index_type: str = "flat", bm25
         "recorded_artifacts_verified": set(artifacts) <= set(recorded_hashes),
         "evidence_manifest_path": registry_path, "evidence_manifest_sha256": registry_hash,
     }
+    if bm25_only:
+        identity.update(index_mode="bm25", fact_chunk_count=0, model_digest=None, dimension=None,
+                        table_chunk_count=receipt["table_chunk_count"], prose_chunk_count=receipt["prose_chunk_count"])
     identity["identity_id"] = hashlib.sha256(json.dumps(identity, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     return identity

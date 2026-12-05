@@ -32,6 +32,7 @@ class Stage1RetrievalTests(unittest.TestCase):
         self.target = report("byd", "比亚迪股份有限公司", "revenue target")
         self.other = report("saic", "上海汽车集团股份有限公司", "revenue revenue revenue")
         self.chunks = [self.target, self.other]
+        (self.directory / "faiss_flat.index").touch()  # This fixture exercises a hybrid index.
         (self.directory / "index_manifest.json").write_text(
             '{"embedding":{"backend":"ollama","endpoint":"http://127.0.0.1:11434"}}')
 
