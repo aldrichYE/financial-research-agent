@@ -124,7 +124,7 @@ class DailyAppTests(unittest.TestCase):
             self.assertEqual(record["retrieval_mode_actual"], "skipped")
             self.assertTrue(any("覆盖缺口" in item.value for item in app.warning))
 
-    def test_explicit_index_fact_route_and_retrieval_only_default(self):
+    def test_explicit_index_auto_question_and_retrieval_only_defaults(self):
         index, _ = fixture_index()
         with patch.dict(os.environ, {"FINANCIAL_RAG_INDEX_DIR": str(index)}), \
              patch("financial_report_rag.retrieval.routed_retriever.RoutedRetriever", FakeRoutedRetriever), \
@@ -134,11 +134,13 @@ class DailyAppTests(unittest.TestCase):
             self.assertEqual(app.text_input(key="index_directory").value, str(index))
             self.assertTrue(app.checkbox(key="retrieval_only").value)
             self.assertEqual(app.selectbox(key="retrieval_mode").value, "bm25")
+            self.assertEqual(app.radio[0].value, "auto")
             self.assertTrue(any("DeepSeek 模型：deepseek-chat" in caption.value for caption in app.caption))
             app.button[-1].click().run()
             self.assertTrue(any("实际检索模式：bm25" in caption.value for caption in app.caption))
             self.assertEqual(len(app.exception), 0)
             self.assertEqual(len(app.success), 1)
+            self.assertEqual(FakeRoutedRetriever.queries[-1][1], "fact")
             selected, route, base = FakeRoutedRetriever.calls[-1]
             self.assertEqual(selected.index_dir, str(index))
             self.assertEqual(selected.bm25_path, str(index / "bm25.pkl"))
@@ -197,6 +199,24 @@ class DailyAppTests(unittest.TestCase):
                 self.assertEqual(len(app.exception), 0)
                 self.assertEqual(FakeRoutedRetriever.queries[-1][1], kind)
             self.assertEqual(len(FakeRoutedRetriever.calls) - start, 1)
+
+    def test_auto_uses_compare_slots_for_two_registered_issuers(self):
+        index, _ = fixture_index(marker="auto-company-slots")
+
+        class KnownCompanies(FakeRoutedRetriever):
+            metadata = [{"doc_id": "byd", "company": "比亚迪股份有限公司"},
+                        {"doc_id": "saic", "company": "上海汽车集团股份有限公司"}]
+
+        with patch.dict(os.environ, {"FINANCIAL_RAG_INDEX_DIR": str(index)}), \
+             patch("financial_report_rag.retrieval.routed_retriever.RoutedRetriever", KnownCompanies):
+            app = self.app(index).run()
+            app.text_area[0].set_value("比亚迪 vs 上汽 2024年研发人员数量")
+            app.button[-1].click().run()
+            self.assertFalse(app.exception)
+            self.assertEqual(FakeRoutedRetriever.queries[-1][1], "compare")
+            record = app.session_state["last_demo_result"]["run_record"]
+            self.assertEqual(record["coverage"]["matched_company_doc_ids"],
+                             {"比亚迪股份有限公司": ["byd"], "上海汽车集团股份有限公司": ["saic"]})
 
     def test_native_index_uses_token_budget_without_legacy_character_caps(self):
         index, _ = fixture_index(native=True)

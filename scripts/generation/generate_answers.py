@@ -41,11 +41,11 @@ def parse_args() -> argparse.Namespace:
     input_group = parser.add_mutually_exclusive_group(required=True)
     input_group.add_argument("--query", help="单条问题。")
     input_group.add_argument("--eval", help="评测集 JSON/JSONL，批量生成答案。")
-    parser.add_argument("--question-type", choices=["fact", "compare", "summary"], default="fact")
+    parser.add_argument("--question-type", choices=["auto", "fact", "compare", "summary"], default="auto")
     parser.add_argument("--output", default="data/generated/routed_answers.jsonl")
     parser.add_argument("--limit", type=int, default=0, help="批量模式最多处理多少条，0 表示不限制。")
     parser.add_argument("--start", type=int, default=0, help="批量模式从第几条开始处理。")
-    parser.add_argument("--only-question-type", choices=["fact", "compare", "summary"], default="", help="批量模式只处理某类问题。")
+    parser.add_argument("--only-question-type", choices=["auto", "fact", "compare", "summary"], default="", help="批量模式只处理某类问题。")
     parser.add_argument("--dry-run", action="store_true", help="只保存 prompt 和上下文，不调用 API。")
 
     parser.add_argument("--provider", choices=["deepseek", "openai", "custom"],
@@ -170,7 +170,7 @@ def iter_questions(args: argparse.Namespace) -> list[dict]:
         query = str(row.get("query") or "").strip()
         if not query:
             continue
-        question_type = str(row.get("question_type") or "fact")
+        question_type = str(row.get("question_type") or "auto")
         if args.only_question_type and question_type != args.only_question_type:
             continue
         questions.append(

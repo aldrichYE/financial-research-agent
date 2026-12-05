@@ -46,6 +46,12 @@ def answer(payload, *, query=QUERY, body=BODY):
 
 
 class AnswerServiceTests(unittest.TestCase):
+    def setUp(self):
+        # The original target/evidence fixtures still exercise the fallback engine.
+        engine = patch.dict(os.environ, {"FINANCIAL_RAG_ANSWER_ENGINE": "legacy"})
+        engine.start()
+        self.addCleanup(engine.stop)
+
     def test_report_label_may_include_the_explicit_headcount_unit(self):
         line = '2024年指标“研发人员数量（人）”的披露值为121,598（单位：人）。'
         question = "比亚迪 2024 年研发人员数量是多少？"
@@ -116,7 +122,13 @@ class AnswerServiceTests(unittest.TestCase):
         factory.assert_not_called()
 
     def test_model_refusal_parse_failure_and_scope(self):
-        for payload in ({"facts": [], "missing": ["没有资料"]}, "broken response", prediction("999"),
+        client = Mock()
+        client.generate_response.return_value = receipt({"status": "insufficient", "missing": ["没有同期口径资料"]})
+        with patch.dict(os.environ, {"FINANCIAL_RAG_ANSWER_ENGINE": ""}):
+            result = answer_from_evidence(QUERY, "fact", execution(), client_factory=lambda: client)
+        self.assertEqual((result["status"], result["error"]), ("not_found", None))
+        self.assertIn("没有同期口径资料", result["answer"])
+        for payload in ("broken response", prediction("999"),
                         prediction(unit="元"), prediction(period="2024年度"), prediction(unit="美元")):
             self.assertEqual(answer(payload)["status"], "error")
         bad = prediction()
@@ -507,10 +519,11 @@ class AnswerServiceTests(unittest.TestCase):
 
         identity = read_index_identity(fixture_index(marker="answer-parity")[0])
         query = "供应商占比是多少？"
-        payload = {"facts": [{"target": "供应商占比", "period": "", "value": "1.15", "unit": "%",
-                              "evidence": [{"ref": 1, "quote": "供应商占比1.15%"}]}], "missing": []}
+        payload = {"status": "answered", "facts": [{"label": "供应商占比", "period": "", "value": "1.15",
+                                                       "unit": "%", "ref": 1, "quote": "供应商占比1.15%"}],
+                   "calculations": [], "analysis": [], "missing": []}
         with patch.dict(os.environ, {"FINANCIAL_RAG_INDEX_DIR": identity["index_dir"],
-                                     "DEEPSEEK_API_KEY": "unused-fixture",
+                                     "DEEPSEEK_API_KEY": "unused-fixture", "FINANCIAL_RAG_ANSWER_ENGINE": "",
                                      "FINANCIAL_RAG_QUERY_LOG_DIR": identity["index_dir"] + "/receipts"}), \
              patch("financial_report_rag.retrieval.routed_retriever.RoutedRetriever", FakeRoutedRetriever), \
              patch("financial_report_rag.generation.llm_client.OpenAIChatClient.generate_response",
@@ -528,6 +541,8 @@ class AnswerServiceTests(unittest.TestCase):
                 cli.main()
             row = json.loads(out.read_text())
             self.assertEqual(row["status"], "answered")
-            for field in ("status", "answer", "facts", "scope", "references", "messages", "usage"):
+            self.assertIn("### 原文事实", row["answer"])
+            for field in ("status", "answer", "facts", "calculations", "analysis", "missing",
+                          "scope", "references", "messages", "usage"):
                 self.assertEqual(ui[field], row[field], field)
             self.assertEqual(provider.call_count, 2)

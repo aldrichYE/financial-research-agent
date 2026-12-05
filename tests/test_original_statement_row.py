@@ -3,6 +3,7 @@ import hashlib
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import pymupdf
 
@@ -65,6 +66,8 @@ class PrintedCashflowTests(unittest.TestCase):
         return {"formatted": fmt, "record": {"index_identity": {}}, "coverage": {"documents": [
             {"doc_id": "car", "companies": [self.company], "sources": [source]}]}}
 
+    # The specialized PDF row reader now belongs to the legacy answer engine.
+    @patch.dict("os.environ", {"FINANCIAL_RAG_ANSWER_ENGINE": "legacy"})
     def test_parent_and_blank_child_remain_separate_in_daily_service(self):
         for label, year, status, value in (
             (self.parent, 2024, "answered", "110"), (self.parent, 2025, "answered", "123"),
