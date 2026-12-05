@@ -158,6 +158,28 @@ def _interleave(batches):
     return [result for row in zip_longest(*batches) for result in row if result is not None]
 
 
+_TABLE_SCOPE_WEIGHTS = {
+    "consolidated_default": {"consolidated": 1.25, "parent": 0.25},
+    "parent_explicit": {"parent": 1.35, "consolidated": 0.45},
+    "both": {},
+}
+
+
+def _rank_report_candidates(hits, top_k, report_weights, statement_scope=None):
+    scope_weights = _TABLE_SCOPE_WEIGHTS.get(statement_scope, {})
+    weighted = [
+        replace(hit, score=hit.score * report_weights.get(hit.chunk.get("doc_id"), 1.0)
+                * scope_weights.get(hit.chunk.get("statement_scope"), 1.0))
+        for hit in hits
+    ]
+    # A default financial query uses parent-scope tables as backfill.
+    ranked = sorted(weighted, key=lambda hit: (
+        statement_scope == "consolidated_default" and hit.chunk.get("statement_scope") == "parent",
+        -hit.score,
+    ))[:top_k]
+    return [replace(hit, rank=rank) for rank, hit in enumerate(ranked, 1)]
+
+
 def _merge_bm25_channels(prose: list[SearchResult], tables: list[SearchResult], top_k: int,
                          table_quota: int) -> list[SearchResult]:
     """Interleave independent ranks and use available hits when a lane runs short."""
@@ -223,25 +245,27 @@ class RoutedRetriever:
                  allowed_doc_ids: set[str] | None = None,
                  company_doc_ids: dict[str, set[str]] | None = None) -> RoutedRetrievalOutput:
         kind = normalize_question_type(question_type)
+        scope = assess_query_coverage(query, getattr(self, "metadata", []),
+                                      inventory=getattr(self, "documents", None))
+        matched = scope.get("matched_doc_ids")
+        if matched is not None:
+            allowed_doc_ids = set(matched) if allowed_doc_ids is None else allowed_doc_ids & set(matched)
         if company_doc_ids is None and kind == "compare":
-            scope = assess_query_coverage(query, self.metadata, inventory=self.documents)
-            if allowed_doc_ids is None and "matched_doc_ids" in scope:
-                allowed_doc_ids = set(scope["matched_doc_ids"])
             company_doc_ids = scope.get("matched_company_doc_ids", {})
         groups = {company: set(ids) if allowed_doc_ids is None else set(ids) & allowed_doc_ids
                   for company, ids in (company_doc_ids or {}).items()}
         groups = {company: ids for company, ids in groups.items() if ids}
         mode = self.config.retrieval_mode
         if mode == "bm25" or allowed_doc_ids == set():
-            return self._retrieve(query, kind, allowed_doc_ids, groups, "bm25" if mode == "bm25" else "skipped")
+            return self._retrieve(query, kind, allowed_doc_ids, groups, scope, "bm25" if mode == "bm25" else "skipped")
         try:
-            return self._retrieve(query, kind, allowed_doc_ids, groups, "hybrid")
+            return self._retrieve(query, kind, allowed_doc_ids, groups, scope, "hybrid")
         except EmbeddingUnavailableError as exc:
             if mode == "hybrid":
                 raise
-            return self._retrieve(query, kind, allowed_doc_ids, groups, "bm25_fallback", str(exc))
+            return self._retrieve(query, kind, allowed_doc_ids, groups, scope, "bm25_fallback", str(exc))
 
-    def _retrieve(self, query, kind, allowed_doc_ids, groups, actual, fallback_reason=None):
+    def _retrieve(self, query, kind, allowed_doc_ids, groups, coverage, actual, fallback_reason=None):
         grouped = len(groups) >= 2
         scopes = list(groups.values()) if grouped else [allowed_doc_ids]
         candidate_top_k = max_candidate_top_k(self.route_config)
@@ -258,12 +282,19 @@ class RoutedRetriever:
         dense = self.vector_search(query, top_k=vector_top_k) if vector_top_k else []
         dense_slots = [_scoped_results(dense, slot_top_k, scope) for scope in scopes]
 
+        report_weights = coverage["report_year_weights"]
+        statement_scope = coverage["query_statement_scope"]
         prose_slots, table_slots, quotas = [], [], []
         if dual_channel:
             sparse_slots = []
             for scope, target in zip(scopes, slot_targets, strict=True):
-                prose = store.search_prose(query, top_k=slot_top_k, allowed_doc_ids=scope)
-                tables = store.search_tables(query, top_k=slot_top_k, allowed_doc_ids=scope)
+                prose_pool = len(store.chunks) if report_weights else slot_top_k
+                table_pool = len(store.chunks) if report_weights or statement_scope != "both" else slot_top_k
+                prose = _rank_report_candidates(
+                    store.search_prose(query, top_k=prose_pool, allowed_doc_ids=scope), slot_top_k, report_weights)
+                tables = _rank_report_candidates(
+                    store.search_tables(query, top_k=table_pool, allowed_doc_ids=scope),
+                    slot_top_k, report_weights, statement_scope)
                 quota = min(len(tables), self.route_config.table_channel_top_k, target // 2)
                 prose_slots.append(prose)
                 table_slots.append(tables)
@@ -296,10 +327,14 @@ class RoutedRetriever:
                  "candidate_top_k": candidate_top_k,
                  "retrieval_mode_requested": self.config.retrieval_mode, "retrieval_mode_actual": actual,
                  "fallback_reason": fallback_reason,
+                 "requested_years": coverage["requested_years"],
+                 "excluded_older_doc_ids": coverage["excluded_older_doc_ids"],
+                 "query_statement_scope": statement_scope,
+                 "report_year_weights": report_weights,
                  "constraints": {"applied": ["company"] if allowed_doc_ids is not None or grouped else [],
                                  "company": sorted(allowed_doc_ids) if allowed_doc_ids is not None else None,
                                  "company_slots": {company: sorted(ids) for company, ids in groups.items()} if grouped else {},
-                                 "period": None, "split": None,
+                                 "period": coverage["requested_years"] or None, "split": None,
                                  "corpus_scope": "selected_documents" if allowed_doc_ids is not None or grouped else "entire_loaded_index"},
                  "dense_candidates": trace_results(_interleave(dense_slots)),
                  "bm25_candidates": trace_results(_interleave(sparse_slots)),
@@ -332,6 +367,9 @@ class RoutedRetriever:
 
     def vector_search(self, query: str, top_k: int) -> list[SearchResult]:
         """Load dense resources only after a query passes scope checks."""
+        vector_path = self.index_dir / f"faiss_{self.config.index_type}.index"
+        if self.manifest.get("index_mode") == "bm25" or not vector_path.is_file():
+            raise EmbeddingUnavailableError("BM25-only index has no dense vectors")
         try:
             if self.embedder is None:
                 self.embedder = self._load_embedder()
@@ -340,7 +378,7 @@ class RoutedRetriever:
             # Backend exceptions may include the complete request URL.
             raise EmbeddingUnavailableError(f"{self._embedding_backend_label()}: {retrieval_error_detail(exc)}") from None
         if self.index is None:
-            self.index = load_faiss_index(self.index_dir / f"faiss_{self.config.index_type}.index")
+            self.index = load_faiss_index(vector_path)
         return search_index(self.index, self.metadata, query_vector, top_k=top_k)
 
     def _embedding_backend_label(self) -> str:

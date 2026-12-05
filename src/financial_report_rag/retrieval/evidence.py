@@ -275,6 +275,40 @@ def registered_documents(chunks: list[dict]) -> list[dict]:
             for doc in documents.values()]
 
 
+FORWARD_LOOKING = re.compile(r"预测|预计|计划|目标|指引|预算|展望")
+
+
+def _query_statement_scope(query):
+    if "母公司" in query or "单体" in query:
+        if "合并" in query:
+            return "both"
+        return "parent_explicit"
+    return "consolidated_default"
+
+
+def _report_routing(groups, inventory, years, forward):
+    """Exclude provably older reports and compute report-year preferences per issuer."""
+    if forward:
+        return groups, [], {}
+    registered_ends = {
+        doc["doc_id"]: doc["periods"][0][1] for doc in inventory if len(doc["periods"]) == 1
+    }
+    earliest = f"{min(years)}-01-01" if years else ""
+    weights, kept, excluded = {}, {}, []
+    for company, ids in groups.items():
+        dated = {doc_id: registered_ends[doc_id] for doc_id in ids if doc_id in registered_ends}
+        older = {doc_id for doc_id, end in dated.items() if end < earliest}
+        if len(older) == len(dated):
+            older.clear()
+        excluded.extend(older)
+        kept[company] = [doc_id for doc_id in ids if doc_id not in older]
+        recent = sorted({int(end[:4]) for end in dated.values()}, reverse=True)
+        preferred = {max(years): 1.20} if years else dict(zip(recent, (1.20, 1.05)))
+        weights.update({doc_id: preferred[int(end[:4])] for doc_id, end in dated.items()
+                        if doc_id not in older and int(end[:4]) in preferred})
+    return kept, sorted(excluded), weights
+
+
 def assess_query_coverage(query: str, chunks: list[dict], *, inventory: list[dict] | None = None) -> dict:
     """Identify a provable *registered-report* coverage gap, not non-disclosure.
 
@@ -291,6 +325,7 @@ def assess_query_coverage(query: str, chunks: list[dict], *, inventory: list[dic
     # A publication year or an amount/count that resembles a year is not a
     # requested financial period. Future guidance may occur in an older report.
     years = set()
+    forward = bool(FORWARD_LOOKING.search(query))
     for match in re.finditer(r"(?<!\d)(20\d{2})(?!\d)", query):
         following = query[match.end():]
         if not re.match(r"\s*(?:年|q\s*[1-4])", following, re.I):
@@ -299,7 +334,7 @@ def assess_query_coverage(query: str, chunks: list[dict], *, inventory: list[dic
             continue
         if re.search(r"(?:成立|上市|发布|披露|公告|报送)(?:于|在)?\s*$", query[:match.start()]):
             continue
-        years.add(match.group(1))
+        years.add(int(match.group(1)))
 
     directory = CompanyDirectory(inventory)
     result["documents"] = [
@@ -312,6 +347,9 @@ def assess_query_coverage(query: str, chunks: list[dict], *, inventory: list[dic
     result["company_match_status"] = match.status
     groups = {company: [doc["doc_id"] for doc in inventory if doc["companies"] == [company]]
               for company in matching}
+    groups, excluded, weights = _report_routing(groups, inventory, years, forward)
+    result.update(requested_years=sorted(years), excluded_older_doc_ids=excluded,
+                  query_statement_scope=_query_statement_scope(query), report_year_weights=weights)
     if groups and all(groups.values()):
         result["matched_company_doc_ids"] = groups
         result["matched_doc_ids"] = sorted({doc_id for ids in groups.values() for doc_id in ids})
@@ -319,12 +357,12 @@ def assess_query_coverage(query: str, chunks: list[dict], *, inventory: list[dic
         return result
     company = matching[0]
     selected = [doc for doc in inventory if company in doc["companies"]]
-    if len(years) != 1 or re.search(r"预测|预计|计划|目标|指引|预算|展望", query):
+    if len(years) != 1 or forward:
         return result
     if not selected or any(len(doc["periods"]) != 1 or len(doc["companies"]) != 1 for doc in selected):
         result["code"] = "registered_period_unknown_or_conflicting"
         return result
-    year = int(next(iter(years)))
+    year = next(iter(years))
     quarter_match = re.search(r"(?:q\s*([1-4])(?!\d)|第?([一二三四1-4])季度|([一二三四])季报)", query, re.I)
     quarter = None
     if quarter_match:
@@ -333,7 +371,7 @@ def assess_query_coverage(query: str, chunks: list[dict], *, inventory: list[dic
     start = date(year, (quarter - 1) * 3 + 1 if quarter else 1, 1).isoformat()
     result["requested_period"] = {"year": year, "quarter": quarter, "start": start}
     latest = max(doc["periods"][0][1] for doc in selected)
-    result.update(latest_registered_report_end=latest, matched_doc_ids=[doc["doc_id"] for doc in selected])
+    result.update(latest_registered_report_end=latest)
     if start > latest:
         label = f"{year}年第{quarter}季度" if quarter else f"{year}年"
         result.update(code="outside_registered_report_periods", allow_context=False,

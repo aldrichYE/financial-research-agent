@@ -46,8 +46,12 @@ def load_retriever(config: DemoConfig):
 def render_index_identity(identity: dict) -> None:
     st.caption(f"所用索引：{identity['index_dir']}")
     st.caption(f"索引身份：{identity['identity_id']}")
-    st.caption(f"索引登记的 Embedding：{identity['model']}（{identity['backend']}） · "
-               f"片段：{identity['chunk_count']} · 事实块：{identity['fact_chunk_count']}")
+    if identity.get("index_mode") == "bm25":
+        st.caption(f"索引模式：纯 BM25（零本地模型） · 片段：{identity['chunk_count']} · "
+                   f"表格块：{identity['table_chunk_count']}")
+    else:
+        st.caption(f"索引登记的 Embedding：{identity['model']}（{identity['backend']}） · "
+                   f"片段：{identity['chunk_count']} · 事实块：{identity['fact_chunk_count']}")
     with st.expander("索引登记与文件校验", expanded=False):
         st.json(identity)
 
