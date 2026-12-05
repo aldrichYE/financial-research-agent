@@ -375,11 +375,12 @@ def main() -> None:
             st.session_state["query"] = sample_query
 
     st.subheader("输入问题")
+    question_types = ["auto", "fact", "compare", "summary"]
     question_type = st.radio(
         "问题类型",
-        options=["fact", "compare", "summary"],
+        options=question_types,
         horizontal=True,
-        index=["fact", "compare", "summary"].index(st.session_state.get("question_type", "fact")),
+        index=question_types.index(st.session_state.get("question_type", "auto")),
     )
     query = st.text_area(
         "问题",
@@ -421,6 +422,8 @@ def main() -> None:
     show_actual_mode(actual_mode, record)
     run_record = retrieval_run_record({"query_record": record})
     run_record.update(answer_status=result["status"], answer=result["answer"], answer_references=result["references"],
+                      facts=result["facts"], calculations=result["calculations"], analysis=result["analysis"],
+                      missing=result["missing"], answer_engine=result.get("answer_engine"),
                       generation_requests=result["generation_requests"], generation_usage=result["usage"],
                       error=result["error"], trace_scope="retrieval_and_answer")
     record_path = persist_query_record(run_record, os.environ.get(

@@ -6,11 +6,15 @@ import os
 import re
 import time
 
+from financial_report_rag.retrieval.evidence import assess_query_coverage
 from financial_report_rag.retrieval.query_service import run_evidence_query
 from financial_report_rag.retrieval.routed_retriever import retrieval_error_detail
+from .calculator import calculate, parse_decimal
+from .citation_verifier import CitationVerifier, literal_text_is_present, reference_number
 from .fact_answer import FACT_PROTOCOL, NUMBER, compact, company_key, metric_text, metric_years, ref_number, validate_facts
 from .context_formatter import render_context_text
-from .prompt_builder import SYSTEM_PROMPT, build_answer_messages, build_summary_evidence_messages
+from .prompt_builder import (SYSTEM_PROMPT, build_answer_messages, build_grounded_answer_messages,
+                             build_summary_evidence_messages)
 from .summary_evidence import build_summary_evidence_pack
 
 FLASH_MODEL = "deepseek-flash"
@@ -24,7 +28,7 @@ def default_deepseek_model() -> str:
 def _base_result(query, kind, identity):
     return {"query": query, "question_type": kind, "status": None, "answer": "", "missing": [],
             "scope": {"index_dir": identity.get("index_dir"), "index_id": identity.get("identity_id"),
-                      "sources": []}, "references": [], "facts": [], "messages": [],
+                      "sources": []}, "references": [], "facts": [], "calculations": [], "analysis": [], "messages": [],
             "generation_mode": "default", "generation_requests": 0, "usage": None, "error": None}
 
 
@@ -121,21 +125,6 @@ def _scope_gap(query, body, companies, wanted, registered_owners, aliases):
     return ""
 
 
-def _missing_metric(query, bodies):
-    # A bounded table of labelled facts can corroborate an absent dimension.
-    # Ordinary prose or synonymous labels alone cannot establish absence.
-    if re.search(r"和|以及|同时|分别|另外|[？?].+|[、；;]", query):
-        return ""
-    if not all('指标“' in body for body in bodies):
-        return ""
-    labels = metric_text(" ".join(label for body in bodies for label in re.findall('指标“([^”]+)”', body)))
-    for a, b in (("客户", "供应商"), ("销售", "采购"), ("境内", "境外")):
-        for wanted, other in ((a, b), (b, a)):
-            if wanted in query and other not in query and wanted not in labels and other in labels:
-                return f"所给指标表仅列出{other}口径，缺少所问的{wanted}口径。"
-    return ""
-
-
 def _uncovered(query, facts, known_gaps):
     requested = metric_years(query)
     covered = set(re.findall(r"(?:19|20)\d{2}", " ".join(f["period"] for f in facts)))
@@ -157,10 +146,151 @@ def _uncovered(query, facts, known_gaps):
     return gaps
 
 
+def _text_field(item, key, *, required=False):
+    value = item.get(key, "")
+    if not isinstance(value, str) or (required and not value.strip()):
+        raise ValueError(f"缺少有效的 {key}")
+    return value.strip()
+
+
+def _model_reference(value: object) -> int:
+    """Coerce supported model spellings before validating against sent sources."""
+    if type(value) is int and value > 0:
+        return value
+    if isinstance(value, str):
+        match = re.fullmatch(r"(?:资料)?([1-9][0-9]*)", value)
+        if match:
+            return int(match[1])
+    raise ValueError("引用编号须为正整数或对应的资料编号")
+
+
+def _ground_fact(item, verifier):
+    fields = {key: _text_field(item, key, required=key in {"label", "value", "quote"})
+              for key in ("label", "company", "period", "scope", "value", "unit", "quote")}
+    ref, value = _model_reference(item.get("ref")), fields["value"]
+    try:
+        parse_decimal(value)
+    except ValueError:
+        quote = verifier.anchor(ref, fields["quote"])
+        if not literal_text_is_present(value, quote):
+            raise ValueError("原文引文中没有所报道的事实值")
+    else:
+        quote = verifier.anchor(ref, fields["quote"], value)
+    return {**fields, "ref": ref, "quote": quote}, [ref]
+
+
+def _allow_scope_comparison(query):
+    return ("合并" in query and "母公司" in query
+            and bool(re.search(r"相比|比较|对比|差额|差异|相差|差多少|差几个|比值", query)))
+
+
+def _ground_calculation(item, verifier, query):
+    label = _text_field(item, "label", required=True)
+    op = _text_field(item, "op", required=True)
+    submitted = item.get("operands")
+    if not isinstance(submitted, list) or len(submitted) != 2 or not all(isinstance(term, dict) for term in submitted):
+        raise ValueError("缺少两项带引文的操作数")
+    operands = []
+    for term in submitted:
+        fields = {key: _text_field(term, key, required=key in {"value", "role", "quote"})
+                  for key in ("role", "value", "unit", "period", "scope", "quote")}
+        ref = _model_reference(term.get("ref"))
+        quote = verifier.anchor(ref, fields["quote"], fields["value"])
+        operands.append({**fields, "ref": ref, "quote": quote})
+    computed = calculate(op, operands, allow_scope_comparison=_allow_scope_comparison(query))
+    if computed["status"] != "verified":
+        raise ValueError(computed["reason"])
+    return {"label": label, "op": op, "operands": operands, **computed}, [term["ref"] for term in operands]
+
+
+def _ground_analysis(item, verifier):
+    point = _text_field(item, "point", required=True)
+    kind = _text_field(item, "kind", required=True)
+    if kind not in {"source_fact", "inference"}:
+        raise ValueError("分析类型须标明原文事实或推断")
+    refs, quotes = item.get("refs"), item.get("quotes")
+    if not isinstance(refs, list) or not isinstance(quotes, list) or not refs or len(refs) != len(quotes):
+        raise ValueError("分析中的每个资料编号须对应一条原文引文")
+    refs = [_model_reference(ref) for ref in refs]
+    quotes = [verifier.anchor(ref, quote) for ref, quote in zip(refs, quotes, strict=True)]
+    return {"point": point, "kind": kind, "refs": refs, "quotes": quotes}, refs
+
+
+def _citation_suffix(refs):
+    return "".join(f"[资料{ref}]" for ref in dict.fromkeys(refs))
+
+
+def _plain_markdown(text):
+    return re.sub(r"([\\\[\]<>])", r"\\\1", " ".join(text.split()))
+
+
+def _render_grounded(result):
+    facts = []
+    for item in result["facts"]:
+        summary = " · ".join(_plain_markdown(item[key]) for key in ("company", "period", "scope", "label") if item[key])
+        value = _plain_markdown(item["value"] + item["unit"])
+        facts.append(f"- {summary} {value} {_citation_suffix([item['ref']])}")
+    calculations = [
+        f"- {_plain_markdown(item['label'])}。{_plain_markdown(item['formula'])} "
+        + _citation_suffix(term["ref"] for term in item["operands"])
+        for item in result["calculations"]
+    ]
+    analysis = [
+        f"- {'【原文事实】' if item['kind'] == 'source_fact' else '【基于原文推断】'}"
+        f"{_plain_markdown(item['point'])} {_citation_suffix(item['refs'])}"
+        for item in result["analysis"]
+    ]
+    gaps = [f"- {_plain_markdown(gap)}" for gap in result["missing"]]
+    sections = (("原文事实", facts), ("计算结果", calculations), ("原文解释与分析", analysis), ("证据缺口", gaps))
+    return "\n\n".join(f"### {title}\n\n" + "\n".join(lines) for title, lines in sections if lines)
+
+
+def _apply_grounded_answer(result, data, query, sources, references):
+    if not isinstance(data, dict) or data.get("status") not in ("answered", "partial", "insufficient"):
+        raise ValueError("回答缺少有效的状态字段")
+    sections = {key: data.get(key, []) for key in ("facts", "calculations", "analysis", "missing")}
+    if any(not isinstance(items, list) for items in sections.values()):
+        raise ValueError("事实、计算、分析和缺口须为数组")
+    missing = sections.pop("missing")
+    if any(not isinstance(gap, str) for gap in missing):
+        raise ValueError("缺口须为文字说明")
+    gaps = [gap.strip() for gap in missing if gap.strip()]
+    verified_refs = set()
+    verifier = CitationVerifier(sources, references)
+    handlers = (
+        ("facts", "原文事实", _ground_fact),
+        ("calculations", "计算", lambda item, checker: _ground_calculation(item, checker, query)),
+        ("analysis", "分析", _ground_analysis),
+    )
+    for key, title, handler in handlers:
+        for index, item in enumerate(sections[key], start=1):
+            name = item.get("label") if isinstance(item, dict) else None
+            label = name.strip() if isinstance(name, str) and name.strip() else f"第 {index} 条{title}"
+            try:
+                if not isinstance(item, dict):
+                    raise ValueError("条目格式无效")
+                grounded, refs = handler(item, verifier)
+            except ValueError as exc:
+                gaps.append(f"{label}未获核验。{exc}。")
+                continue
+            result[key].append(grounded)
+            verified_refs.update(refs)
+    if data["status"] in {"partial", "insufficient"} and not gaps:
+        gaps.append("已发送资料未能覆盖问题的全部要求。")
+    if not verified_refs and not gaps:
+        raise ValueError("回答未提供可核验内容或证据缺口")
+    result["missing"] = list(dict.fromkeys(gaps))
+    result["references"] = [ref for ref in references if reference_number(ref.get("ref_id")) in verified_refs]
+    result["status"] = "not_found" if not verified_refs else "partial" if gaps else "answered"
+    result["answer"] = _render_grounded(result)
+
+
 def answer_from_evidence(query, question_type, execution, *, client_factory, dry_run=False, summary_config=None):
     """Answer using exactly the formatted sources returned by run_evidence_query."""
     fmt, coverage = execution["formatted"], execution["coverage"]
     result = _base_result(query, question_type, execution["record"]["index_identity"])
+    legacy = os.getenv("FINANCIAL_RAG_ANSWER_ENGINE") == "legacy"
+    result["answer_engine"] = "legacy" if legacy else "grounded"
     result["scope"]["sources"] = [{k: ref.get(k) for k in ("ref_id", "source", "pages")} for ref in fmt.references]
     if not coverage.get("allow_context", True):
         return _unavailable(result, coverage["message"])
@@ -173,7 +303,7 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
             return _error(result, "context", "已找到候选资料，但本次未能组装可核验上下文。")
         return _unavailable(result, "检索和范围检查后没有可用资料。")
 
-    if question_type == "fact":
+    if legacy and question_type == "fact":
         if not dry_run:
             from .statement_row import printed_statement_answer
             original = printed_statement_answer(query, fmt, coverage)
@@ -197,15 +327,12 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
         allowed = {i: body for i, body in sources.items() if not scope_gaps[i]}
         if not allowed:
             return _unavailable(result, next(iter(scope_gaps.values())))
-        gap = _missing_metric(query, allowed.values())
-        if gap:
-            return _unavailable(result, gap)
         # Preserve original reference numbers when excluding out-of-scope bodies.
         context = render_context_text([c for c in fmt.contexts if c.index in allowed])
         result["messages"] = [{"role": "system", "content": SYSTEM_PROMPT + "\n" + FACT_PROTOCOL},
                               {"role": "user", "content": f"问题：{query}\n可用资料：\n{context}"}]
         sources = allowed
-    elif question_type == "compare":
+    elif legacy and question_type == "compare":
         result["messages"] = build_answer_messages(query, question_type, fmt.text)
         result["messages"][0]["content"] += (
             "\n" + FACT_PROTOCOL + "\n比较题仅提供可分别验证的事实。每条事实增加 company 字段，"
@@ -213,17 +340,22 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
         )
     elif question_type == "summary" and summary_config:
         context = build_summary_evidence_pack(query, fmt, summary_config)
-        result["messages"] = build_summary_evidence_messages(query, context)
+        if legacy:
+            result["messages"] = build_summary_evidence_messages(query, context)
+            result["messages"][0]["content"] += "\n" + FACT_PROTOCOL
+        else:
+            result["messages"] = build_grounded_answer_messages(query, context)
         # Validate quotes within their own presented block, never against
         # content omitted by the evidence-pack budget.
         blocks = re.split(r"(?m)^\[资料(\d+)\] source=[^\n]*\n", context)
         sources = {int(index): text for index, text in zip(blocks[1::2], blocks[2::2])
                    if int(index) in sources}
-        result["messages"][0]["content"] += "\n" + FACT_PROTOCOL
         result["generation_mode"] = "summary_evidence_pack"
-    else:
+    elif legacy:
         result["messages"] = build_answer_messages(query, question_type, fmt.text)
         result["messages"][0]["content"] += "\n" + FACT_PROTOCOL
+    else:
+        result["messages"] = build_grounded_answer_messages(query, fmt.text)
     if dry_run:
         result["answer"] = "当前为 dry-run，仅展示检索证据与提示词。"
         return result
@@ -251,16 +383,15 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
         result["finish_reason"] = getattr(choice, "finish_reason", None)
         if result["finish_reason"] not in ("stop", None):
             raise ValueError("模型输出被截断或未正常结束")
-        raw = choice.message.content
+        data = json.loads(choice.message.content)
+        if not legacy:
+            _apply_grounded_answer(result, data, query, sources, fmt.references)
+            return result
         lines, refs, facts, gaps = validate_facts(
-            json.loads(raw), query, sources, fmt.references, comparison=question_type == "compare"
+            data, query, sources, fmt.references, comparison=question_type == "compare"
         )
         if not facts:
             raise ValueError("模型未提供可验证事实，现有证据无法独立确认资料不足")
-        if question_type == "compare":
-            gaps.append("比较结论尚未通过核验")
-        elif question_type == "summary":
-            gaps.append("综述的完整性尚未通过核验")
         gaps = list(dict.fromkeys(gaps + _uncovered(query, facts, gaps)))
         result.update(facts=facts, missing=gaps, answer="\n\n".join(lines))
         if gaps:
@@ -273,11 +404,15 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
     return result
 
 
-def answer_question(retriever_factory, query, question_type="fact", *, index_identity, client_factory,
+def answer_question(retriever_factory, query, question_type="auto", *, index_identity, client_factory,
                     question_id="demo_001", context_config=None, summary_config=None, dry_run=False):
     """Run one query. The second return value is its retrieval receipt for UI/CLI auditing."""
     try:
         retriever = retriever_factory()
+        if question_type == "auto":
+            coverage = assess_query_coverage(query, getattr(retriever, "metadata", []),
+                                             inventory=getattr(retriever, "documents", None))
+            question_type = "compare" if len(coverage.get("matched_company_doc_ids", {})) >= 2 else "fact"
         execution = run_evidence_query(retriever, query, question_type, index_identity=index_identity,
                                        question_id=question_id, context_config=context_config)
     except (Exception, SystemExit) as exc:
