@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import os
+import sys
 import unittest
 from unittest.mock import Mock, patch
 
-from financial_report_rag.generation import answer_service
-from financial_report_rag.generation.context_formatter import render_context_text
+from financial_report_rag.generation import answer_service, llm_client
+from financial_report_rag.generation.context_formatter import FormattedContext, context_reference, render_context_text
 from test_answer_service import BODY, QUERY, execution, prediction, receipt
 
 
@@ -213,6 +214,109 @@ class GroundedAnswerTests(unittest.TestCase):
         result = generated("not json")
         self.assertEqual(result["status"], "error")
         self.assertEqual(result["error"]["stage"], "validation")
+
+
+class LiveAnswerContractTests(unittest.TestCase):
+    def analysis_answer(self, **citations):
+        ex = execution("营业收入同比增加。费用同比下降。")
+        fmt = ex["formatted"]
+        fmt.contexts[0].index = 1
+        fmt.contexts.append(FormattedContext(2, "comparison.pdf", [8], "second", 0.8, "现金流保持稳定。"))
+        fmt.references = [context_reference(context) for context in fmt.contexts]
+        fmt.text = render_context_text(fmt.contexts)
+        client = Mock()
+        client.generate_response.return_value = receipt(payload(analysis=[
+            {"point": "分析经营表现", "kind": "source_fact", **citations},
+        ]))
+        with patch.dict(os.environ, {"FINANCIAL_RAG_ANSWER_ENGINE": ""}):
+            return answer_service.answer_from_evidence(QUERY, "fact", ex, client_factory=lambda: client)
+
+    def test_analysis_citations_pair_and_anchor_within_or_across_sources(self):
+        for refs, quotes, canonical_refs in (
+            (["1", "资料1"], ["营业收入同比增加。", "费用同比下降。"], [1, 1]),
+            ([1, "资料2"], ["营业收入同比增加。", "现金流保持稳定。"], [1, 2]),
+        ):
+            with self.subTest(refs=refs):
+                pairs = [{"ref": ref, "quote": quote} for ref, quote in zip(refs, quotes, strict=True)]
+                result = self.analysis_answer(citations=pairs, refs=[99], quotes=["未发送内容"])
+                self.assertEqual(result["status"], "answered", result["missing"])
+                self.assertEqual(result["analysis"], [
+                    {"point": "分析经营表现", "kind": "source_fact", "refs": canonical_refs, "quotes": quotes},
+                ])
+                self.assertEqual([r["ref_id"] for r in result["references"]],
+                                 [f"资料{ref}" for ref in dict.fromkeys(canonical_refs)])
+
+    def test_present_but_invalid_paired_citations_do_not_fall_back(self):
+        valid = {"ref": 1, "quote": "营业收入同比增加。"}
+        for pairs in (
+            [valid, {"ref": 1, "quote": "营业收入同比下降。"}],
+            [valid, {"ref": 99, "quote": "营业收入同比增加。"}],
+            [valid, {"ref": True, "quote": "营业收入同比增加。"}],
+            [valid, {"ref": 2, "quote": "营业收入同比增加。"}],
+            [valid, {"ref": 2}],
+            [valid, None],
+            {"ref": 1, "quote": "营业收入同比增加。"},
+            [],
+            None,
+        ):
+            with self.subTest(pairs=pairs):
+                result = self.analysis_answer(citations=pairs, refs=[1], quotes=[valid["quote"]])
+                self.assertEqual(result["status"], "not_found")
+                self.assertEqual(result["analysis"], [])
+                self.assertEqual(result["references"], [])
+                self.assertTrue(result["missing"])
+
+    def test_legacy_single_reference_broadcast_still_verifies_every_quote(self):
+        quotes = ["营业收入同比增加。", "费用同比下降。"]
+        result = self.analysis_answer(refs=[1], quotes=quotes)
+        self.assertEqual(result["status"], "answered", result["missing"])
+        self.assertEqual(result["analysis"][0]["refs"], [1, 1])
+        self.assertEqual(result["analysis"][0]["quotes"], quotes)
+        for refs, submitted_quotes in (([1], [quotes[0], "伪造引文。"]), ([1, 2], [quotes[0]])):
+            with self.subTest(refs=refs, quotes=submitted_quotes):
+                result = self.analysis_answer(refs=refs, quotes=submitted_quotes)
+                self.assertEqual(result["status"], "not_found")
+                self.assertEqual(result["references"], [])
+
+    def test_grounded_prompt_uses_paired_citation_objects(self):
+        result = self.analysis_answer(refs=[1], quotes=["营业收入同比增加。"])
+        system = result["messages"][0]["content"]
+        self.assertIn('"citations":[{"ref":1,"quote":"连续原文"}]', system)
+        self.assertNotIn('"refs":[1],"quotes":', system)
+
+    def test_missing_api_key_has_fixed_message_and_other_errors_stay_generic(self):
+        def without_key():
+            return llm_client.OpenAIChatClient(llm_client.OpenAIChatConfig(api_key=""))
+
+        prompt = "未配置 API Key，请设置对应环境变量（如 DEEPSEEK_API_KEY）或通过参数传入。"
+        result = answer_service.answer_from_evidence(QUERY, "fact", execution(), client_factory=without_key)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["answer"], prompt)
+        self.assertEqual(result["error"]["type"], "MissingAPIKeyError")
+        self.assertEqual(result["generation_requests"], 0)
+        for error, expected in (
+            (llm_client.MissingAPIKeyError("secret"), prompt),
+            (RuntimeError("secret"), "生成服务未能返回回答。"),
+        ):
+            with self.subTest(error=type(error)):
+                result = answer_service.answer_from_evidence(
+                    QUERY, "fact", execution(), client_factory=Mock(side_effect=error))
+                self.assertEqual(result["error"]["reason"], expected)
+                self.assertNotIn("secret", str(result))
+
+    def test_structured_output_budget_defaults_to_2400(self):
+        from demo import app as demo_app
+        from scripts.generation import generate_answers
+
+        with patch.object(sys, "argv", ["generate_answers.py", "--query", QUERY]):
+            self.assertEqual(generate_answers.parse_args().max_tokens, 2400)
+        with patch.object(sys, "argv", ["generate_answers.py", "--query", QUERY, "--max-tokens", "1000"]):
+            self.assertEqual(generate_answers.parse_args().max_tokens, 1000)
+        self.assertEqual(demo_app.DEFAULT_MAX_TOKENS, 2400)
+        self.assertEqual(llm_client.OpenAIChatConfig().max_tokens, 2400)
+        with patch.object(llm_client.OpenAIChatClient, "__init__", return_value=None) as init:
+            llm_client.OpenAIChatClient.from_env()
+            self.assertEqual(init.call_args.args[0].max_tokens, 2400)
 
 
 if __name__ == "__main__":

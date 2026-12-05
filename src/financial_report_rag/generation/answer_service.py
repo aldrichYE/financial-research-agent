@@ -13,6 +13,7 @@ from .calculator import calculate, parse_decimal
 from .citation_verifier import CitationVerifier, literal_text_is_present, reference_number
 from .fact_answer import FACT_PROTOCOL, NUMBER, compact, company_key, metric_text, metric_years, ref_number, validate_facts
 from .context_formatter import render_context_text
+from .llm_client import MissingAPIKeyError
 from .prompt_builder import (SYSTEM_PROMPT, build_answer_messages, build_grounded_answer_messages,
                              build_summary_evidence_messages)
 from .summary_evidence import build_summary_evidence_pack
@@ -208,12 +209,26 @@ def _ground_analysis(item, verifier):
     kind = _text_field(item, "kind", required=True)
     if kind not in {"source_fact", "inference"}:
         raise ValueError("分析类型须标明原文事实或推断")
-    refs, quotes = item.get("refs"), item.get("quotes")
-    if not isinstance(refs, list) or not isinstance(quotes, list) or not refs or len(refs) != len(quotes):
-        raise ValueError("分析中的每个资料编号须对应一条原文引文")
-    refs = [_model_reference(ref) for ref in refs]
-    quotes = [verifier.anchor(ref, quote) for ref, quote in zip(refs, quotes, strict=True)]
-    return {"point": point, "kind": kind, "refs": refs, "quotes": quotes}, refs
+    if "citations" in item:
+        citations = item["citations"]
+        if not isinstance(citations, list) or not citations or any(not isinstance(c, dict) for c in citations):
+            raise ValueError("分析须提供一条或多条成对引用")
+        pairs = ((citation.get("ref"), citation.get("quote")) for citation in citations)
+    else:
+        refs, quotes = item.get("refs"), item.get("quotes")
+        if not isinstance(refs, list) or not isinstance(quotes, list) or not refs or not quotes:
+            raise ValueError("分析须提供资料编号和原文引文")
+        if len(refs) == 1:
+            refs = refs * len(quotes)
+        if len(refs) != len(quotes):
+            raise ValueError("分析中的每个资料编号须对应一条原文引文")
+        pairs = zip(refs, quotes, strict=True)
+    verified_refs, original_quotes = [], []
+    for submitted_ref, quote in pairs:
+        ref = _model_reference(submitted_ref)
+        original_quotes.append(verifier.anchor(ref, quote))
+        verified_refs.append(ref)
+    return {"point": point, "kind": kind, "refs": verified_refs, "quotes": original_quotes}, verified_refs
 
 
 def _citation_suffix(refs):
@@ -369,6 +384,8 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
         started = time.perf_counter()
         result["generation_requests"] = 1
         response = client.generate_response(result["messages"], **options)
+    except MissingAPIKeyError as exc:
+        return _error(result, "generation", "未配置 API Key，请设置对应环境变量（如 DEEPSEEK_API_KEY）或通过参数传入。", exc)
     except Exception as exc:
         return _error(result, "generation", "生成服务未能返回回答。", exc)
     finally:

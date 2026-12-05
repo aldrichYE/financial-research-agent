@@ -29,7 +29,7 @@ if str(SRC) not in sys.path:
 
 from financial_report_rag.generation.context_formatter import ContextFormatConfig  # noqa: E402
 from financial_report_rag.retrieval.index_identity import read_index_identity  # noqa: E402
-from financial_report_rag.generation.llm_client import OpenAIChatClient, OpenAIChatConfig  # noqa: E402
+from financial_report_rag.generation.llm_client import DEFAULT_MAX_TOKENS, OpenAIChatClient, OpenAIChatConfig  # noqa: E402
 from financial_report_rag.generation.answer_service import answer_question, default_deepseek_model  # noqa: E402
 from financial_report_rag.generation.provider import resolve_provider_route  # noqa: E402
 from financial_report_rag.generation.summary_evidence import SummaryEvidenceConfig  # noqa: E402
@@ -55,7 +55,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model", default="", help="自定义模式须显式指定模型。OpenAI 模式支持 OPENAI_MODEL。")
     parser.add_argument("--max-requests", type=int, help="本批真实生成调用上限，到达即停。")
     parser.add_argument("--temperature", type=float, default=0.0)
-    parser.add_argument("--max-tokens", type=int, default=900)
+    parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--sleep-seconds", type=float, default=0.0)
 
