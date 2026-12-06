@@ -6,8 +6,13 @@ import json
 import os
 import sys
 from dataclasses import dataclass
+from hashlib import sha256
+from ipaddress import ip_address
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
+
+import httpx
 
 import streamlit as st
 from streamlit import runtime
@@ -24,6 +29,8 @@ from financial_report_rag.generation.llm_client import DEFAULT_MAX_TOKENS, OpenA
 from financial_report_rag.ingestion.kb_lifecycle import KnowledgeBase  # noqa: E402
 from financial_report_rag.retrieval.index_identity import default_index_dir, read_index_identity  # noqa: E402
 from financial_report_rag.retrieval.query_service import persist_query_record  # noqa: E402
+from financial_report_rag.service.query_contextualizer import contextualize_query  # noqa: E402
+from financial_report_rag.service.session_store import SessionConflict, SessionStore, persist_session_turn  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -394,8 +401,8 @@ _FEEDBACK_LABELS = {
 }
 
 
-def render_feedback(result):
-    if not result.get("record_path") or not result.get("run_id"):
+def render_feedback(result, api=None):
+    if (api is None and not result.get("record_path")) or not result.get("run_id"):
         return
     run_id = result["run_id"]
     with st.expander("反馈与闭环登记"):
@@ -409,9 +416,12 @@ def render_feedback(result):
         if submitted:
             store = FeedbackStore(os.environ.get("FINANCIAL_RAG_FEEDBACK_DIR", str(ROOT / "work/feedback")))
             try:
-                item = store.submit(trace_path=result["record_path"], run_id=run_id,
-                                    rating=rating, category=category, comment=comment)
-            except (OSError, ValueError, KeyError, TypeError):
+                if api is not None:
+                    item = api("POST", "/v1/feedback", run_id=run_id, rating=rating, category=category, comment=comment)
+                else:
+                    item = store.submit(trace_path=result["record_path"], run_id=run_id,
+                                        rating=rating, category=category, comment=comment)
+            except (OSError, ValueError, KeyError, TypeError, httpx.HTTPError):
                 st.error("反馈登记失败，请检查运行记录与反馈目录。")
             else:
                 st.success(f"反馈已登记 {item['feedback_id']}，关联 Run ID {run_id}。")
@@ -528,6 +538,86 @@ def render_kb_management(kb):
             _kb_action(kb.resume, job_id)
 
 
+def _api_client(service_url, token, timeout):
+    url = urlsplit(service_url)
+    if (url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password
+            or url.query or url.fragment):
+        raise ValueError("API 服务地址须为无凭据的 HTTP(S) URL。")
+    try:
+        local = ip_address(url.hostname).is_loopback
+    except ValueError:
+        local = url.hostname.lower() == "localhost"
+    if token and url.scheme != "https" and not local:
+        raise ValueError("携带 Token 的远端服务需要 HTTPS。")
+
+    def request(method, path, **body):
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        with httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False) as client:
+            response = client.request(method, service_url.rstrip("/") + path, headers=headers, json=body or None)
+            response.raise_for_status()
+            return response.json() if response.content else None
+
+    return request
+
+
+def _render_session_panel(api=None, api_key=""):
+    path = Path(os.getenv("FINANCIAL_RAG_SESSION_DB", str(ROOT / "work/service/sessions.sqlite")))
+    store = SessionStore(path) if api is None and path.is_file() else None
+    suffix = api_key if api is not None else "local"
+    if api is None:
+        sessions = store.list_sessions() if store is not None else []
+    else:
+        sessions = api("GET", "/v1/sessions")
+    names = {item["session_id"]: item["title"] for item in sessions}
+    with st.expander("多轮会话", expanded=True):
+        label = "当前会话"
+        session_id = st.selectbox(label, [None, *names], key=f"session_selector_{suffix}",
+                                  format_func=lambda key: names.get(key, "单次问答"))
+        if st.button("新建会话", key="new_session"):
+            if api is None:
+                store = store or SessionStore(path)
+                new = store.create_session()
+            else:
+                new = api("POST", "/v1/sessions", title="新会话")
+            st.session_state[f"pending_session_{suffix}"] = new["session_id"]
+            st.rerun()
+        if session_id is not None and st.button("清空会话", key="clear_session"):
+            if api is None:
+                store.delete_session(session_id)
+            else:
+                api("DELETE", f"/v1/sessions/{session_id}")
+            st.session_state[f"pending_session_{suffix}"] = None
+            st.rerun()
+        if session_id is None:
+            return store, None
+        session = store.get_session(session_id) if api is None else api("GET", f"/v1/sessions/{session_id}")
+        for turn in session["turns"]:
+            st.text(turn["original_query"])
+            show_session_rewrite(turn.get("session_rewrite"))
+            if turn["answer"]:
+                st.markdown(turn["answer"])
+    return store, session
+
+
+def show_session_rewrite(rewrite):
+    if rewrite and rewrite["rewritten"]:
+        st.caption(f"原始追问 → 独立查询：{rewrite['original_query']} → {rewrite['standalone_query']}")
+
+
+def render_api_result(result, api):
+    show_session_rewrite(result.get("session_rewrite"))
+    if result.get("kb_version_id"):
+        st.caption(f"钉死版本：{result['kb_version_id']} · 向量后端：{result['vector_backend']}")
+    if result.get("error"):
+        st.error(result["error"]["message"])
+    else:
+        st.markdown(result["answer"])
+        render_references(result["references"] or result.get("context_references", []))
+    with st.expander("十阶段 Trace 摘要"):
+        st.json(result["pipeline_trace_summary"])
+    render_feedback(result, api=api)
+
+
 def main() -> None:
     """启动 Streamlit 页面。"""
     st.set_page_config(page_title="金融研报 RAG Demo", layout="wide")
@@ -538,31 +628,50 @@ def main() -> None:
         unsafe_allow_html=True,
     )
 
-    identity, index_error = None, None
+    identity, api, api_key, pinned_version = None, None, "", None
     with st.sidebar:
         st.header("运行配置")
-        selected_directory = st.text_input(
-            "索引目录", value=str(default_index_dir(ROOT)), key="index_directory",
-            help="可选择既有索引目录或受管知识库根目录。",
-        )
-        selected_path = (ROOT / Path(selected_directory).expanduser()).resolve()
-        kb = KnowledgeBase(selected_path)
-        try:
-            pinned_version = None
-            if (selected_path / "current.json").is_file():
-                versions = kb.versions()
-                pinned_version = st.selectbox("知识库版本", [None, *[row["kb_version_id"] for row in versions]],
-                                              format_func=lambda value: value or "当前生效版本",
-                                              key="kb_version")
-            identity = read_index_identity(selected_path, kb_version=pinned_version)
-            if identity.get("kb_root"):
-                kb = KnowledgeBase(identity["kb_root"])
-            render_index_identity(identity)
-            if identity["fact_chunk_count"]:
-                st.caption("完整证据上下文预算：4096 tokens（包含引用头；超预算整块跳过）。")
-        except (OSError, ValueError, TypeError) as exc:
-            index_error = str(exc)
-            st.error(f"所选索引不可用：{index_error}")
+        transport = st.selectbox("问答连接", ["本机直调", "FastAPI 服务"], key="qa_transport")
+        kb = None
+        api_requested = transport == "FastAPI 服务"
+        if api_requested:
+            configured_url = os.getenv("FINANCIAL_RAG_API_URL", "http://127.0.0.1:8000")
+            service_url = st.text_input("API 服务地址", value=configured_url, key="qa_api_url").strip()
+            api_key = sha256(service_url.encode()).hexdigest()[:12]
+            token = st.text_input("API Token（可选）", type="password", key=f"qa_token_{api_key}",
+                                  value=os.getenv("FINANCIAL_RAG_API_TOKEN", "") if service_url == configured_url else "")
+            try:
+                api = _api_client(service_url, token, timeout=180)
+                ready = api("GET", "/readyz")
+                identity = {"index_mode": "hybrid" if ready["vector_backend"] in {"faiss", "qdrant"} else "bm25",
+                            "kb_version_id": ready["kb_version_id"], "vector_backend": ready["vector_backend"]}
+                if ready["kb_version_id"]:
+                    versions = api("GET", "/v1/kb/versions")
+                    pinned_version = st.selectbox("知识库版本", [None, *[row["kb_version_id"] for row in versions]],
+                                                  format_func=lambda version: version or "当前生效版本",
+                                                  key="api_kb_version")
+                    st.caption(f"知识库版本：{pinned_version or ready['kb_version_id']} · {ready['vector_backend']}")
+            except (ValueError, httpx.HTTPError):
+                api, identity = None, None
+                st.error("API 服务不可用，请核对地址、服务状态和 Token。")
+        else:
+            selected_directory = st.text_input("索引目录", value=str(default_index_dir(ROOT)), key="index_directory",
+                                               help="可选择既有索引目录或受管知识库根目录。")
+            selected_path = (ROOT / Path(selected_directory).expanduser()).resolve()
+            kb = KnowledgeBase(selected_path)
+            try:
+                if (selected_path / "current.json").is_file():
+                    versions = kb.versions()
+                    pinned_version = st.selectbox("知识库版本", [None, *[row["kb_version_id"] for row in versions]],
+                                                  format_func=lambda value: value or "当前生效版本", key="kb_version")
+                identity = read_index_identity(selected_path, kb_version=pinned_version)
+                if identity.get("kb_root"):
+                    kb = KnowledgeBase(identity["kb_root"])
+                render_index_identity(identity)
+                if identity["fact_chunk_count"]:
+                    st.caption("完整证据上下文预算：4096 tokens（包含引用头；超预算整块跳过）。")
+            except (OSError, ValueError, TypeError) as exc:
+                st.error(f"所选索引不可用：{exc}")
         modes = ["auto", "hybrid", "dense", "bm25"]
         default_mode = "auto" if identity and identity.get("index_mode") == "hybrid" else "bm25"
         retrieval_mode = st.selectbox("检索模式", modes, index=modes.index(default_mode), key="retrieval_mode")
@@ -582,7 +691,8 @@ def main() -> None:
         actual_mode.caption("实际检索模式：待查询")
         as_of_date = st.text_input("截止时点（可选，YYYY-MM-DD）", key="as_of_date",
                                    help="只使用截止日已披露且可核验的财报。").strip() or None
-        registry_text = st.text_input("版本登记表路径（可选）", key="version_registry").strip()
+        registry_text = ("" if api_requested else
+                         st.text_input("版本登记表路径（可选）", key="version_registry").strip())
         version_registry = (ROOT / Path(registry_text).expanduser()) if registry_text else None
         dry_run = st.checkbox("只检索证据（不调用生成模型）", value=True, key="retrieval_only")
         model = default_deepseek_model()
@@ -592,16 +702,37 @@ def main() -> None:
     qa, management = st.tabs(["财报问答", "知识库管理"])
     with management:
         try:
-            render_kb_management(kb)
-        except (ValueError, OSError) as exc:
-            st.error(str(exc))
+            if kb is not None:
+                render_kb_management(kb)
+            elif api and identity and identity.get("kb_version_id"):
+                state = api("GET", "/v1/kb/status")
+                st.caption(f"生效版本 {state['current']['kb_version_id']}")
+                st.dataframe(state["documents"], hide_index=True)
+            else:
+                st.info("所选服务未提供受管知识库。")
+        except (ValueError, OSError, httpx.HTTPError):
+            st.error("知识库状态暂不可用。")
     with qa:
+        suffix = api_key if api is not None else "local"
+        pending = f"pending_session_{suffix}"
+        if pending in st.session_state:
+            st.session_state[f"session_selector_{suffix}"] = st.session_state.pop(pending)
+        store, session = None, None
+        if not api_requested or api is not None:
+            try:
+                store, session = _render_session_panel(api, api_key)
+            except (ValueError, OSError, httpx.HTTPError):
+                st.error("会话暂不可用。")
+                return
         render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, registry_text,
-                  version_registry, dry_run, agent_mode, max_agent_steps, model, timeout)
+                  version_registry, dry_run, agent_mode, max_agent_steps, model, timeout,
+                  store=store, session=session, api=api, pinned_version=pinned_version, api_key=api_key)
 
 
 def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, registry_text,
-              version_registry, dry_run, agent_mode, max_agent_steps, model, timeout):
+              version_registry, dry_run, agent_mode, max_agent_steps, model, timeout, *,
+              store=None, session=None, api=None, pinned_version=None, api_key=""):
+    session_id = session["session_id"] if session else None
     samples = sample_questions()
     st.subheader("示例问题")
     cols = st.columns(len(samples))
@@ -627,6 +758,30 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
     if identity is None:
         st.info("请在左侧明确选择可用索引。当前未加载其他索引。")
         return
+    if api is not None:
+        selection = (api_key, session_id, pinned_version or identity.get("kb_version_id"), as_of_date,
+                     retrieval_mode, rerank_mode, agent_mode, max_agent_steps, dry_run)
+        if run:
+            if not query.strip():
+                st.warning("请先输入问题。")
+                return
+            try:
+                result = api("POST", "/v1/qa", question=query.strip(), question_type=question_type,
+                             session_id=session_id, kb_version=pinned_version, as_of_date=as_of_date,
+                             retrieval_mode=retrieval_mode, rerank_mode=rerank_mode, dry_run=dry_run,
+                             agent_mode=agent_mode, max_agent_steps=max_agent_steps)
+            except (ValueError, httpx.HTTPError):
+                st.error("API 问答失败，请检查服务和请求参数。")
+                return
+            st.session_state["last_api_result"] = (selection, result)
+        else:
+            previous = st.session_state.get("last_api_result")
+            if not previous or previous[0] != selection:
+                return
+            result = previous[1]
+        actual_mode.caption(f"实际检索模式：{result.get('retrieval_mode_actual') or '未执行'}")
+        render_api_result(result, api)
+        return
     config = DemoConfig(index_dir=identity["index_dir"], bm25_path=identity["bm25_path"],
                         index_identity=identity["identity_id"], retrieval_mode=retrieval_mode, rerank_mode=rerank_mode)
 
@@ -636,7 +791,8 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
                 and last_result.get("run_record", {}).get("retrieval_mode_requested") == retrieval_mode
                 and last_result.get("run_record", {}).get("rerank_mode_requested") == rerank_mode
                 and last_result.get("governance_options") == (as_of_date, registry_text)
-                and last_result.get("agent_options") == (agent_mode, max_agent_steps)):
+                and last_result.get("agent_options") == (agent_mode, max_agent_steps)
+                and last_result.get("session_id") == session_id):
             show_actual_mode(actual_mode, last_result["run_record"])
             st.caption("以下为当前索引的上一次问答结果。修改问题后，请重新点击“开始问答”刷新。")
             render_result(last_result)
@@ -652,11 +808,18 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
     def client():
         return build_client(os.getenv("DEEPSEEK_API_KEY", ""), FLASH_BASE_URL, model, float(timeout), DEFAULT_MAX_TOKENS)
 
+    rewrite, options = None, {}
+    effective_query = query.strip()
+    if session:
+        retriever = load_retriever(config)
+        rewrite = contextualize_query(effective_query, session["turns"], documents=getattr(retriever, "documents", None))
+        options = {"session_id": session_id, "session_rewrite": rewrite, "answer_engine": "grounded"}
+        effective_query = rewrite["standalone_query"]
     with st.spinner("正在检索及核对证据..."):
-        result, execution = answer_question(lambda: load_retriever(config), query.strip(), question_type,
+        result, execution = answer_question(lambda: load_retriever(config), effective_query, question_type,
                                             index_identity=identity, client_factory=client, dry_run=dry_run,
                                             as_of_date=as_of_date, version_registry=version_registry,
-                                            agent_mode=agent_mode, max_agent_steps=max_agent_steps)
+                                            agent_mode=agent_mode, max_agent_steps=max_agent_steps, **options)
     record = execution["record"] if execution else {
         "index_identity": identity, "query": query.strip(), "retrieval_mode_requested": retrieval_mode,
         "retrieval_mode_actual": None, "fallback_reason": None, "error": result.get("error"),
@@ -671,6 +834,12 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
                       error=result["error"], trace_scope="retrieval_and_answer")
     record_path = persist_query_record(run_record, os.environ.get(
         "FINANCIAL_RAG_QUERY_LOG_DIR", str(ROOT / "data/processed/query_runs")))
+    if session:
+        try:
+            persist_session_turn(store, session, rewrite, result, as_of_date=as_of_date, trace_path=record_path)
+        except (SessionConflict, KeyError):
+            st.warning("会话已更新，本次未写入会话历史。")
+        show_session_rewrite(rewrite)
     result.update(index_identity=identity, formatted=execution["formatted"] if execution else None,
                   coverage=record.get("coverage", {}), candidate_count=record.get("candidate_count_before_eligibility", 0),
                   strategy=record.get("strategy"), run_record=run_record, record_path=str(record_path),

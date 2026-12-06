@@ -208,7 +208,7 @@ class KnowledgeBase:
         job.update(updates, status=phase, updated_at=_now())
         _write(self._job_path(job["job_id"]), job)
 
-    def _submit(self, kind, **options):
+    def _submit(self, kind, *, job_id=None, **options):
         with self._writer():
             pointer = _managed_pointer(self.root)
             self._recover_publication(pointer)
@@ -217,7 +217,9 @@ class KnowledgeBase:
             current = pointer["kb_version_id"] if pointer else None
             counter = max((int(path.name.split("_")[1][1:]) for path in (self.root / "snapshots").iterdir()
                            if KB_VERSION_RE.fullmatch(path.name)), default=0)
-            job_id = uuid4().hex
+            job_id = job_id or uuid4().hex
+            if self._job_path(job_id).exists():
+                raise KBValidationError("入库任务已存在")
             job = {"job_id": job_id, "operation": kind, "base_version_id": current, "attempts": 0,
                    "target_version_id": f"kb_v{counter + 1:04d}_{job_id[:12]}", "options": options,
                    "created_at": _now(), "status": "pending", "completed_phases": []}
@@ -237,20 +239,20 @@ class KnowledgeBase:
         return self._submit("init", from_index=str(source) if source else None, vector_backend=vector_backend,
                             embedding=embedding, qdrant_url=qdrant_url)
 
-    def add(self, pdf, *, filing_date=None, report_version="original", version_rank=None):
-        return self._submit("add", pdf=str(Path(pdf).expanduser().resolve()), filing_date=filing_date,
+    def add(self, pdf, *, filing_date=None, report_version="original", version_rank=None, job_id=None):
+        return self._submit("add", job_id=job_id, pdf=str(Path(pdf).expanduser().resolve()), filing_date=filing_date,
                             report_version=report_version, version_rank=version_rank)
 
-    def correct(self, pdf, *, supersedes_doc_id, filing_date, report_version="restated", version_rank=None):
+    def correct(self, pdf, *, supersedes_doc_id, filing_date, report_version="restated", version_rank=None, job_id=None):
         if report_version not in {"restated", "corrected", "revised"} or not filing_date:
             raise KBValidationError("更正需登记 restated/revised/corrected 和披露日期")
-        return self._submit("correct", pdf=str(Path(pdf).expanduser().resolve()), supersedes_doc_id=supersedes_doc_id,
+        return self._submit("correct", job_id=job_id, pdf=str(Path(pdf).expanduser().resolve()), supersedes_doc_id=supersedes_doc_id,
                             filing_date=filing_date, report_version=report_version, version_rank=version_rank)
 
-    def deprecate(self, doc_id, *, reason):
+    def deprecate(self, doc_id, *, reason, job_id=None):
         if not reason.strip():
             raise KBValidationError("须填写停用原因")
-        return self._submit("deprecate", doc_id=doc_id, reason=reason.strip())
+        return self._submit("deprecate", job_id=job_id, doc_id=doc_id, reason=reason.strip())
 
     def resume(self, job_id):
         with self._writer():

@@ -437,7 +437,8 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
 def answer_question(retriever_factory, query, question_type="auto", *, index_identity=None, client_factory,
                     index_dir=None, kb_version=None,
                     question_id="demo_001", context_config=None, summary_config=None, dry_run=False,
-                    as_of_date=None, version_registry=None, agent_mode="off", max_agent_steps=2):
+                    as_of_date=None, version_registry=None, agent_mode="off", max_agent_steps=2,
+                    session_id=None, session_rewrite=None, progress=None, answer_engine=None):
     """Run one query and optionally supplement a grounded answer within its original scope."""
     from ..agent.bounded_agent import run_bounded_agent, validate_agent_options
     from ..retrieval.index_identity import read_index_identity, snapshot_trace_fields
@@ -451,7 +452,7 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
         index_identity = read_index_identity(index_dir, kb_version=kb_version)
     elif kb_version is not None:
         raise ValueError("kb_version 需要 KB 根目录")
-    observation = {}
+    observation = {"progress": progress} if progress else {}
     requested_type = question_type
     classify_ms = None
 
@@ -460,7 +461,8 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
         return build_pipeline_trace(query=stage_query, requested_type=requested_type, actual_type=actual_type,
                                     identity=index_identity, question_id=question_id, dry_run=dry_run,
                                     summary_config=summary_config, result=result, execution=execution,
-                                    observed=observed, classify_ms=classify_ms, answer_ms=answer_ms)
+                                    observed=observed, classify_ms=classify_ms, answer_ms=answer_ms,
+                                    session_id=session_id, session_rewrite=session_rewrite)
 
     def finish(result, execution, answer_ms=None):
         trace = snapshot(query, result, execution, observation, answer_ms)
@@ -477,10 +479,14 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
             return answer_from_evidence(query, question_type, merged, client_factory=client_factory,
                                         summary_config=summary_config, answer_engine=result.get("answer_engine"))
 
+        if progress:
+            progress("agent", "evaluating" if agent_mode == "auto" and not dry_run else "skipped")
         result, execution = run_bounded_agent(
             result, execution, query=query, agent_mode=agent_mode, max_agent_steps=max_agent_steps,
             dry_run=dry_run, search=search, answer=answer, snapshot=snapshot)
         result.update(snapshot_trace_fields(index_identity))
+        if session_id is not None or session_rewrite is not None:
+            result.update(session_id=session_id, session_rewrite=session_rewrite)
         return result, execution
 
     try:
@@ -507,10 +513,12 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
                         "所选索引检索或证据回读失败。", exc)
         result["error"]["detail"] = retrieval_error_detail(exc)
         return finish(result, None)
+    if progress:
+        progress("answer", "skipped" if dry_run or not execution["coverage"]["allow_context"] else "started")
     answer_started = time.perf_counter()
     try:
         result = answer_from_evidence(query, question_type, execution, client_factory=client_factory,
-                                      dry_run=dry_run, summary_config=summary_config)
+                                      dry_run=dry_run, summary_config=summary_config, answer_engine=answer_engine)
     except (ValueError, TypeError, KeyError, IndexError, AttributeError, OSError) as exc:
         result = _error(_base_result(query, question_type, index_identity), "context",
                         "无法组装或核对本次来源。", exc)

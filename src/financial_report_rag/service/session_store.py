@@ -1,0 +1,107 @@
+"""Persistent conversation records. Questions and answers occupy different fields."""
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import sqlite3
+from uuid import uuid4
+
+from ..evaluation.feedback_loop import _clean_feedback
+
+
+_TURN_FIELDS = ("original_query", "standalone_query", "session_rewrite", "resolved_slots", "as_of_date",
+                "kb_version_id", "run_id", "status", "answer", "references", "trace_path")
+
+
+class SessionConflict(ValueError):
+    pass
+
+
+class SessionStore:
+    def __init__(self, path=None):
+        self.path = Path(path or os.getenv("FINANCIAL_RAG_SESSION_DB") or "work/service/sessions.sqlite").expanduser()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._db() as db:
+            db.executescript("""
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS sessions (
+                    session_id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS turns (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT, turn_id TEXT NOT NULL UNIQUE,
+                    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+                    created_at TEXT NOT NULL, record TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS session_turns ON turns(session_id, sequence);
+            """)
+
+    @contextmanager
+    def _db(self):
+        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+            yield db
+
+    @staticmethod
+    def _now():
+        return datetime.now(timezone.utc).isoformat()
+
+    def create_session(self, title="新会话"):
+        row = {"session_id": str(uuid4()), "title": _clean_feedback(title.strip()[:160]) or "新会话",
+               "created_at": self._now()}
+        with self._db() as db:
+            db.execute("INSERT INTO sessions VALUES (:session_id, :title, :created_at)", row)
+        return {**row, "turns": []}
+
+    def list_sessions(self):
+        with self._db() as db:
+            return [dict(row) for row in db.execute("""
+                SELECT s.*, count(t.turn_id) AS turn_count FROM sessions s
+                LEFT JOIN turns t USING (session_id) GROUP BY s.session_id
+                ORDER BY max(coalesce(t.created_at,s.created_at)) DESC, s.session_id
+            """)]
+
+    def get_session(self, session_id, *, recent=None):
+        with self._db() as db:
+            db.execute("BEGIN")
+            session = db.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+            if session is None:
+                return None
+            turn_cols = "SELECT turn_id, created_at, record FROM turns WHERE session_id=?"
+            if recent is None:
+                rows = db.execute(turn_cols + " ORDER BY sequence", (session_id,)).fetchall()
+            else:
+                rows = db.execute(turn_cols + " ORDER BY sequence DESC LIMIT ?", (session_id, recent)).fetchall()[::-1]
+            return {**dict(session), "turns": [{"turn_id": row["turn_id"], "created_at": row["created_at"],
+                                               **json.loads(row["record"])} for row in rows]}
+
+    def append_turn(self, session_id, *, expected_latest=..., **record):
+        serialized = _clean_feedback({key: record.get(key) for key in _TURN_FIELDS})
+        turn = {"turn_id": str(uuid4()), "created_at": self._now(), **serialized}
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM sessions WHERE session_id=?", (session_id,)).fetchone():
+                raise KeyError("session")
+            latest = db.execute("SELECT turn_id FROM turns WHERE session_id=? ORDER BY sequence DESC LIMIT 1",
+                                (session_id,)).fetchone()
+            if expected_latest is not ... and expected_latest != (latest["turn_id"] if latest else None):
+                raise SessionConflict("session changed while answering")
+            db.execute("INSERT INTO turns(turn_id,session_id,created_at,record) VALUES (?,?,?,?)",
+                       (turn["turn_id"], session_id, turn["created_at"], json.dumps(serialized, ensure_ascii=False)))
+        return turn
+
+    def delete_session(self, session_id):
+        with self._db() as db:
+            return db.execute("DELETE FROM sessions WHERE session_id=?", (session_id,)).rowcount == 1
+
+
+def persist_session_turn(store, session, rewrite, result, *, as_of_date, trace_path):
+    if session is None:
+        return
+    turns = session["turns"]
+    return store.append_turn(session["session_id"], expected_latest=turns[-1]["turn_id"] if turns else None,
+                             original_query=rewrite["original_query"], standalone_query=rewrite["standalone_query"],
+                             session_rewrite=rewrite, resolved_slots=rewrite["resolved_slots"], as_of_date=as_of_date,
+                             kb_version_id=result.get("kb_version_id"), run_id=result["run_id"], status=result["status"],
+                             answer=result["answer"], references=result["references"], trace_path=str(trace_path))

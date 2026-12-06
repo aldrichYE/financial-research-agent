@@ -1,6 +1,7 @@
 faiss-cpu
 fastapi
 flagembedding
+httpx
 jieba
 langchain-text-splitters>=1,<2
 numpy
@@ -8,6 +9,7 @@ openai
 pandas
 pdfplumber
 pymupdf
+python-multipart
 pyyaml
 qdrant-client>=1.12,<2
 rank-bm25

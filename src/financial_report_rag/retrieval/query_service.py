@@ -70,6 +70,9 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
     active = set(governance["active_doc_ids"]) if governance else None
     company_docs = set(coverage.get("matched_doc_ids", []))
     company_slots = {company: set(ids) for company, ids in coverage.get("matched_company_doc_ids", {}).items()}
+    progress = observation.get("progress")
+    if progress:
+        progress("retrieval", "started" if coverage["allow_context"] else "skipped")
     if not coverage["allow_context"]:
         routed = RoutedRetrievalOutput.skipped_for_coverage(query, question_type, mode, coverage)
         config = ContextFormatConfig()
@@ -97,6 +100,10 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
         config = configure_context_for_index(retriever.index_dir, context_config or ContextFormatConfig(
             max_contexts=8, max_chars_per_context=0 if native else 1800,
             max_total_chars=0 if native else 9000, token_budget=4096 if native else None))
+    if progress:
+        rerank_receipt = routed.trace.get("cloud_rerank") or {}
+        progress("rerank", "completed" if routed.rerank_results else
+                 rerank_receipt.get("status", "skipped"))
     observation["routed"] = routed
     boundary_started = time.perf_counter()
     # 分别保存通过范围检查的候选和被拒绝的候选。

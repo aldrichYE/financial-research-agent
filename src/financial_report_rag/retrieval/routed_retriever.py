@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import os
 import re
@@ -301,6 +303,9 @@ def _protect_table_prefix(ranked, tables, top_k: int, quota: int):
     return prefix + [hit for hit in ranked if result_key(hit.chunk) not in kept]
 
 
+_REQUEST_CONFIG = ContextVar("routed_request_config", default=(None, None))
+
+
 class RoutedRetriever:
     """Shared retrieval for fact, compare and summary questions."""
 
@@ -335,6 +340,26 @@ class RoutedRetriever:
         self.bm25_store = BM25Store.load(self.bm25_path)
         self.parent_store = ParentDocumentStore(self.metadata, structured=self._is_cloud_index() or bool(self.kb_version_id))
         self._reranker: CrossEncoderReranker | None = None
+
+    @property
+    def config(self):
+        owner, config = _REQUEST_CONFIG.get()
+        return config if owner is self else self._config
+
+    @config.setter
+    def config(self, config):
+        self._config = config
+
+    @contextmanager
+    def routing_options(self, *, retrieval_mode, rerank_mode=None):
+        """Select request modes while sharing the pinned snapshot's stores."""
+        options = replace(self.config, retrieval_mode=retrieval_mode,
+                          rerank_mode=rerank_mode if rerank_mode is not None else self.config.rerank_mode)
+        token = _REQUEST_CONFIG.set((self, options))
+        try:
+            yield
+        finally:
+            _REQUEST_CONFIG.reset(token)
 
     def retrieve(self, query: str, question_type: str = "fact", *,
                  allowed_doc_ids: set[str] | None = None,
