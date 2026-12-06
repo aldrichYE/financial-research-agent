@@ -312,21 +312,25 @@ def _narrative_target(plan, docs, governance, observations, calculations, rankin
     company, basis = _target_company(plan, observations, calculations, ranking, companies)
     if not company or not any(row["company"] == company for row in observations.values()):
         return None
-    years = list(plan.periods)
-    cited = {row["doc_id"] for row in observations.values() if row["company"] == company}
+    arithmetic_periods = list(plan.periods)
+    start = plan.formula_spec.start_period
+    explanation_periods = ([year for year in arithmetic_periods if year > start]
+                           if plan.operation == "cagr" and start is not None else [max(arithmetic_periods)])
+    annual_periods = {(f"{year}-01-01", f"{year}-12-31") for year in explanation_periods}
     allowed = []
     for doc_id in governance["active_doc_ids"]:
         doc = docs[doc_id]
         if doc["companies"] != [company]:
             continue
         identity = _identity(doc)
-        if doc_id in cited or identity and int(identity[1][1][:4]) in years:
+        if identity and identity[1] in annual_periods:
             allowed.append(doc_id)
     labels = dict(plan.formula_spec.metric_labels)
     topics = [labels.get(metric, METRIC_LABELS[metric]) for metric in plan.metrics]
-    years_text = "、".join(f"{year}年" for year in years)
+    years_text = "、".join(f"{year}年" for year in explanation_periods)
     query = f"{company} {years_text} {'、'.join(topics)} 经营变动原因 年报附注及经营讨论原文"
-    return {"company": company, "periods": years, "metrics": list(plan.metrics), "metric_labels": topics,
+    return {"company": company, "periods": arithmetic_periods, "arithmetic_periods": arithmetic_periods,
+            "explanation_periods": explanation_periods, "metrics": list(plan.metrics), "metric_labels": topics,
             "query": query, "allowed_doc_ids": sorted(allowed), "selection_basis": basis}
 
 

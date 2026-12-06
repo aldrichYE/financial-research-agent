@@ -54,8 +54,6 @@ def explanation_coverage(retriever, target, *, as_of_date, version_registry):
     governance = coverage.get("governance")
     if governance:
         candidates.intersection_update(governance["active_doc_ids"])
-    # Do not drop a comparative disclosure solely because its report year differs from
-    # the annual column selected by the fact store.
     company_ids = {doc["doc_id"] for doc in coverage["documents"] if doc["companies"] == [target["company"]]}
     allowed = sorted(candidates & company_ids)
     coverage["matched_doc_ids"] = allowed
@@ -138,6 +136,11 @@ def compose_fact_answer(result, solved, *, narrative=None, execution=None, expla
         explanation_status = "target_unresolved"
         if not any(gap["code"] == "no_explanation_target" for gap in gaps):
             gaps.append({"code": explanation_status, "message": "可比证据不足，无法确定唯一的原文解释对象。"})
+    elif not target["allowed_doc_ids"]:
+        explanation_status = "no_explanation_period_report"
+        years = "、".join(f"{year}年" for year in target["explanation_periods"])
+        gaps.append({"code": explanation_status, "company": target["company"],
+                     "message": f"本快照无可用于解释的{target['company']}{years}有效年报。"})
     elif proofs:
         explanation_status = "verified"
     elif dry_run:
@@ -155,6 +158,8 @@ def compose_fact_answer(result, solved, *, narrative=None, execution=None, expla
              "structured_reference_ids": [ref["ref_id"] for ref in structured_refs],
              "dual_engine": {"requested": wanted, "status": explanation_status, "kb_version_id": solved["kb_version_id"],
                              "as_of_date": solved["as_of_date"], "query": target["query"] if target else None,
+                             "arithmetic_periods": target["arithmetic_periods"] if target else solved["plan"]["periods"],
+                             "explanation_periods": target["explanation_periods"] if target else [],
                              "allowed_doc_ids": target["allowed_doc_ids"] if target else [],
                              "reference_ids": [ref["ref_id"] for ref in narrative_refs],
                              "searched": execution is not None,

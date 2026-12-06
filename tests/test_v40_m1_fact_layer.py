@@ -39,6 +39,7 @@ SAIC = "上海汽车集团股份有限公司"
 LOOKUP = "比亚迪2024年合并营业收入是多少？"
 COMPOUND = "比较比亚迪和长安汽车2023至2024年营业收入增长，并解释表现最弱的一家营业收入变动原因。"
 CAUSE = "本年度营业收入下降主要系产品销量减少所致。"
+BASE_YEAR_CAUSE = "本年度营业收入增长主要系新产品销量增加所致。"
 
 
 def report_pdf(path, *, company=BYD, year=2024, revenue="90", previous="100", research="10",
@@ -75,16 +76,19 @@ def report_pdf(path, *, company=BYD, year=2024, revenue="90", previous="100", re
     return path
 
 
-def offline_model(quote=CAUSE):
+def offline_model(quote=CAUSE, *other_quotes):
     model = Mock(config=SimpleNamespace(model="offline-disclosure"))
     def respond(messages, **options):
         context = "\n".join(message["content"] for message in messages)
-        before, separator, _ = context.partition(quote)
-        receipts = re.findall(r"\[资料(\d+)\] source=", before) if separator else []
-        ref = int(receipts[-1]) if receipts else 1
+        analysis = []
+        for passage in (quote, *other_quotes):
+            before, separator, _ = context.partition(passage)
+            receipts = re.findall(r"\[资料(\d+)\] source=", before) if separator else []
+            ref = int(receipts[-1]) if receipts else 1
+            analysis.append({"kind": "source_fact", "point": "原文说明了销量变动。",
+                             "citations": [{"ref": ref, "quote": passage}]})
         text = {"status": "answered", "facts": [], "calculations": [], "missing": [],
-                "analysis": [{"kind": "source_fact", "point": "原文说明了销量变动。",
-                              "citations": [{"ref": ref, "quote": quote}]}]}
+                "analysis": analysis}
         return SimpleNamespace(
             usage=SimpleNamespace(prompt_tokens=13, completion_tokens=9, total_tokens=22),
             choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content=json.dumps(text, ensure_ascii=False)))])
@@ -145,7 +149,8 @@ class FactSnapshotTests(unittest.TestCase):
         ]
         for i, (company, year, revenue, previous, research) in enumerate(reports):
             source = report_pdf(cls.path / f"case-{i}.pdf", company=company, year=year, revenue=revenue,
-                                previous=previous, research=research)
+                                previous=previous, research=research,
+                                explanation=BASE_YEAR_CAUSE if year == 2023 else CAUSE)
             job = cls.kb.add(source, filing_date=f"{year + 1}-04-01")
             if job["status"] != "published":
                 raise AssertionError(job)
@@ -258,6 +263,45 @@ class FactSnapshotTests(unittest.TestCase):
         self.assertFalse(signed["analysis"])
         self.assertTrue(signed["facts"])
 
+    def test_yoy_explanation_excludes_base_year_from_retrieval_and_signing(self):
+        for question in ("比亚迪2024年营业收入同比增长多少，并解释变动原因。", COMPOUND):
+            with self.subTest(question=question):
+                result, execution = self._ask(question, model=offline_model(CAUSE, BASE_YEAR_CAUSE))
+                self.assertEqual(result["status"], "answered", result["answer"])
+                layer = result["fact_layer"]
+                target = layer["narrative_target"]
+                self.assertEqual(target["company"], BYD)
+                self.assertEqual(target["arithmetic_periods"], [2023, 2024])
+                self.assertEqual(target["explanation_periods"], [2024])
+                dual = result["pipeline_trace"]["fact_layer"]["dual_engine"]
+                self.assertEqual(dual, layer["dual_engine"])
+                self.assertEqual(dual["arithmetic_periods"], [2023, 2024])
+                self.assertEqual(dual["explanation_periods"], [2024])
+                current_id = self.jobs[(BYD, 2024)]["doc_id"]
+                prior_id = self.jobs[(BYD, 2023)]["doc_id"]
+                self.assertEqual(dual["allowed_doc_ids"], [current_id])
+                self.assertNotIn("2023年", dual["query"])
+                self.assertEqual({ref["doc_id"] for ref in execution["formatted"].references}, {current_id})
+                self.assertIn(prior_id, {row["doc_id"] for row in layer["observations_used"]})
+                self.assertEqual([item["point"] for item in result["analysis"]], [CAUSE])
+                prior_narrative = {
+                    "references": [{"ref_id": "资料1", "doc_id": prior_id}],
+                    "analysis": [{"kind": "source_fact", "refs": [1], "quotes": [BASE_YEAR_CAUSE]}],
+                }
+                self.assertEqual(_proven_explanations(target, prior_narrative), [])
+
+    def test_cagr_explanation_covers_change_years_only(self):
+        row, execution = self._ask("比亚迪2023至2025年营业收入CAGR是多少，并解释变动原因。", dry_run=True)
+        calc = row["calculations"][0]
+        self.assertEqual((calc["computed_value"], calc["n"]), ("10.00", 2))
+        dual = row["pipeline_trace"]["fact_layer"]["dual_engine"]
+        self.assertEqual(dual["arithmetic_periods"], [2023, 2024, 2025])
+        self.assertEqual(dual["explanation_periods"], [2024, 2025])
+        self.assertNotIn("2023年", dual["query"])
+        self.assertIn("2024年、2025年", dual["query"])
+        self.assertEqual(set(dual["allowed_doc_ids"]), {self.jobs[(BYD, year)]["doc_id"] for year in (2024, 2025)})
+        self.assertNotIn(self.jobs[(BYD, 2023)]["doc_id"], {ref["doc_id"] for ref in execution["formatted"].references})
+
     def test_api_sse_cli_and_streamlit_expose_fact_sources(self):
         app = create_app(index_dir=self.kb.root, session_db=self.path / "sessions.sqlite",
                          ops_db=self.path / "ops.sqlite", feedback_dir=self.path / "feedback",
@@ -292,6 +336,59 @@ class FactSnapshotTests(unittest.TestCase):
 
 
 class FactWriteTests(unittest.TestCase):
+    def test_comparative_only_amount_does_not_borrow_later_report_explanation(self):
+        with TemporaryDirectory(prefix="v40-comparative-only-") as directory:
+            root = Path(directory).resolve()
+            kb = KnowledgeBase(root / "kb")
+            self.assertEqual(kb.init(vector_backend="bm25")["status"], "published")
+            later = report_pdf(root / "later.pdf", year=2025, revenue="121", previous="90")
+            job = kb.add(later, filing_date="2026-04-01")
+            self.assertEqual(job["status"], "published", job)
+            forbidden = Mock(side_effect=AssertionError("missing explanation report must skip the document engine"))
+            row, execution = answer_question(
+                forbidden, "比亚迪2024年合并营业收入是多少，并解释变动原因。",
+                index_dir=kb.root, client_factory=forbidden,
+            )
+            self.assertEqual(row["status"], "partial", row["answer"])
+            self.assertEqual(row["facts"][0]["value"], "90")
+            fact = row["fact_layer"]["observations_used"][0]
+            self.assertEqual((fact["source_role"], fact["doc_id"]), ("comparative_period", job["doc_id"]))
+            dual = row["pipeline_trace"]["fact_layer"]["dual_engine"]
+            self.assertEqual(dual["arithmetic_periods"], [2024])
+            self.assertEqual(dual["explanation_periods"], [2024])
+            self.assertEqual(dual["allowed_doc_ids"], [])
+            self.assertIn("no_explanation_period_report", {gap["code"] for gap in row["fact_layer"]["coverage_gaps"]})
+            self.assertIsNone(execution)
+            self.assertFalse(row["analysis"])
+            forbidden.assert_not_called()
+
+    def test_explanation_follows_effective_restatement_at_cutoff(self):
+        with TemporaryDirectory(prefix="v40-narrative-restatement-") as directory:
+            root = Path(directory).resolve()
+            kb = KnowledgeBase(root / "kb")
+            self.assertEqual(kb.init(vector_backend="bm25")["status"], "published")
+            base = kb.add(report_pdf(root / "base.pdf", year=2023, revenue="100"), filing_date="2024-04-01")
+            original = kb.add(report_pdf(root / "original.pdf", revenue="90"), filing_date="2025-04-01")
+            self.assertEqual(base["status"], "published", base)
+            self.assertEqual(original["status"], "published", original)
+            corrected = kb.correct(report_pdf(root / "corrected.pdf", revenue="130"), supersedes_doc_id=original["doc_id"],
+                                   filing_date="2025-08-15")
+            self.assertEqual(corrected["status"], "published", corrected)
+            for cutoff, job, percent in (("2025-05-01", original, "-10.00"), ("2025-09-01", corrected, "30.00")):
+                with self.subTest(cutoff=cutoff):
+                    row, execution = answer_question(
+                        None, "比亚迪2024年营业收入同比增长多少，并解释变动原因。",
+                        index_dir=kb.root, as_of_date=cutoff, client_factory=Mock(), dry_run=True,
+                    )
+                    self.assertEqual(row["calculations"][0]["computed_value"], percent)
+                    self.assertEqual(row["fact_layer"]["dual_engine"]["as_of_date"], cutoff)
+                    self.assertEqual(row["fact_layer"]["dual_engine"]["allowed_doc_ids"], [job["doc_id"]])
+                    self.assertTrue(execution["formatted"].references)
+                    self.assertEqual({ref["doc_id"] for ref in execution["formatted"].references}, {job["doc_id"]})
+                    operands = {term["role"]: term for term in row["calculations"][0]["operands"]}
+                    self.assertEqual((operands["prior"]["period_end"], operands["prior"]["value"]), ("2023-12-31", "100"))
+                    self.assertEqual(operands["current"]["doc_id"], job["doc_id"])
+
     def test_new_company_restart_restore_as_of_and_deprecation(self):
         with TemporaryDirectory(prefix="v40-lifecycle-") as directory:
             root = Path(directory).resolve()
