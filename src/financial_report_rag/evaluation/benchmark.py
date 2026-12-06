@@ -18,6 +18,8 @@ BADCASES = (
 )
 METRICS = ("top5_retrieval_hit", "retrieval_hit", "status_ok", "values_ok", "citations_ok", "analysis_separated",
            "zero_retrieval_ok", "zero_embedding_ok", "negative_guard_ok", "no_error")
+YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+MEASURE = re.compile(r"(?:人民币)?(?:百万元|千元|万元|亿元|元|个百分点|百分点|%|人|名)")
 SCALES = {"元": 1, "千元": 1000, "万元": 10000, "百万元": 1000000, "亿元": 100000000}
 
 
@@ -179,16 +181,16 @@ def _qualifiers(target, item, block, gold_sources):
 def _period_ok(required, actual):
     if not required:
         return True
-    years = set(re.findall(r"(?:19|20)\d{2}", str(required)))
+    years = set(YEAR.findall(str(required)))
     if not years:
         return _text(required) == _text(actual)
-    if years != set(re.findall(r"(?:19|20)\d{2}", str(actual))):
+    if years != set(YEAR.findall(str(actual))):
         return False
     quarter = r"Q[1-4]|第?[一二三四1234]季度|前三季|上半年|下半年|半年度"
     return re.findall(quarter, _text(required).upper()) == re.findall(quarter, _text(actual).upper())
 
 
-def _value_result(target, pred, blocks, gold_sources):
+def _value_result(target, pred, blocks, gold_sources, companies):
     wrong_binding = False
     if target.get("op"):
         for calc in pred.get("calculations", []):
@@ -216,10 +218,13 @@ def _value_result(target, pred, blocks, gold_sources):
     # Legacy answer-only rows have no structured facts. Bind text assertions
     # to a single labelled line, never to a quoted operand or a different issuer.
     if not pred.get("facts") and not pred.get("calculations"):
-        for raw in re.split(r"[。；;\n]", pred.get("answer", "")):
+        for raw in re.split(r"[。；;，\n]|,(?![0-9])", pred.get("answer", "")):
             line = normalized_numeric_text(raw)
             company = target.get("company")
             if company and not any(_text(alias) in line.casefold() for alias in _issuer(company).aliases_for(company)):
+                continue
+            if any(other != company and any(alias in line.casefold() for alias in _issuer(other).aliases_for(other))
+                   for other in companies):
                 continue
             if target.get("period") and not _period_ok(target["period"], line):
                 continue
@@ -229,10 +234,13 @@ def _value_result(target, pred, blocks, gold_sources):
             labels = target.get("labels") or ([target["label"]] if target.get("label") else [])
             if labels and not any(_text(label) in line for label in labels):
                 continue
+            amounts = []
             for match in NUMBER_TOKEN.finditer(line):
-                unit = re.match(r"(?:人民币)?(?:百万元|千元|万元|亿元|元|个百分点|百分点|%|人|名)", line[match.end():].lstrip())
-                if unit and _numeric_match(target, match[0], unit[0]):
-                    return True, False
+                unit = MEASURE.match(line[match.end():].lstrip())
+                if unit:
+                    amounts.append((match[0], unit[0]))
+            if len(amounts) == 1 and _numeric_match(target, *amounts[0]):
+                return True, False
     return False, wrong_binding
 
 
@@ -356,8 +364,9 @@ def score_case(case, prediction, *, dry_run, pdf_pages):
                         and status in case["expected_status"])
     values = case.get("expected_values", []) if not dry_run and not accepted_refusal else []
     missing, wrong_binding = [], False
+    companies = {v["company"] for v in values if v.get("company")}
     for value in values:
-        correct, conflict = _value_result(value, pred, blocks, case.get("expected_sources", []))
+        correct, conflict = _value_result(value, pred, blocks, case.get("expected_sources", []), companies)
         if not correct:
             missing.append(value)
             wrong_binding |= conflict
