@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
+import hashlib
 import json
 import subprocess
 import sys
@@ -29,6 +31,8 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from financial_report_rag.retrieval.embeddings import EmbeddingConfig, FlagEmbeddingModel  # noqa: E402
+from financial_report_rag.retrieval.evidence import is_native_evidence  # noqa: E402
+from financial_report_rag.parsing.mineru import validate_indexable_chunk  # noqa: E402
 from financial_report_rag.retrieval.vector_store import (  # noqa: E402
     save_chunk_metadata,
 )
@@ -87,12 +91,57 @@ def display_path(path: Path) -> str:
 
 def load_chunks(chunks_path: Path, limit: int) -> list[dict]:
     """读取可被索引的 chunk 记录。"""
-    chunks = [chunk for chunk in read_jsonl(chunks_path) if chunk.get("text", "").strip()]
+    records = list(read_jsonl(chunks_path))
+    reject_native_facts(records)
+    for chunk in records:
+        validate_indexable_chunk(chunk)
+    chunks = [chunk for chunk in records if chunk.get("text", "").strip()]
     if limit:
         chunks = chunks[:limit]
     if not chunks:
         raise SystemExit(f"No chunks found in {chunks_path}")
     return chunks
+
+
+def reject_native_facts(chunks: list[dict]) -> None:
+    """Native facts must pass the source registry checks in the formal builder."""
+    if any(is_native_evidence(chunk) for chunk in chunks):
+        raise SystemExit(
+            "Native table facts require scripts/retrieval/rebuild_full_indexes.py "
+            "--table-strategy native_facts --native-manifest PATH; "
+            "the legacy direct builder cannot validate native sources."
+        )
+
+
+def _hash(value) -> str:
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
+                                     separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def _file_hash(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def embedding_cache_identity(chunks: list[dict], config: EmbeddingConfig) -> dict:
+    """Bind row order, exact encoder input and the complete model configuration."""
+    ids = [chunk["chunk_id"] for chunk in chunks]
+    texts = [chunk.get("embedding_text", chunk.get("text", "")) for chunk in chunks]
+    if not ids or len(set(ids)) != len(ids) or any(not isinstance(text, str) or not text.strip() for text in texts):
+        raise ValueError("Embedding cache requires unique IDs and nonempty exact text")
+    return {"schema": "financial.embedding_cache.v1", "chunk_count": len(chunks),
+            "ordered_ids_sha256": _hash(ids), "actual_embedding_text_sha256": _hash(texts),
+            "embedding_config": asdict(config)}
+
+
+def validate_cached_vectors(vectors: np.ndarray, rows: int, normalize: bool) -> np.ndarray:
+    if (vectors.ndim != 2 or vectors.shape[0] != rows or not vectors.shape[1]
+            or vectors.dtype != np.float32 or not np.isfinite(vectors).all()):
+        raise ValueError("Embedding cache shape, dtype or values invalid")
+    norms = np.linalg.norm(vectors.astype(np.float64), axis=1)
+    if (norms <= 0).any() or (normalize and not np.allclose(norms, 1, atol=2e-5, rtol=0)):
+        raise ValueError("Embedding cache contains zero or non-normalized vectors")
+    return vectors
 
 
 def encode_or_load_vectors(
@@ -101,22 +150,37 @@ def encode_or_load_vectors(
     config: EmbeddingConfig,
     force_embeddings: bool,
 ) -> tuple[np.ndarray, str]:
-    """只编码一次文本，并把 embeddings.npy 作为后续索引共用缓存。"""
+    """Only reuse vectors with a verified exact-input and configuration identity."""
+    reject_native_facts(chunks)
     embedding_path = output_dir / "embeddings.npy"
+    identity_path = output_dir / "embeddings.cache.json"
+    identity = embedding_cache_identity(chunks, config)
     if embedding_path.exists() and not force_embeddings:
-        vectors = np.load(embedding_path)
-        if vectors.shape[0] != len(chunks):
+        try:
+            cached = json.loads(identity_path.read_text(encoding="utf-8"))
+            if cached.get("identity") != identity:
+                raise ValueError("Ordered IDs, exact input text or embedding configuration changed")
+            if cached.get("vectors_sha256") != _file_hash(embedding_path):
+                raise ValueError("Embedding vector bytes changed")
+            vectors = validate_cached_vectors(np.load(embedding_path, allow_pickle=False), len(chunks), config.normalize)
+            if cached.get("shape") != list(vectors.shape):
+                raise ValueError("Cached vector shape differs from its identity record")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
             raise SystemExit(
-                f"已有 embeddings 行数为 {vectors.shape[0]}，但 chunk 数为 {len(chunks)}；"
-                "请加 --force-embeddings 重新编码。"
-            )
-        return vectors.astype("float32"), "reused"
+                f"Embedding cache cannot be verified: {exc}. "
+                "Choose a fresh output directory or explicitly use --force-embeddings to re-encode."
+            ) from exc
+        return vectors, "reused"
 
     embedder = FlagEmbeddingModel(config)
-    vectors = embedder.encode_passages([chunk["text"] for chunk in chunks])
+    texts = [chunk.get("embedding_text", chunk.get("text", "")) for chunk in chunks]
+    vectors = np.asarray(embedder.encode_passages(texts), dtype="float32")
+    validate_cached_vectors(vectors, len(chunks), config.normalize)
     output_dir.mkdir(parents=True, exist_ok=True)
-    np.save(embedding_path, vectors.astype("float32"))
-    return vectors.astype("float32"), "encoded"
+    np.save(embedding_path, vectors, allow_pickle=False)
+    cache = {"identity": identity, "vectors_sha256": _file_hash(embedding_path), "shape": list(vectors.shape)}
+    identity_path.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+    return vectors, "encoded"
 
 
 def write_manifest(output_dir: Path, manifest: dict) -> Path:
@@ -180,7 +244,6 @@ def main() -> None:
 
     output_dir.mkdir(parents=True, exist_ok=True)
     chunks = load_chunks(chunks_path, args.limit)
-    saved = save_chunk_metadata(chunks, metadata_path)
 
     embedding_config = EmbeddingConfig(
         model_name=args.model,
@@ -198,6 +261,8 @@ def main() -> None:
         force_embeddings=args.force_embeddings,
     )
     embedding_seconds = time.perf_counter() - start_embedding
+    # Do not relabel an old matrix with new metadata before cache validation.
+    saved = save_chunk_metadata(chunks, metadata_path)
 
     index_records = build_indexes_in_subprocess(args, embedding_path, output_dir)
 

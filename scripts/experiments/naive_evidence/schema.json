@@ -1,0 +1,19 @@
+{
+  "type":"object",
+  "additionalProperties":false,
+  "required":["status","findings","gaps"],
+  "properties":{
+    "status":{"enum":["answered","partial","insufficient"]},
+    "findings":{"type":"array","items":{
+      "type":"object","additionalProperties":false,"required":["text","citations"],
+      "properties":{
+        "text":{"type":"string","minLength":1},
+        "citations":{"type":"array","minItems":1,"items":{
+          "type":"object","additionalProperties":false,"required":["chunk_id","physical_page","quote"],
+          "properties":{"chunk_id":{"type":"string"},"physical_page":{"type":"integer","minimum":1},"quote":{"type":"string","minLength":1}}
+        }}
+      }
+    }},
+    "gaps":{"type":"array","items":{"type":"string"}}
+  }
+}

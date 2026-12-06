@@ -1,0 +1,245 @@
+{
+  "inputs_sha256": "4eab70385920efd3fc6db62323eb773d0d32e04edca22134bf4f79750da023f0",
+  "responses": [
+    {
+      "question_id": "574b6ed7bd0d78f51fb05f8896ef474c",
+      "method": "direct",
+      "prompt_sha256": "f82da3169b3ce12adcc24062523e72e7f02b51046058321f0f44ceec48ed51f6",
+      "finish_reason": "stop",
+      "content": "The answer is: 9,940 #### and its corresponding scale is: thousand",
+      "official_scores": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "question_id": "574b6ed7bd0d78f51fb05f8896ef474c",
+      "method": "stepwise",
+      "prompt_sha256": "76986a854755e07819d4ad6828edfce72f9c4995dc7ca93e0e90bf9c5bcf9458",
+      "finish_reason": "stop",
+      "content": "| step | output |\n| 1 | Arithmetic |\n| 2 | 12,186#2,246 |\n| 3 | 12,186 - 2,246 |\n| 4 | 9,940 |\n| 5 | thousand |\n\nThe answer is: 9,940 #### and its corresponding scale is: thousand",
+      "official_scores": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "question_id": "e77168e0d20a1cbf54e0bcc232b0d03e",
+      "method": "stepwise",
+      "prompt_sha256": "96f2db1637fd773e282eb3c09a4ae8977fa06f3229a9094542d9abb545c0693b",
+      "finish_reason": "stop",
+      "content": "| step | output |\n| 1 | Single span |\n| 2 | 2019#2018#2017 |\n| 3 | N.A. |\n| 4 | 2019#2018#2017 |\n| 5 | none |\n\nThe answer is: 2019#2018#2017 #### and its corresponding scale is: none",
+      "official_scores": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "question_id": "e77168e0d20a1cbf54e0bcc232b0d03e",
+      "method": "direct",
+      "prompt_sha256": "7836bf07cbf63f87d7f2de68e37b0117cfbc7b692ccd58d812e6d02fb13f5cc1",
+      "finish_reason": "stop",
+      "content": "The answer is: 2019#2018#2017 #### and its corresponding scale is: none",
+      "official_scores": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "question_id": "460a904ef089396ac8a2508c17aaffbd",
+      "method": "direct",
+      "prompt_sha256": "ae6ffbe41f00f91b6e7ed5880735132df6eda5f83631feabf0ab8d5ba3ddf1b9",
+      "finish_reason": "stop",
+      "content": "The answer is: 452,695 #### and its corresponding scale is: none",
+      "official_scores": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "question_id": "460a904ef089396ac8a2508c17aaffbd",
+      "method": "stepwise",
+      "prompt_sha256": "7678412d31bf627889b82aa1481c76a2873f38fb6c26de6474506f5fea74a66a",
+      "finish_reason": "stop",
+      "content": "| step | output |\n| 1 | Single span |\n| 2 | 452,695 |\n| 3 | N.A. |\n| 4 | 452,695 |\n| 5 | none |\n\nThe answer is: 452,695 #### and its corresponding scale is: none",
+      "official_scores": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "question_id": "04d7c05c53fb9b8aed0bc89290e0a07e",
+      "method": "stepwise",
+      "prompt_sha256": "30c347ebad4cef5f2044e79ee516dc520915ba499461efb5b38a06eb8d1d847a",
+      "finish_reason": "stop",
+      "content": "| step | output |\n| 1 | Count |\n| 2 | 39,005#36,709#35,705 |\n| 3 | N.A. |\n| 4 | 3 |\n| 5 | none |\n\nThe answer is: 3 #### and its corresponding scale is: none",
+      "official_scores": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "question_id": "04d7c05c53fb9b8aed0bc89290e0a07e",
+      "method": "direct",
+      "prompt_sha256": "10455067b349956d8fbffc076337ae949d0371698c0bc2eff7d7ad4b91351aae",
+      "finish_reason": "stop",
+      "content": "The answer is: 3 #### and its corresponding scale is: none",
+      "official_scores": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "question_id": "731196d5c5d8f9d1efbe93f75ecec372",
+      "method": "direct",
+      "prompt_sha256": "5ac1b2c1687518d0a6221095856d657945417fb9d01af2fedf1e0554ca4ed8e3",
+      "finish_reason": "stop",
+      "content": "The answer is: 120,259 #### and its corresponding scale is: thousand",
+      "official_scores": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "question_id": "731196d5c5d8f9d1efbe93f75ecec372",
+      "method": "stepwise",
+      "prompt_sha256": "39b84f5fe83d405f8e349ec61b7cd32cfd437d7ea078c5f0db44ad097f81576d",
+      "finish_reason": "stop",
+      "content": "| step | output |\n| --- | --- |\n| 1 | Arithmetic |\n| 2 | 150,416 # 90,102 |\n| 3 | (150,416 + 90,102) / 2 |\n| 4 | 120,259 |\n| 5 | thousand |\n\nThe answer is: 120,259 #### and its corresponding scale is: thousand",
+      "official_scores": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "question_id": "af0b57468a1b20ae995bfc011fb17f7c",
+      "method": "stepwise",
+      "prompt_sha256": "41b6f4e0f259cd4831b8cf829fb2818407a552da88ca97f404157e2a04adaa1c",
+      "finish_reason": "stop",
+      "content": "| step | output |\n| 1 | Single span |\n| 2 | £41.5 million |\n| 3 | N.A. |\n| 4 | £41.5 million |\n| 5 | million |\n\nThe answer is: £41.5 million #### and its corresponding scale is: million",
+      "official_scores": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "question_id": "af0b57468a1b20ae995bfc011fb17f7c",
+      "method": "direct",
+      "prompt_sha256": "9413f711652245f622beaeddcab39d30a66c6dd0053cdd27a4a34d37dd4c9466",
+      "finish_reason": "stop",
+      "content": "The answer is: 41.5 #### and its corresponding scale is: million",
+      "official_scores": [
+        1.0,
+        1.0,
+        0.0
+      ]
+    },
+    {
+      "question_id": "607f7ec3a2832d3560d71da9560aaa45",
+      "method": "direct",
+      "prompt_sha256": "4237645efb365ecbb7f87ce3fe8ec5497d468ce9ea448b807b1370e68cb20c47",
+      "finish_reason": "stop",
+      "content": "The answer is: -19.2% #### and its corresponding scale is: percent",
+      "official_scores": [
+        0.0,
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "question_id": "607f7ec3a2832d3560d71da9560aaa45",
+      "method": "stepwise",
+      "prompt_sha256": "589344887c40f682fdc689588d58058cafc68045c3f327926f5b8768de6f5002",
+      "finish_reason": "stop",
+      "content": "| step | output |\n| 1 | Arithmetic |\n| 2 | $3.50# $4.33 |\n| 3 | (3.50 - 4.33) / 4.33 * 100 |\n| 4 | -19.17 |\n| 5 | percent |\n\nThe answer is: -19.17 #### and its corresponding scale is: percent",
+      "official_scores": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "question_id": "65ff1f1571cd66671954729f8cdbb770",
+      "method": "stepwise",
+      "prompt_sha256": "5775f89507432e05adf202bba8a0a6100d0d015c7742667232ce08b5673404c7",
+      "finish_reason": "stop",
+      "content": "| step | output |\n| 1 | Multiple spans |\n| 2 | $65.8# $62.8 |\n| 3 | N.A. |\n| 4 | $65.8# $62.8 |\n| 5 | million |\n\nThe answer is: $65.8# $62.8 #### and its corresponding scale is: million",
+      "official_scores": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "question_id": "65ff1f1571cd66671954729f8cdbb770",
+      "method": "direct",
+      "prompt_sha256": "ae6f7209419d23036191234873015936bd52c074979e00fec7621bd668de1306",
+      "finish_reason": "stop",
+      "content": "The answer is: $65.8 # $62.8 #### and its corresponding scale is: million",
+      "official_scores": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "question_id": "404aa226ba8c58fa1d7d3d625708aaa1",
+      "method": "direct",
+      "prompt_sha256": "df6b9ef17c39beec7624d61b4a259735114e3661c171e1fb2c4fc7dc739a10a6",
+      "finish_reason": "stop",
+      "content": "The answer is: 6.14 #### and its corresponding scale is: percent",
+      "official_scores": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "question_id": "404aa226ba8c58fa1d7d3d625708aaa1",
+      "method": "stepwise",
+      "prompt_sha256": "e6546ad1673b147624e7c9ea3614e2f6ef786b9fc4fb316b4f7c4d0bd558fc67",
+      "finish_reason": "stop",
+      "content": "| step | output |\n| 1 | Arithmetic |\n| 2 | 4,785.7 # 5,087.6 |\n| 3 | 4785.7 - 5087.6 |\n| 4 | -301.9 |\n| 5 | none |\n\nThe answer is: -301.9 #### and its corresponding scale is: none",
+      "official_scores": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "question_id": "7130d53318fa3977ec3d448f54829163",
+      "method": "stepwise",
+      "prompt_sha256": "ebaff2eb1b0249b6bfc250074da2eeca556e8353d50847e13359fb922eee814f",
+      "finish_reason": "stop",
+      "content": "| step | output |\n| 1 | Count |\n| 2 | First Quarter: $5.99 # Second Quarter: $4.79 # Third Quarter: $2.66 # Fourth Quarter: $1.88 |\n| 3 | N.A. |\n| 4 | 1 |\n| 5 | none |\n\nThe answer is: 1 #### and its corresponding scale is: none",
+      "official_scores": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "question_id": "7130d53318fa3977ec3d448f54829163",
+      "method": "direct",
+      "prompt_sha256": "b37bae78c134d8a77ef8fd01b5d25be696d83fcca317b6a7fe491d9c3742a86e",
+      "finish_reason": "stop",
+      "content": "The answer is: 1 #### and its corresponding scale is: none",
+      "official_scores": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    }
+  ]
+}

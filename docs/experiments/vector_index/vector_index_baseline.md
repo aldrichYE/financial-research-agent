@@ -15,10 +15,9 @@
 代码入口：
 
 ```bash
-scripts/build_faiss_index.py
 scripts/retrieval/build_faiss_index.py
 scripts/retrieval/build_faiss_indexes_from_embeddings.py
-scripts/search_faiss.py
+scripts/retrieval/search_faiss.py
 src/financial_report_rag/retrieval/embeddings.py
 src/financial_report_rag/retrieval/vector_store.py
 ```
@@ -36,7 +35,7 @@ src/financial_report_rag/retrieval/vector_store.py
 ```bash
 cd <LOCAL_HOME>/Documents/Recommendation/project/ProjectSet/financial_research_assistant
 
-.venv-brew/bin/python scripts/build_faiss_index.py \
+.venv-brew/bin/python scripts/retrieval/build_faiss_index.py \
   --chunks data/processed/chunks/chunks_deepdoc_sample.jsonl \
   --output-dir data/processed/indexes/bge_large_zh_v15_sample \
   --model models/bge-large-zh-v1.5 \
@@ -91,7 +90,7 @@ IVF 和 HNSW 的 Top3 与 Flat 一致，说明三类索引在 sample 上均可�
 验证命令：
 
 ```bash
-.venv-brew/bin/python scripts/search_faiss.py \
+.venv-brew/bin/python scripts/retrieval/search_faiss.py \
   --index-dir data/processed/indexes/bge_large_zh_v15_sample \
   --index-type flat \
   --query "比亚迪海外销量为什么保持高增长？" \
@@ -169,7 +168,7 @@ docs/experiments/vector_index/faiss_index_comparison.details.json
 服务器上如果使用 GPU 或 Linux 环境，可以尝试：
 
 ```bash
-python scripts/build_faiss_index.py \
+python scripts/retrieval/build_faiss_index.py \
   --chunks data/processed/chunks/chunks_deepdoc_sample.jsonl \
   --output-dir data/processed/indexes/bge_large_zh_v15_sample \
   --model models/bge-large-zh-v1.5 \

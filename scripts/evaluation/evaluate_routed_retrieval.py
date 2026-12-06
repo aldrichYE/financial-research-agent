@@ -7,6 +7,7 @@ import argparse
 import json
 import re
 import sys
+import tempfile
 import time
 from dataclasses import asdict
 from datetime import datetime
@@ -41,7 +42,7 @@ from financial_report_rag.retrieval.compare_rewriter import (  # noqa: E402
     compare_rewrite_queries,
     load_compare_rewrites,
 )
-from financial_report_rag.retrieval.embeddings import EmbeddingConfig, FlagEmbeddingModel  # noqa: E402
+from financial_report_rag.retrieval.embeddings import EmbeddingConfig, FlagEmbeddingModel, embedding_config_from_manifest  # noqa: E402
 from financial_report_rag.retrieval.hybrid_retriever import HybridSearchResult, fuse_results, result_key  # noqa: E402
 from financial_report_rag.retrieval.parent_document import (  # noqa: E402
     ParentDocumentStore,
@@ -79,7 +80,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ks", nargs="+", type=int, default=[5, 8])
     parser.add_argument("--match-level", choices=["doc", "page"], default="page")
     parser.add_argument("--embedding-model", default="models/bge-large-zh-v1.5")
-    parser.add_argument("--embedding-backend", choices=["sentence-transformers", "flagembedding"], default="sentence-transformers")
+    parser.add_argument("--embedding-backend", choices=["sentence-transformers", "flagembedding", "ollama"], default="sentence-transformers")
     parser.add_argument("--embedding-batch-size", type=int, default=16)
     parser.add_argument("--max-length", type=int, default=512)
     parser.add_argument("--no-normalize", action="store_true")
@@ -119,8 +120,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--summary-subtopic-guarantee-per-query", type=int, default=1, help="summary 每个子主题优先保障的候选数。")
     parser.add_argument("--summary-subtopic-per-query-keep", type=int, default=2, help="summary 每个子主题最多参与合并的候选数。")
     parser.add_argument("--summary-subtopic-per-source", type=int, default=1, help="summary 每个子主题内部每个来源最多保留的候选数。")
-    parser.add_argument("--output", default="docs/experiments/rerank/06_routed_retrieval/report.md")
-    parser.add_argument("--details-output", default="docs/experiments/rerank/06_routed_retrieval/details.json")
+    parser.add_argument("--output", help="指定新的报告路径。省略时写入本次独立运行目录。")
+    parser.add_argument("--details-output", help="指定新的逐题 JSON 路径。省略时写入本次独立运行目录。")
     parser.add_argument("--badcase-limit", type=int, default=20)
     return parser.parse_args()
 
@@ -131,6 +132,29 @@ def resolve_path(path_text: str) -> Path:
     if path.is_absolute():
         return path
     return ROOT / path
+
+
+def resolve_output_paths(args: argparse.Namespace) -> tuple[Path, Path]:
+    output = resolve_path(args.output) if args.output is not None else None
+    details = resolve_path(args.details_output) if args.details_output is not None else None
+    for path in (output, details):
+        if path is not None and (path.exists() or path.is_symlink()):
+            raise FileExistsError(path)
+    if output is not None and details is not None:
+        if output.resolve() == details.resolve():
+            raise ValueError("报告和逐题结果必须使用不同的输出路径。")
+        return output, details
+
+    runs = ROOT / "work" / "routed_retrieval"
+    runs.mkdir(parents=True, exist_ok=True)
+    run = Path(tempfile.mkdtemp(prefix=datetime.now().strftime("%Y%m%dT%H%M%S-"), dir=runs))
+    return output or run / "report.md", details or run / "details.json"
+
+
+def write_new_output(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(content)
 
 
 def display_path(path: Path) -> str:
@@ -165,14 +189,11 @@ def load_vector_resources(args: argparse.Namespace, index_dir: Path):
     """加载 embedding、FAISS 和 chunk 元数据。"""
     manifest = eval_base.load_manifest(index_dir)
     metadata = load_chunk_metadata(index_dir / "chunks_meta.jsonl")
-    config = EmbeddingConfig(
-        model_name=manifest.get("model", args.embedding_model),
-        backend=manifest.get("backend", args.embedding_backend),
-        batch_size=args.embedding_batch_size,
-        max_length=manifest.get("max_length", args.max_length),
-        normalize=manifest.get("normalize", not args.no_normalize),
-        use_fp16=manifest.get("use_fp16", args.use_fp16),
-    )
+    config = embedding_config_from_manifest(manifest, EmbeddingConfig(
+        model_name=args.embedding_model, backend=args.embedding_backend,
+        batch_size=args.embedding_batch_size, max_length=args.max_length,
+        normalize=not args.no_normalize, use_fp16=args.use_fp16,
+    ))
     embedder = FlagEmbeddingModel(config)
     index = load_faiss_index(index_dir / f"faiss_{args.index_type}.index")
     return embedder, index, metadata, manifest
@@ -983,8 +1004,7 @@ def write_details(
             }
         },
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_new_output(path, json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 def result_to_dict(result: SearchLikeResult) -> dict:
@@ -1158,8 +1178,12 @@ def main() -> None:
     args.ks = sorted(set(args.ks))
     eval_path = resolve_path(args.eval)
     index_dir = resolve_path(args.index_dir)
-    output_path = resolve_path(args.output)
-    details_path = resolve_path(args.details_output)
+    try:
+        output_path, details_path = resolve_output_paths(args)
+    except FileExistsError as exc:
+        raise SystemExit(f"输出路径已存在，请指定新路径：{exc.filename or exc}") from exc
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     bm25_path = resolve_path(args.bm25_path) if args.bm25_path else index_dir / "bm25.pkl"
     compare_rewrite_path = resolve_path(args.compare_rewrite_file) if args.compare_rewrite_file else None
     config = routed_config_from_args(args)
@@ -1236,11 +1260,13 @@ def main() -> None:
     report = render_report(args, config, eval_path, index_dir, samples, total_rows, skipped, elapsed_seconds, all_scores)
 
     print(report)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(report, encoding="utf-8")
-    write_details(details_path, all_scores, routed_results, strategy_by_id, rewrite_by_id)
-    print(f"wrote: {display_path(output_path)}")
-    print(f"wrote: {display_path(details_path)}")
+    try:
+        write_new_output(output_path, report)
+        print(f"wrote: {display_path(output_path)}")
+        write_details(details_path, all_scores, routed_results, strategy_by_id, rewrite_by_id)
+        print(f"wrote: {display_path(details_path)}")
+    except FileExistsError as exc:
+        raise SystemExit(f"输出路径已存在，请指定新路径：{exc.filename or exc}") from exc
 
 
 if __name__ == "__main__":

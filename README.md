@@ -1,16 +1,224 @@
-# 金融研报 RAG 问答系统
+# 汽车财报 RAG 问答
 
-本项目面向金融研报和政策 PDF 问答场景，针对多栏排版、表格连续、页码证据定位和跨文档汇总等问题，设计并实现了一套可评测、可演示的 RAG 系统。
+面向比亚迪、上汽集团和长安汽车年报的查数、比较、原文解释与确定性计算。当前正式流程使用 **BM25 结构化表格／正文双通道 + DeepSeek API**，也可选用百炼云端 Embedding 和本机 FAISS。两条路径均无需运行本地 Embedding、重排模型或 Ollama。生成结果经 N1a 原文逐字锚定和物理页引用核验，计算由 Python `Decimal` 执行。
 
-当前正式路线：
+## MacBook Air 本地启动
 
-```text
-PDF 解析 -> 表格保护切块 -> FAISS Dense 索引 + BM25 索引
-        -> 按问题类型路由召回 -> Cross-Encoder rerank
-        -> 父文档扩展 -> 证据约束生成 -> 规则评测 + LLM Judge
+**1. 安装依赖，配置生成凭据。** 在项目根目录运行。只检索时可跳过 `.env`。
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 ```
 
-## 当前结果
+如需生成，在本机忽略的 `.env` 中设置：
+
+```dotenv
+DEEPSEEK_API_KEY='替换为你的密钥'
+DEEPSEEK_MODEL=deepseek-chat
+```
+
+```bash
+set -a
+source .env
+set +a
+```
+
+**2. 选用现有索引或一键建库。** 已有 v3 时可直接进入第 3 步。为新 PDF 建库时，将可选中文字的年报放到 `data/raw/my_reports/`，为本次构建指定新目录。
+
+```bash
+python scripts/retrieval/build_bm25_corpus.py \
+  --pdf-dir data/raw/my_reports --output-dir data/processed/bm25_my_reports/index
+export FINANCIAL_RAG_INDEX_DIR="$PWD/data/processed/bm25_my_reports/index"
+```
+
+索引按 `FINANCIAL_RAG_INDEX_DIR`、已完成的百炼混合索引、v3 纯 BM25、最近完成的纯 BM25、旧索引的顺序发现。Git 工作树也会查主检出的数据目录。CLI `--index-dir` 和页面侧栏可覆盖默认选择。
+
+**3. 打开页面或运行 CLI。** 页面默认只检索，可点击事实、计算、对比、原因解释和越期示例。查看证据后取消“只检索证据”即可调用 DeepSeek。
+
+```bash
+streamlit run demo/app.py
+```
+
+```bash
+python scripts/generation/generate_answers.py --dry-run --retrieval-mode bm25 \
+  --query '比亚迪2023年营收有多少？请按年报数字报到元。' \
+  --output /tmp/financial-answer.jsonl
+```
+
+移除 `--dry-run` 即可生成回答。示例使用比亚迪、上汽和长安 2023–2025 年报，索引需要包含这些原件。任一公司或年份超出当前索引时，回答会说明证据缺口。
+
+## 可选的百炼云端向量检索
+
+在运行命令的检出根目录编辑本机忽略的 `.env`，保留生成用的 `DEEPSEEK_API_KEY`，并加上：
+
+```dotenv
+DASHSCOPE_API_KEY='替换为对应地域的百炼密钥'
+# 默认是北京公共地址；使用其他地域或业务空间专属域名时填写：
+# DASHSCOPE_EMBEDDING_BASE_URL=https://你的WorkspaceId.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1
+```
+
+显式 `--base-url` 优先于 `DASHSCOPE_EMBEDDING_BASE_URL` 和 `DASHSCOPE_BASE_URL`。建库后由索引锁定端点、模型和维度。换地域或工作空间时用匹配的密钥和新目录建库。默认模型为 `text-embedding-v4`、1024 维，每批最多 10 条，每条最多 8,192 tokens。客户端用字符数和 UTF-8 字节数保守截断，记录每次截断。[百炼 OpenAI 兼容 Embedding 文档](https://www.alibabacloud.com/help/en/model-studio/embedding-interfaces-compatible-with-openai)
+
+```bash
+set -a
+source .env
+set +a
+
+BM25_INDEX="$PWD/data/processed/bm25_auto_2023_2025_stage5a_v3/index"
+HYBRID_INDEX="$PWD/data/processed/hybrid_auto_2023_2025_v3_bailian_v4_1024/index"
+
+python scripts/retrieval/build_cloud_vector_index.py \
+  --source-index "$BM25_INDEX" --output-dir "$HYBRID_INDEX" --resume
+```
+
+同一命令可启动构建或续跑匹配的未完成构建。每个成功批次提交到 `.embedding_cache/`，已提交向量直接复用。完整索引不能被覆写。`build_report.json` 记录本次运行的请求尝试、输入 Token、缓存、截断和失败项。
+
+```bash
+FINANCIAL_RAG_INDEX_DIR="$HYBRID_INDEX" streamlit run demo/app.py
+
+python scripts/generation/generate_answers.py --index-dir "$HYBRID_INDEX" \
+  --retrieval-mode hybrid --dry-run --query '上汽2025年末总资产是多少？' \
+  --output /tmp/financial-hybrid.jsonl
+```
+
+- `bm25` 只查关键词，无云端请求。CLI 默认使用此模式。
+- `dense` 只查向量，`hybrid` 融合向量与 BM25。云端服务失败时两者均报错。
+- `auto` 先尝试混合检索，服务失败后在 UI 与 Trace 明示 `bm25_fallback` 及原因。混合索引的页面默认用此模式。
+- `--dry-run` 跳过 DeepSeek 生成。云端模式仍会编码查询；BM25 dry-run 可完全离线。
+- 真实对照使用同一题集分别运行 `--index-dir "$BM25_INDEX" --retrieval-mode bm25` 和 `--index-dir "$HYBRID_INDEX" --retrieval-mode hybrid`，检查报告中的实际模式和 Top5／最终证据命中。
+
+## 受管知识库与版本快照
+
+既有索引可直接查询。需要添加报告、更正重述或停用文档时，在新目录初始化受管 KB。以下命令将现有混合索引的向量直接导入本机 Qdrant 并复制原 PDF，初始化无 Embedding 请求。
+
+```bash
+KB="$PWD/work/kb_auto"
+INDEX="$PWD/data/processed/hybrid_auto_2023_2025_v3_bailian_v4_1024/index"
+python scripts/retrieval/manage_kb.py --kb-root "$KB" init --from-index "$INDEX" --vector-backend qdrant
+python scripts/retrieval/manage_kb.py --kb-root "$KB" status --json
+FINANCIAL_RAG_INDEX_DIR="$KB" streamlit run demo/app.py
+```
+
+知识库管理标签页可登记新报告或更正版、停用、恢复失败任务和回滚。问答侧栏显示钉死的版本与向量后端，也可选历史快照。当前版本由 `current.json` 原子切换，问答及 Agent 补检沿用开始时的快照。每轮基准评测使用同一版本。
+
+```bash
+python scripts/retrieval/manage_kb.py --kb-root "$KB" add new-report.pdf --filing-date 2026-04-01
+python scripts/retrieval/manage_kb.py --kb-root "$KB" correct restated-report.pdf   --supersedes-doc-id "$DOC_ID" --filing-date 2026-08-15 --report-version restated
+python scripts/retrieval/manage_kb.py --kb-root "$KB" deprecate "$DOC_ID" --reason '发行人公告撤回'
+python scripts/retrieval/manage_kb.py --kb-root "$KB" resume "$JOB_ID"
+python scripts/retrieval/manage_kb.py --kb-root "$KB" versions
+python scripts/retrieval/manage_kb.py --kb-root "$KB" rollback "$KB_VERSION"
+python scripts/generation/generate_answers.py --index-dir "$KB" --kb-version "$KB_VERSION"   --as-of-date 2025-05-01 --retrieval-mode bm25 --dry-run   --query '比亚迪2024年末总资产是多少？' --output /tmp/kb-answer.jsonl
+python scripts/evaluation/run_benchmark.py --index-dir "$KB" --kb-version "$KB_VERSION" --dry-run
+```
+
+`--kb-version` 选择整个历史知识库版本，`--as-of-date` 在该版本中按披露日筛选财报。导入时沿用原索引登记的披露日期。若旧索引未登记披露日，指定截止时点时会保守排除这些文档。重复上传活跃 PDF 返回 `noop_duplicate`，停用将文档从新快照的检索、父子证据及引用清单中移除，历史快照与受管原件保留供回溯。
+
+- `bm25` 支持纯离线入库与查询。`faiss` 或本机 `qdrant` 可使用已登记云端向量。Qdrant 本机模式存储于快照的 `qdrant/`，无需 Docker 或守护进程。每个本机读句柄使用私有的磁盘副本以适配嵌入式客户端的独占锁。
+- 远端 Qdrant 通过 `init --vector-backend qdrant --qdrant-url https://your-qdrant.example` 配置，密钥从 `QDRANT_API_KEY` 读取，版本使用独立集合。应为应用分配独立的受管库目录与访问凭据。
+- 空向量库可用 `--embedding deterministic` 运行零付费验收。该模式使用词项哈希。百炼索引新增或更正时，仅向量化缓存未命中的输入。若从纯 BM25 索引启用向量，请显式选择 `--embedding cloud` 或 `--embedding deterministic`。
+
+## 历史时点与反馈回归
+
+页面侧栏的「截止时点」只使用当日或此前已经登记披露的有效报告。选择截止日时，缺少可核验披露日的报告会被排除。版本登记表按索引中的 `doc_id` 填写，可用 `documents` 包装。单个条目可填写 `report_version`、`version_rank`、`filing_date`、`status`、`supersedes_doc_id` 和 `restatement_note`。省略截止日及额外登记表时，既有无版本元数据的索引沿用原检索行为。
+
+```bash
+python scripts/generation/generate_answers.py --dry-run --retrieval-mode bm25 \
+  --query '上汽2024年末总资产是多少？' --as-of-date 2025-05-01 \
+  --version-registry report_versions.json --output /tmp/historical.jsonl \
+  --trace-output /tmp/historical-traces.jsonl
+```
+
+在答复下提交反馈会将评价与当前 Run ID 绑定。命令行可调用 `scripts/evaluation/manage_feedback.py --help`，依次使用 `submit`、`triage`、`mark-fixed`、`promote` 和 `verify`。日志和独立回归题默认保存在 `work/feedback/`。`promote --case-json` 接受与冻结题集相同的证据和预期字段。`verify --mode replay --verification-trace <文件> --verification-run-id <ID>` 可验证修复后已落盘的 Trace，`--mode dry-run` 只复测 BM25 证据，`--mode live` 会调用已配置的模型。
+
+## 十阶段 Trace 与受控补检
+
+正式 UI、生成 CLI 和评测 CLI 共用十阶段问答链路。UI 可下载 Trace，生成 CLI 用 `--trace-output` 新建 JSONL；评测目录会保存带确定性评分的 `traces.jsonl`。离线重放可选 `truncation`、`answer --dry-run` 或 `judge --eval <题集>`，直接使用 Trace 中已保存的证据。
+
+混合索引页面默认开启受控补检，CLI 默认关闭。用 `--agent-mode auto --max-agent-steps 2` 可启用。每一步至多检索两条去重查询，沿用原公司、口径和财报版本范围。越期、库外拒答、已确认空白子行及数学拒算会保留首轮结果。新证据仍经过原有引文和计算核验。Trace 顶层的 `agent_loop` 记录各轮与总用量，评测报告分列额外调用。
+
+## FastAPI、SSE 与多轮会话
+
+Streamlit 默认本机直调。在「多轮会话」展开栏新建会话后，可以续问「那 2023 年呢？」或「母公司口径呢？」。页面会展示原始追问和用于检索的独立查询。SQLite 持久化用户问题、回答、引用与版本记录；生成仍从当次钉死的快照检索原文，通过引用与数值核验。
+
+```bash
+python scripts/service/run_api.py --host 127.0.0.1 --port 8000 \
+  --index-dir "$KB" --session-db work/service/sessions.sqlite --feedback-dir work/feedback
+curl -fsS http://127.0.0.1:8000/readyz
+curl -fsS -X POST http://127.0.0.1:8000/v1/sessions \
+  -H 'Content-Type: application/json' -d '{"title":"财报对照"}'
+```
+
+把返回的 `session_id` 填进后续请求。设置 `dry_run:true` 与 `retrieval_mode:"bm25"` 即可离线检查。选用「FastAPI 服务」时，Streamlit 从 API 读取会话与受管 KB 状态，问答走同一 HTTP 接口。地址可通过 `FINANCIAL_RAG_API_URL` 预填。
+
+```bash
+curl -N -X POST http://127.0.0.1:8000/v1/qa/stream \
+  -H 'Content-Type: application/json' \
+  -d '{"question":"比亚迪2024年营业收入是多少？","retrieval_mode":"bm25","dry_run":true}'
+
+curl -fsS -X POST http://127.0.0.1:8000/v1/kb/documents \
+  -F 'file=@new-report.pdf' -F 'filing_date=2026-04-01'
+curl -fsS "http://127.0.0.1:8000/v1/kb/jobs/$JOB_ID"
+```
+
+- `/v1/qa` 同步返回结果。`/v1/qa/stream` 先发送阶段事件，核验后发送 `delta`，最后发送与同步契约一致的 `final` 和 `done`。Dry-run 和拒答可直接发送最终状态。可用 `X-Request-ID` 与结果中的 `run_id` 对照跟踪。
+- 上传 PDF 后即返回 HTTP 202 及 `job_id`。发布前读请求继续使用旧快照。失败任务可用 `POST /v1/kb/jobs/{job_id}/resume` 恢复。更正上传填写 `operation=correct`、`supersedes_doc_id`、`filing_date`、`report_version`。
+- 默认监听回环。本机配置 `FINANCIAL_RAG_API_TOKEN` 后，所有 `/v1/*` 请求携带 `Authorization: Bearer <token>`。绑定非回环地址必须设置 Token；携带 Token 的远端 UI 请求使用 HTTPS。`--rate-limit-per-minute` 配置滑动窗口，超限返回 429 和 `Retry-After`。
+- API 以单进程托管 KB 写队列，使用 SQLite 会话库。持有同一服务 Token 的客户端共享该服务的会话与管理权限。
+
+## v3.0 运行治理与发布
+
+问答继续走同一套财报原文检索、N1a 与 Decimal 核验。API、Streamlit 本机直调和生成 CLI 会把运行指标写入 SQLite WAL，地址由 `FINANCIAL_RAG_OPS_DB` 或 `--ops-db` 指定，默认 `work/governance/ops.sqlite`。Streamlit「运行治理」页可查看分位延迟、窗口告警、版本对比、待审样本和灰度状态。远端页面通过鉴权后的 `/v1/ops/*` 访问同一账本。
+
+```bash
+export FINANCIAL_RAG_OPS_DB="$PWD/work/governance/ops.sqlite"
+python scripts/governance/manage_ops.py --kb-root "$KB" summary --json
+python scripts/governance/manage_ops.py --kb-root "$KB" alerts --window-hours 6 --json
+python scripts/governance/manage_ops.py --kb-root "$KB" sample --export --json
+```
+
+`FINANCIAL_RAG_OPS_RATE_CARD` 接受 JSON 对象，键为 `embedding_tokens`、`rerank_tokens`、`llm_prompt_tokens`、`llm_completion_tokens`，值为每百万 Token 的人民币单价。成本标记 `estimated_rate_card`，缺单价或供应商计量会标记估算不完整。告警阈值通过 `FINANCIAL_RAG_SLO_THRESHOLDS` 配置，例如 `{"min_samples":20,"max_error_rate":0.02,"max_p95_latency_ms":10000}`。低于最小样本量处于观察期。负反馈率按已评级的运行计算。采样优先选负反馈、运行异常及边界案例；导出的 `sample_pool.jsonl` 可按 Feedback ID 继续分诊、确认与晋升回归集。
+
+```bash
+python scripts/retrieval/manage_kb.py --kb-root "$KB" add new-report.pdf --candidate-only --json
+python scripts/governance/manage_ops.py --kb-root "$KB" gate "$CANDIDATE" --json
+python scripts/governance/manage_ops.py --kb-root "$KB" rollout-start "$CANDIDATE" \
+  --gate-id "$GATE_ID" --canary-percent 50 --json
+python scripts/governance/manage_ops.py --kb-root "$KB" rollout-evaluate --auto-rollback --json
+python scripts/governance/manage_ops.py --kb-root "$KB" rollout-promote --reason '离线门禁和灰度 SLO 已通过' --json
+# 需要人工回退时，从活跃灰度回到现行稳定快照
+python scripts/governance/manage_ops.py --kb-root "$KB" rollout-rollback --reason '发现线上异常' --json
+```
+
+- `--candidate-only` 将完整快照登记为候选，保留稳定指针。默认门禁用冻结 24+8 题执行 BM25 dry-run，支持 CLI 重复传 `--eval` 或在服务端用 `FINANCIAL_RAG_OPS_EVAL_FILES` 配置本地回归集。签名门禁单绑定基线、候选及清单哈希。
+- 活跃灰度中按会话粘性分流，显式 `kb_version` 优先；无会话时使用请求 ID。回滚停止灰度，晋升原子更新正式指针。发生版本切换的后续追问只继承当前版本的历史槽位。晋升要求当次灰度的真实运行样本达到 SLO，dry-run 单列记账。
+- 自动回滚由 `rollout-evaluate --auto-rollback` 或同名受鉴权 API 评估触发。HTTP 治理端点需要配置 `FINANCIAL_RAG_API_TOKEN`，并沿用现有服务限流和请求 ID。
+
+## 冻结评测
+
+以下命令使用同一套正式问答服务和确定性评分。每轮将原始预测、评分 JSON 与 Markdown 报告写入新时间戳目录 `work/eval_runs/`。去掉 `--dry-run` 会调用 DeepSeek，`--max-requests` 可限制请求数。由于两套金标的来源页绑定到指定原件，复测须使用收录这 9 份年报的 v3 索引。
+
+```bash
+INDEX="${FINANCIAL_RAG_INDEX_DIR:-data/processed/bm25_auto_2023_2025_stage5a_v3/index}"
+python scripts/evaluation/run_benchmark.py --index-dir "$INDEX" --dry-run
+python scripts/evaluation/run_benchmark.py --index-dir "$INDEX" \
+  --eval data/eval/auto_financial_holdout_v1.jsonl --dry-run
+```
+
+| 题集与版本 | 最终送模证据命中 | 真实严格通过 |
+|---|---:|---:|
+| 24 题冻结主基准，Stage-4 v2 | 10/21 | 11/24 |
+| 24 题冻结主基准，Stage-5A v3 | 21/21 | 20/24 |
+| 24 题冻结主基准，Stage-6 v3 | 21/21 | 23/24 |
+| 8 题独立未见集，Stage-6 v3 | 5/7 | 5/8 |
+
+最终证据命中按冻结集登记的物理页和原文判定。独立集第 H01 题引用了同份年报的合并利润表，并给出正确金额。该页未登记为金标证据，表中保留预先冻结的原始分数。
+
+## 历史基线结果
+
+以下指标来自既有 routed_v17 的 120 题评测。Docling 和日常入口的 20 题验证见后文对应报告。
 
 数据与评测集：
 
@@ -65,44 +273,90 @@ scripts/                  数据处理、索引构建、检索评测、生成评
 src/financial_report_rag/  可复用核心代码
 ```
 
-## 环境准备
+## 历史实验与可选索引命令
 
-建议使用当前项目的 Homebrew Python 虚拟环境：
-
-```bash
-cd /path/to/financial_research_assistant
-source .venv-brew/bin/activate
-pip install -r requirements.txt
-```
-
-本地模型默认放在：
-
-```text
-models/bge-large-zh-v1.5
-models/bge-reranker-v2-m3
-```
-
-如果需要调用生成模型，设置 OpenAI-compatible API：
+以下命令用于复现实验和构建可选索引。日常财报问答使用上面的纯 BM25 入口。
+已审核的单页两列键值表，以及经显式来源审读的单层年度比较原生片段生成完整事实；
+年度片段仅覆盖自身原生行，不自动连接下一页，不将片段完整等同于逻辑整表完整。
+不支持的表型或来源关联不完整的表进入
+`ingestion/table_reviews.json`。普通正文继续使用现有切片函数，已有索引可保留并校验复用。
+当前验证配置是本地 `qwen3-embedding:0.6b`、FAISS Flat/IP、jieba，以及显式登记的
+Docling 原 PDF/JSON、来源关联和 tokenizer。Docling 可使用独立 Python 环境，依赖见
+`requirements-docling.txt`。正式源码映射、完整命令、测试与固定 20 题回归见
+[主链集成交付报告](docs/FINANCIAL_RAG_MAINLINE_INTEGRATION_V1_20261116.md)。
 
 ```bash
-export DEEPSEEK_API_KEY="你的 key"
-export OPENAI_BASE_URL="https://api.deepseek.com"
-export OPENAI_MODEL="deepseek-chat"
+python scripts/retrieval/rebuild_full_indexes.py \
+  --table-strategy native_facts \
+  --native-manifest /absolute/path/to/reviewed/native_manifest.json \
+  --native-python /absolute/path/to/docling-environment/bin/python \
+  --chunks /absolute/path/to/accepted/chunks_meta.jsonl \
+  --output-dir /absolute/path/to/a/new/index-directory \
+  --backend ollama --model qwen3-embedding:0.6b \
+  --batch-size 8 --index-types flat --tokenizer jieba
+
+python scripts/retrieval/search_hybrid.py \
+  --index-dir /absolute/path/to/the/built/index-directory \
+  --query '查询原生表格事实' --with-context --context-token-budget 4096
 ```
 
-## 运行 Demo
+建库目标必须是新目录；可加 `--reuse-index` 从身份、文本和向量均核验一致的索引复用。
+新语料若没有已有片段，传 `--chunks ''` 会从登记的 Docling 文本对象构建正文片段。
+表格审核关联不会由解析器自动批准；原生表事实的实际入库前会再次核验来源。
+生成脚本和 Demo 选择带 `evidence_manifest.json` 的索引后，会自动使用原生来源回读。
 
-Demo 支持输入问题、展示路由策略、召回证据、引用来源和最终回答。没有 API Key 时也可以使用 dry-run 模式，只看检索证据和 prompt。
+日常 Demo 可用 `FINANCIAL_RAG_INDEX_DIR` 指定可见的初始索引目录，也可在侧栏明确输入
+其他索引目录。Dense、BM25 和来源登记随同一个目录加载；界面与查询结果显示实际
+索引路径、manifest SHA、模型及片段数量。加载失败直接显示错误，不自动回退旧库。
+默认“仅检索”不调用生成模型；事实题使用正式 `RoutedRetriever`，无需比较题改写文件。
+原比较题与总结题配置保持原入口，其模型和配置资源需要单独具备。
 
 ```bash
-cd /path/to/financial_research_assistant
-source .venv-brew/bin/activate
-streamlit run demo/app.py
+FINANCIAL_RAG_INDEX_DIR=/absolute/path/to/the/built/index-directory \
+  .venv/bin/python -m streamlit run demo/app.py
+
+.venv/bin/python scripts/retrieval/search_hybrid.py \
+  --index-dir /absolute/path/to/the/built/index-directory \
+  --query '比亚迪2024年的研发人员有多少人？' \
+  --vector-weight 0.6 --bm25-weight 0.4 \
+  --with-context --context-token-budget 4096
 ```
 
-更多说明见 [docs/demo.md](docs/demo.md)。
+切回旧库时显式更改侧栏目录或 `--index-dir`；旧索引不被覆盖。新表型支持条件、
+同口径 20 题对照和真实入口验收见
+[年度表证据恢复交付报告](docs/MAINLINE_EVIDENCE_RECOVERY_V2_20261116.md)。
 
-## 常用命令
+### 本地 MinerU 4.x 解析、切片与候选建库
+
+MinerU 4.x 的正文、标题、整页文本和表格统一使用 LangChain 的
+`RecursiveCharacterTextSplitter`。正文优先按段落和中文标点分块，使用 `--overlap`
+控制重叠（默认 100 字符）。表格按完整数据行分块，每块保留表头和单位，数据行不重叠。
+`--chunk-size` 默认 512 字符，表格预算包含表头和单位；超长单行独立成块。
+`--chunks-out` 输出正文和表格，候选建库的 `--mineru-chunks` 仍只追加表格。
+
+从原 PDF 开始时，使用已配置本地模型的 `mineru-kit` 4.x。已有 4.x 产物时，
+用新版入口生成的 `--source-manifest` 重新导入。入口直接从父 PDF 取页，重新导入时核验原 PDF、解析结果及物理页映射。
+
+```bash
+python scripts/data/parse_mineru.py --run-local \
+  --parent-pdf /absolute/path/to/report.pdf --page-range 28-32 \
+  --mineru-kit /absolute/path/to/mineru-kit --mineru-home /absolute/path/to/mineru-home \
+  --doc-id registered_doc_id --out-dir work/mineru4_parse \
+  --chunks-out work/mineru4_parse/chunks.jsonl
+
+python scripts/data/parse_mineru.py --source-manifest work/mineru4_parse/source_manifest.json \
+  --doc-id registered_doc_id --out-dir work/mineru4_cached \
+  --chunks-out work/mineru4_cached/chunks.jsonl
+
+python scripts/retrieval/rebuild_full_indexes.py \
+  --mineru-chunks work/mineru4_parse/chunks.jsonl \
+  --reuse-index /absolute/path/to/verified/v2-index \
+  --output-dir work/mineru_candidate --index-types flat --batch-size 8
+```
+
+仅传 `--middle-json` 可以预览切片。可入库的片段须携带这次本地解析的来源凭证。
+已有 3.x 解析需要用原 PDF 重新生成 4.x 产物后才进入新候选。
+固定题结果及样本范围见 [MinerU 4.2.3 本地验证](docs/MINERU4_LOCAL_20261117.md)。
 
 重建完整 FAISS + BM25 索引：
 
@@ -110,8 +364,8 @@ streamlit run demo/app.py
 python scripts/retrieval/rebuild_full_indexes.py \
   --chunks data/processed/chunks/chunks_boundary.jsonl \
   --output-dir data/processed/indexes/bge_large_zh_v15 \
-  --embedding-model models/bge-large-zh-v1.5 \
-  --embedding-backend sentence-transformers \
+  --model models/bge-large-zh-v1.5 \
+  --backend sentence-transformers \
   --tokenizer jieba
 ```
 

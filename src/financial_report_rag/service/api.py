@@ -1,0 +1,584 @@
+"""FastAPI access to the same financial question answering and KB runtime."""
+import asyncio
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from datetime import date
+import hmac
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import re
+from threading import Lock
+import time
+from typing import Literal
+from uuid import UUID, uuid4
+
+from fastapi import FastAPI, Form, HTTPException, Query, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from ..evaluation.feedback_loop import FeedbackStore
+from ..generation.answer_service import FLASH_BASE_URL, _render_grounded, answer_question, default_deepseek_model
+from ..generation.llm_client import OpenAIChatClient, OpenAIChatConfig
+from ..ingestion.kb_lifecycle import KnowledgeBase, _write
+from ..governance.runtime import OpsRuntime
+from ..governance.rollout import RolloutConflict
+from ..pipeline_trace import _safe_snapshot, current_trace_stages
+from ..retrieval.index_identity import default_index_dir
+from .job_runner import JobRunner, UploadError
+from .query_contextualizer import contextualize_query
+from .retriever_pool import RetrieverPool
+from .session_store import SessionConflict, SessionStore, persist_session_turn
+
+_LOGGER = logging.getLogger(__name__)
+_REQUEST_ID = re.compile(r"[a-zA-Z0-9_.-]{1,80}")
+_MESSAGES = {
+    "unauthorized": "需要有效的 Bearer Token。", "rate_limited": "请求频率超过限制。",
+    "invalid_request": "请求参数无效。", "not_found": "指定资源不存在。",
+    "session_conflict": "会话已更新，请重新获取最新会话后重试。",
+    "invalid_filename": "仅接收文件名安全的 PDF。", "invalid_pdf": "上传内容须为 PDF。",
+    "upload_too_large": "PDF 大小超过限制。", "kb_unavailable": "请为服务配置已初始化的受管知识库。",
+    "index_unavailable": "所选索引或历史快照不可用。", "answer_failed": "本次问答未能完成核验。",
+    "job_conflict": "当前任务状态不允许恢复。", "internal_error": "服务未能完成请求。",
+    "method_not_allowed": "接口不支持该请求方法。",
+    "rollout_conflict": "灰度状态、候选门禁或 SLO 未满足当前操作条件。",
+}
+
+
+class _Input(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class QAInput(_Input):
+    question: str = Field(min_length=1, max_length=4000)
+    session_id: UUID | None = None
+    kb_version: str | None = Field(default=None, max_length=80)
+    as_of_date: date | None = None
+    question_type: Literal["auto", "fact", "compare", "summary"] = "auto"
+    retrieval_mode: Literal["bm25", "auto", "hybrid", "dense"] = "bm25"
+    rerank_mode: Literal["off", "auto", "cloud"] | None = None
+    agent_mode: Literal["off", "auto"] = "off"
+    max_agent_steps: int = Field(default=2, ge=0, le=2)
+    dry_run: bool = False
+
+
+class SessionInput(_Input):
+    title: str = Field(default="新会话", max_length=160)
+
+
+class FeedbackInput(_Input):
+    run_id: UUID
+    rating: Literal["positive", "negative"]
+    category: str = Field(max_length=80)
+    comment: str = Field(default="", max_length=4000)
+
+
+class DeprecateInput(_Input):
+    doc_id: str = Field(min_length=1, max_length=255)
+    reason: str = Field(min_length=1, max_length=1000)
+    candidate_only: bool = False
+
+
+class RollbackInput(_Input):
+    kb_version_id: str = Field(min_length=1, max_length=80)
+
+
+class SampleInput(_Input):
+    window_hours: float = Field(default=24, gt=0, le=8784)
+    limit: int = Field(default=50, ge=1, le=1000)
+    normal_sample_rate: float = Field(default=.1, ge=0, le=1)
+    latency_threshold_ms: float | None = Field(default=None, ge=0)
+
+
+class GateInput(_Input):
+    candidate_version_id: str = Field(min_length=1, max_length=80)
+    baseline_version_id: str | None = Field(default=None, max_length=80)
+    max_regression_count: int = Field(default=0, ge=0)
+    window_hours: float = Field(default=24, gt=0, le=8784)
+
+
+class StartInput(_Input):
+    candidate_version_id: str = Field(min_length=1, max_length=80)
+    canary_percent: int = Field(ge=1, le=100)
+    gate_id: str = Field(min_length=1, max_length=80)
+
+
+class ReviewInput(_Input):
+    auto_rollback: bool = False
+    window_hours: float = Field(default=24, gt=0, le=8784)
+
+
+class ReasonInput(_Input):
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class SlidingWindow:
+    def __init__(self, limit):
+        if limit < 0:
+            raise ValueError("rate limit must be nonnegative")
+        self.limit = limit
+        self.clients = {}
+        self.lock = Lock()
+        self.next_cleanup = 0
+
+    def retry_after(self, key):
+        if not self.limit:
+            return None
+        with self.lock:
+            now = time.monotonic()
+            start = now - 60
+            if now >= self.next_cleanup:
+                self.clients = {key: calls for key, calls in self.clients.items() if calls[-1] > start}
+                self.next_cleanup = now + 60
+            calls = self.clients.setdefault(key, deque())
+            while calls and calls[0] <= start:
+                calls.popleft()
+            if len(calls) >= self.limit:
+                return max(1, math.ceil(calls[0] + 60 - now))
+            calls.append(now)
+            return None
+
+
+def _error_body(request_id, code):
+    return {"error_code": code, "message": _MESSAGES[code], "request_id": request_id}
+
+
+def _reject(status, code):
+    raise HTTPException(status, code)
+
+
+class _UploadLimit:
+    """Bound the multipart body before the framework spools uploaded files."""
+    def __init__(self, app, *, max_bytes):
+        self.app = app
+        self.max_bytes = max_bytes + 64 * 1024
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["path"] != "/v1/kb/documents":
+            await self.app(scope, receive, send)
+            return
+        consumed = 0
+
+        async def bounded_receive():
+            nonlocal consumed
+            message = await receive()
+            consumed += len(message.get("body", b""))
+            if consumed > self.max_bytes:
+                _reject(413, "upload_too_large")
+            return message
+
+        await self.app(scope, bounded_receive, send)
+
+
+def _open_client():
+    return OpenAIChatClient(OpenAIChatConfig(api_key=os.getenv("DEEPSEEK_API_KEY", ""),
+                                            base_url=FLASH_BASE_URL, model=default_deepseek_model(),
+                                            temperature=0.0, max_retries=0))
+
+
+def _event(event, payload):
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False, allow_nan=False)}\n\n"
+
+
+def _projection(result, execution, request_id, rewrite, session_id):
+    trace = result["pipeline_trace"]
+    stages = current_trace_stages(trace)
+    receipt = execution["record"] if execution else {}
+    retrieval = stages["retrieval"]["output"]
+    status = result["status"]
+    unavailable = status == "error"
+    signed = _render_grounded({**result, "missing": []}) if status in {"answered", "partial"} else ""
+    if unavailable:
+        display, gaps = _MESSAGES["answer_failed"], []
+    elif status == "partial":
+        gaps = ["已核验资料只覆盖问题的一部分。"]
+        display = signed + "\n\n" + gaps[0]
+    elif status == "not_found" and (receipt.get("coverage") or {}).get("allow_context") is not False:
+        display, gaps = "所选报告中未找到可核验的答案。", []
+    else:
+        display, gaps = signed or result["answer"], []
+    return _safe_snapshot({
+        "request_id": request_id, "run_id": result["run_id"], "session_id": session_id,
+        "kb_version_id": result.get("kb_version_id"), "vector_backend": result.get("vector_backend"),
+        "rollout_bucket": result.get("rollout_bucket", "default"),
+        "session_rewrite": rewrite, "status": status,
+        "answer": display, "verified_answer": signed,
+        "question_type": result["question_type"], "references": result["references"],
+        "context_references": receipt.get("references", []),
+        "facts": result["facts"], "calculations": result["calculations"], "analysis": result["analysis"],
+        "missing": gaps,
+        "retrieval_mode_actual": receipt.get("retrieval_mode_actual"),
+        "pipeline_trace_summary": {
+            "schema": trace["schema"], "stages": {name: node["status"] for name, node in stages.items()},
+            "coverage_code": (receipt.get("coverage") or {}).get("code"),
+            "retrieval_calls": retrieval["retrieval_calls"],
+            "embedding_requests": (retrieval.get("embedding_usage") or {}).get("request_count", 0),
+            "generation_requests": result["generation_requests"],
+            "agent_steps": (trace.get("agent_loop") or {}).get("steps_executed", 0),
+        },
+        "usage": result["usage"], "error": _error_body(request_id, "answer_failed") if unavailable else None,
+    })
+
+
+def create_app(*, index_dir=None, session_db=None, feedback_dir=None, trace_dir=None, api_token=None,
+               rate_limit_per_minute=120, pool=None, job_runner=None, client_factory=None,
+               max_upload_bytes=50 * 1024 * 1024, ops_db=None, ops_thresholds=None,
+               ops_eval_paths=None, rate_card=None):
+    """Compose the services using an explicit index or the normal local index discovery."""
+    root = Path(__file__).resolve().parents[3]
+    index_dir = Path(index_dir or default_index_dir(root)).expanduser().resolve()
+    sessions = SessionStore(session_db or os.getenv("FINANCIAL_RAG_SESSION_DB") or root / "work/service/sessions.sqlite")
+    feedback = FeedbackStore(feedback_dir or os.getenv("FINANCIAL_RAG_FEEDBACK_DIR") or root / "work/feedback")
+    traces = Path(trace_dir or sessions.path.parent / "traces").resolve()
+    ops = OpsRuntime(index_dir, ops_db=ops_db, feedback=feedback, thresholds=ops_thresholds,
+                     eval_paths=ops_eval_paths, rate_card=rate_card)
+    meter = ThreadPoolExecutor(max_workers=1, thread_name_prefix="financial-telemetry")
+    retrievers = pool if pool is not None else RetrieverPool()
+    kb = KnowledgeBase(index_dir)
+    jobs = job_runner if job_runner is not None else JobRunner(kb, max_upload_bytes=max_upload_bytes)
+    token = api_token if api_token is not None else os.getenv("FINANCIAL_RAG_API_TOKEN", "")
+    allowed = ("Bearer " + token).encode() if token else None
+    limiter = SlidingWindow(rate_limit_per_minute)
+    streams = set()
+
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            yield
+        finally:
+            if streams:
+                await asyncio.gather(*list(streams), return_exceptions=True)
+            try:
+                await run_in_threadpool(jobs.shutdown)
+            finally:
+                try:
+                    await run_in_threadpool(retrievers.close_all)
+                finally:
+                    await run_in_threadpool(meter.shutdown)
+
+    app = FastAPI(title="Financial Report RAG", lifespan=lifespan)
+    app.state.retriever_pool = retrievers
+    app.state.ops = ops
+    app.add_middleware(_UploadLimit, max_bytes=jobs.max_upload_bytes)
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next):
+        incoming = request.headers.get("x-request-id", "")
+        safe_request_id = (_REQUEST_ID.fullmatch(incoming) and _safe_snapshot(incoming) == incoming
+                           and (not token or token not in incoming))
+        request_id = incoming if safe_request_id else str(uuid4())
+        request.state.request_id = request_id
+        if request.url.path.startswith("/v1/"):
+            supplied = request.headers.get("authorization", "").encode()
+            ops_requires_token = request.url.path.startswith("/v1/ops/")
+            if (ops_requires_token and not allowed) or (allowed and not hmac.compare_digest(supplied, allowed)):
+                return JSONResponse(_error_body(request_id, "unauthorized"), status_code=401,
+                                    headers={"X-Request-ID": request_id, "WWW-Authenticate": "Bearer"})
+            client = "bearer" if allowed else request.client.host if request.client else "unknown"
+            retry = limiter.retry_after(client)
+            if retry:
+                return JSONResponse(_error_body(request_id, "rate_limited"), status_code=429,
+                                    headers={"X-Request-ID": request_id, "Retry-After": str(retry)})
+        try:
+            response = await call_next(request)
+        except Exception:
+            response = JSONResponse(_error_body(request_id, "internal_error"), status_code=500)
+        response.headers["X-Request-ID"] = request_id
+        return response
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(request, error):
+        codes = {404: "not_found", 405: "method_not_allowed", 413: "upload_too_large"}
+        code = error.detail if isinstance(error.detail, str) and error.detail in _MESSAGES else codes.get(
+            error.status_code, "invalid_request")
+        return JSONResponse(_error_body(request.state.request_id, code), status_code=error.status_code)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request, error):
+        return JSONResponse(_error_body(request.state.request_id, "invalid_request"), status_code=422)
+
+    @app.exception_handler(Exception)
+    async def internal_error(request, error):
+        request_id = request.state.request_id
+        return JSONResponse(_error_body(request_id, "internal_error"), status_code=500,
+                            headers={"X-Request-ID": request_id})
+
+    @app.get("/healthz")
+    def health():
+        return {"status": "ok"}
+
+    @app.get("/readyz")
+    def ready():
+        try:
+            with retrievers.acquire(index_dir) as (_, identity):
+                result = {"status": "ready", "kb_version_id": identity.get("kb_version_id"),
+                          "vector_backend": identity.get("vector_backend") or (
+                              "bm25" if identity.get("index_mode") == "bm25" else "faiss")}
+        except (OSError, ValueError, RuntimeError, KeyError):
+            _reject(503, "index_unavailable")
+        return {**result, "pool_stats": retrievers.stats()}
+
+    def ask(payload, request_id, progress=None, *, entrypoint="api"):
+        started = time.perf_counter()
+        session_id = str(payload.session_id) if payload.session_id else None
+        session = sessions.get_session(session_id, recent=3) if session_id else None
+        if session_id and session is None:
+            _reject(404, "not_found")
+        if progress:
+            progress("prepare", "started")
+        try:
+            turns = session["turns"] if session else []
+            previous = turns[-1].get("kb_version_id") if turns else None
+            version, bucket, rollout_id = ops.rollout.route(session_id or request_id, payload.kb_version,
+                                                            previous_version=previous)
+            with retrievers.acquire(index_dir, version) as (retriever, identity):
+                relevant_turns = [turn for turn in turns if turn.get("kb_version_id") == identity.get("kb_version_id")]
+                question = payload.question.replace(token, "[REDACTED]") if len(token) >= 8 else payload.question
+                rewrite = contextualize_query(question, relevant_turns, documents=retriever.documents)
+                if progress:
+                    progress("rewrite", "applied" if rewrite["rewritten"] else "skipped")
+                as_of = payload.as_of_date.isoformat() if payload.as_of_date else None
+                with retriever.routing_options(retrieval_mode=payload.retrieval_mode, rerank_mode=payload.rerank_mode):
+                    result, execution = answer_question(
+                        lambda: retriever, rewrite["standalone_query"], payload.question_type, index_identity=identity,
+                        client_factory=client_factory or _open_client, dry_run=payload.dry_run, as_of_date=as_of,
+                        agent_mode=payload.agent_mode, max_agent_steps=payload.max_agent_steps,
+                        session_id=session_id, session_rewrite=rewrite, progress=progress, answer_engine="grounded",
+                        rollout_bucket=bucket)
+        except (OSError, ValueError, RuntimeError, KeyError):
+            _reject(503, "index_unavailable")
+        public = _projection(result, execution, request_id, rewrite, session_id)
+        traces.mkdir(parents=True, exist_ok=True)
+        trace_path = traces / f"{result['run_id']}.json"
+        _write(trace_path, result["pipeline_trace"])
+        try:
+            row = ops.telemetry.make_run(result, elapsed_ms=(time.perf_counter() - started) * 1000,
+                                         entrypoint=entrypoint, request_id=request_id, trace_path=trace_path,
+                                         rollout_id=rollout_id)
+            meter.submit(save_telemetry, row)
+        except (ValueError, RuntimeError, KeyError, TypeError) as exc:
+            _LOGGER.warning("Telemetry event dropped: %s", type(exc).__name__)
+        try:
+            persist_session_turn(sessions, session, public["session_rewrite"], public,
+                                 as_of_date=as_of, trace_path=trace_path)
+        except (SessionConflict, KeyError):
+            _reject(409, "session_conflict")
+        return public
+
+    def save_telemetry(row):
+        try:
+            ops.telemetry._insert(row)
+        except Exception as exc:
+            _LOGGER.warning("Telemetry write failed: %s", type(exc).__name__)
+
+    @app.post("/v1/qa")
+    def qa(payload: QAInput, request: Request):
+        return ask(payload, request.state.request_id)
+
+    @app.post("/v1/qa/stream")
+    async def qa_stream(payload: QAInput, request: Request):
+        request_id = request.state.request_id
+        loop = asyncio.get_running_loop()
+        events = asyncio.Queue()
+
+        def publish(name, state):
+            loop.call_soon_threadsafe(events.put_nowait, ("stage", {
+                "stage": name, "status": state, "request_id": request_id}))
+
+        def worker():
+            try:
+                final = ask(payload, request_id, publish, entrypoint="api_stream")
+                if final["status"] in {"answered", "partial"}:
+                    for segment in final["verified_answer"].splitlines(keepends=True):
+                        loop.call_soon_threadsafe(events.put_nowait, ("delta", {"text": segment}))
+                elif final["error"]:
+                    loop.call_soon_threadsafe(events.put_nowait, ("error", final["error"]))
+                loop.call_soon_threadsafe(events.put_nowait, ("final", final))
+            except StarletteHTTPException as error:
+                loop.call_soon_threadsafe(events.put_nowait, ("error", _error_body(request_id, error.detail)))
+            except Exception:
+                loop.call_soon_threadsafe(events.put_nowait, ("error", _error_body(request_id, "internal_error")))
+            finally:
+                loop.call_soon_threadsafe(events.put_nowait, ("done", {"request_id": request_id}))
+
+        async def stream():
+            task = asyncio.create_task(run_in_threadpool(worker))
+            streams.add(task)
+            task.add_done_callback(streams.discard)
+            while True:
+                try:
+                    event, data = await asyncio.wait_for(events.get(), timeout=15)
+                except TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                yield _event(event, data)
+                if event == "done":
+                    break
+
+        return StreamingResponse(stream(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @app.post("/v1/sessions", status_code=201)
+    def create_session(payload: SessionInput | None = None):
+        return sessions.create_session((payload or SessionInput()).title)
+
+    @app.get("/v1/sessions")
+    def list_sessions():
+        return sessions.list_sessions()
+
+    @app.get("/v1/sessions/{session_id}")
+    def get_session(session_id: UUID):
+        session = sessions.get_session(str(session_id))
+        if session is None:
+            _reject(404, "not_found")
+        for turn in session["turns"]:
+            turn.pop("trace_path", None)
+        return session
+
+    @app.delete("/v1/sessions/{session_id}", status_code=204)
+    def delete_session(session_id: UUID):
+        if not sessions.delete_session(str(session_id)):
+            _reject(404, "not_found")
+        return Response(status_code=204)
+
+    def require_kb():
+        if not (kb.root / "current.json").is_file():
+            _reject(409, "kb_unavailable")
+
+    @app.get("/v1/kb/status")
+    def kb_status():
+        require_kb()
+        state = kb.status()
+        return {"current": {key: state["current"][key] for key in
+                            ("kb_version_id", "vector_backend", "published_at", "doc_count", "chunk_count")},
+                "documents": [{key: row.get(key) for key in ("doc_id", "company", "document_title", "report_year",
+                                                            "report_version", "filing_date", "status")}
+                              for row in state["documents"]],
+                "jobs": [{key: job.get(key) for key in ("job_id", "status", "operation", "kb_version_id")}
+                         for job in state["jobs"]]}
+
+    @app.get("/v1/kb/versions")
+    def kb_versions():
+        require_kb()
+        return kb.versions()
+
+    @app.post("/v1/kb/documents", status_code=202)
+    def upload_document(file: UploadFile, operation: Literal["add", "correct"] = Form("add"),
+                        filing_date: date | None = Form(None), report_version: str | None = Form(None),
+                        supersedes_doc_id: str | None = Form(None), candidate_only: bool = Form(False)):
+        require_kb()
+        allowed_versions = {"restated", "corrected", "revised"}
+        version = report_version or ("restated" if operation == "correct" else "original")
+        if (version not in allowed_versions | {"original"} or
+                (operation == "correct" and (not supersedes_doc_id or not filing_date or version not in allowed_versions))
+                or (operation == "add" and supersedes_doc_id)):
+            _reject(422, "invalid_request")
+        options = {"filing_date": filing_date.isoformat() if filing_date else None, "report_version": version,
+                   "candidate_only": candidate_only}
+        if operation == "correct":
+            options["supersedes_doc_id"] = supersedes_doc_id
+        try:
+            if file.size is not None and file.size > jobs.max_upload_bytes:
+                _reject(413, "upload_too_large")
+            return jobs.submit_upload(file.filename, file.file, operation=operation, **options)
+        except UploadError as error:
+            _reject(413 if error.code == "upload_too_large" else 422, error.code)
+
+    @app.post("/v1/kb/deprecate", status_code=202)
+    def deprecate(payload: DeprecateInput):
+        require_kb()
+        return jobs.submit("deprecate", **payload.model_dump())
+
+    @app.post("/v1/kb/rollback", status_code=202)
+    def rollback(payload: RollbackInput):
+        require_kb()
+        return jobs.submit("rollback", **payload.model_dump())
+
+    @app.get("/v1/kb/jobs/{job_id}")
+    def job_status(job_id: str):
+        try:
+            return jobs.status(job_id)
+        except KeyError:
+            _reject(404, "not_found")
+
+    @app.post("/v1/kb/jobs/{job_id}/resume", status_code=202)
+    def resume(job_id: str):
+        try:
+            return jobs.resume(job_id)
+        except KeyError:
+            _reject(404, "not_found")
+        except ValueError:
+            _reject(409, "job_conflict")
+
+    @app.post("/v1/feedback", status_code=201)
+    def submit_feedback(payload: FeedbackInput):
+        run_id = str(payload.run_id)
+        trace_path = traces / f"{run_id}.json"
+        if not trace_path.is_file():
+            _reject(404, "not_found")
+        try:
+            item = feedback.submit(trace_path=trace_path, run_id=run_id, rating=payload.rating,
+                                   category=payload.category, comment=payload.comment)
+        except ValueError:
+            _reject(422, "invalid_request")
+        return {"feedback_id": item["feedback_id"], "run_id": item["run_id"], "status": item["status"]}
+
+    def manage(action, **kwargs):
+        try:
+            meter.submit(lambda: None).result()
+            return action(**kwargs)
+        except RolloutConflict:
+            _reject(409, "rollout_conflict")
+        except ValueError:
+            _reject(422, "invalid_request")
+
+    @app.get("/v1/ops/summary")
+    def ops_summary(window_hours: float = Query(24, gt=0, le=8784), kb_version_id: str | None = None):
+        return manage(ops.summary, window_hours=window_hours, kb_version_id=kb_version_id)
+
+    @app.get("/v1/ops/samples")
+    def ops_samples(limit: int = Query(50, ge=1, le=1000), window_hours: float = Query(24, gt=0, le=8784),
+                    normal_sample_rate: float = Query(.1, ge=0, le=1)):
+        return manage(ops.samples, limit=limit, window_hours=window_hours, normal_sample_rate=normal_sample_rate)
+
+    @app.post("/v1/ops/samples/export")
+    def ops_export(payload: SampleInput):
+        return manage(ops.samples, export=True, **payload.model_dump())
+
+    @app.get("/v1/ops/gates")
+    def ops_gates():
+        return ops.gates.list()
+
+    @app.post("/v1/ops/gates/evaluate")
+    def ops_gate(payload: GateInput):
+        require_kb()
+        return manage(ops.gate, **payload.model_dump())
+
+    @app.get("/v1/ops/rollout")
+    def ops_rollout():
+        return ops.rollout.status()
+
+    @app.post("/v1/ops/rollout/start")
+    def ops_start(payload: StartInput):
+        require_kb()
+        return manage(ops.rollout.start_canary, **payload.model_dump())
+
+    @app.post("/v1/ops/rollout/evaluate")
+    def ops_review(payload: ReviewInput):
+        return manage(ops.rollout.evaluate_canary_health, **payload.model_dump())
+
+    @app.post("/v1/ops/rollout/promote")
+    def ops_promote(payload: ReasonInput):
+        return manage(ops.rollout.promote_canary, **payload.model_dump())
+
+    @app.post("/v1/ops/rollout/rollback")
+    def ops_rollback(payload: ReasonInput):
+        return manage(ops.rollout.rollback_canary, **payload.model_dump())
+
+    return app

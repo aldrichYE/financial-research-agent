@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 import sys
 from pathlib import Path
 
@@ -23,7 +24,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from financial_report_rag.retrieval.bm25_store import BM25Store  # noqa: E402
-from financial_report_rag.retrieval.embeddings import EmbeddingConfig, FlagEmbeddingModel  # noqa: E402
+from financial_report_rag.retrieval.embeddings import EmbeddingConfig, FlagEmbeddingModel, embedding_config_from_manifest  # noqa: E402
 from financial_report_rag.retrieval.hybrid_retriever import fuse_results  # noqa: E402
 from financial_report_rag.retrieval.vector_store import (  # noqa: E402
     load_chunk_metadata,
@@ -31,6 +32,7 @@ from financial_report_rag.retrieval.vector_store import (  # noqa: E402
     search_index,
 )
 from financial_report_rag.utils import preview  # noqa: E402
+from financial_report_rag.retrieval.index_identity import read_index_identity  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
@@ -41,7 +43,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--index-type", choices=["flat", "ivf", "hnsw"], default="flat")
     parser.add_argument("--bm25-path", default="")
     parser.add_argument("--model", default="BAAI/bge-large-zh-v1.5")
-    parser.add_argument("--backend", choices=["sentence-transformers", "flagembedding"], default="sentence-transformers")
+    parser.add_argument("--backend", choices=["sentence-transformers", "flagembedding", "ollama"], default="sentence-transformers")
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--vector-top-k", type=int, default=20)
     parser.add_argument("--bm25-top-k", type=int, default=20)
@@ -54,6 +56,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-normalize", action="store_true")
     parser.add_argument("--use-fp16", action="store_true")
     parser.add_argument("--vector-lower-is-better", action="store_true", help="当 FAISS 使用 L2 分数时启用。")
+    parser.add_argument("--with-context", action="store_true", help="装配可追溯的完整证据上下文。")
+    parser.add_argument("--evidence-manifest", default="", help="可信原生证据登记；默认读取索引目录下 evidence_manifest.json。")
+    parser.add_argument("--context-tokenizer", default="", help="无原生登记时用于精确上下文预算的 tokenizer.json。")
+    parser.add_argument("--context-token-budget", type=int, default=4096)
     return parser.parse_args()
 
 
@@ -88,21 +94,20 @@ def resolve_paths(args: argparse.Namespace) -> tuple[Path, Path, Path, dict]:
 def main() -> None:
     """执行一次混合召回并打印融合排序结果。"""
     args = parse_args()
+    started = time.perf_counter()
+    identity = read_index_identity(resolve_path(args.index_dir), index_type=args.index_type,
+                                   bm25_path=resolve_path(args.bm25_path) if args.bm25_path else None)
     index_path, bm25_path, meta_path, manifest = resolve_paths(args)
     if not bm25_path.exists():
-        raise SystemExit(f"BM25 index not found: {bm25_path}\n请先运行 scripts/build_bm25_index.py")
+        raise SystemExit(f"BM25 index not found: {bm25_path}\n请先运行 scripts/retrieval/build_bm25_index.py")
 
     metadata = load_chunk_metadata(meta_path)
     bm25_store = BM25Store.load(bm25_path)
 
-    config = EmbeddingConfig(
-        model_name=manifest.get("model", args.model),
-        backend=manifest.get("backend", args.backend),
-        batch_size=args.batch_size,
-        max_length=manifest.get("max_length", args.max_length),
-        normalize=manifest.get("normalize", not args.no_normalize),
-        use_fp16=manifest.get("use_fp16", args.use_fp16),
-    )
+    config = embedding_config_from_manifest(manifest, EmbeddingConfig(
+        model_name=args.model, backend=args.backend, batch_size=args.batch_size,
+        max_length=args.max_length, normalize=not args.no_normalize, use_fp16=args.use_fp16,
+    ))
     embedder = FlagEmbeddingModel(config)
     query_vector = embedder.encode_queries([args.query])
     index = load_faiss_index(index_path)
@@ -120,6 +125,29 @@ def main() -> None:
         rrf_k=args.rrf_k,
     )
 
+    if args.with_context:
+        from financial_report_rag.generation.context_formatter import ContextFormatConfig, format_contexts
+        from financial_report_rag.retrieval.evidence import load_index_evidence_resolver
+        manifest_path = resolve_path(args.evidence_manifest) if args.evidence_manifest else None
+        resolver = load_index_evidence_resolver(resolve_path(args.index_dir), manifest_path)
+        tokenizer = getattr(resolver, "tokenizer", None)
+        if args.context_tokenizer:
+            from tokenizers import Tokenizer
+            tokenizer = Tokenizer.from_file(str(resolve_path(args.context_tokenizer)))
+        if tokenizer is None:
+            raise SystemExit("精确上下文预算需要 --context-tokenizer 或索引 evidence_manifest.json。")
+        context = format_contexts(results, ContextFormatConfig(
+            max_contexts=args.top_k, max_chars_per_context=0, max_total_chars=0,
+            evidence_resolver=resolver, tokenizer=tokenizer, token_budget=args.context_token_budget,
+        ), query=args.query)
+        print(json.dumps({"index_identity": identity, "context": context.text, "references": context.references,
+                          "token_count": context.token_count, "skipped": context.skipped,
+                          "embedding_usage": {"requests": getattr(embedder, "requests", []),
+                                              "model_digest": getattr(embedder, "model_digest", "")},
+                          "elapsed_seconds": time.perf_counter() - started}, ensure_ascii=False, indent=2))
+
+    if not args.with_context:
+        print(json.dumps({"index_identity": identity}, ensure_ascii=False, indent=2))
     for result in results:
         chunk = result.chunk
         print("=" * 80)

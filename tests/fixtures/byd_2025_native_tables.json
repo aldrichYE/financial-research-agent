@@ -1,0 +1,4069 @@
+{
+  "description": "Frozen original BYD 2025 physical p31; external artifact paths are input data only, never imported implementation. Supplied source review is Codex assisted, not independent expert approval.",
+  "record": {
+    "doc_id": "byd_2025_710d8b2e08e3",
+    "pdf_sha256": "710d8b2e08e37ba521f1c4071d2c3e2369d3cadabc21a45073215d9f72138b0b",
+    "parse_json_sha256": "e5c3a76ba4342aa626863752b924cce76d2922e19c875dfd32055d8d43c616ec",
+    "native_schema_version": "1.11.0",
+    "package_versions": {
+      "docling": "2.150.1",
+      "docling-core": "2.107.0"
+    },
+    "document_version": "088b98f86834db060dd3ccbfc2c0591c5f61a8ae5e0baeeadcd43b40c9c9fe67",
+    "pdf_path": "",
+    "json_path": "",
+    "document_object_sha256": "ae70ccf6e54f27d5a3d5d8b18f3ba01de57507cdbdc3fbe9dcdd771b296931a2",
+    "company": "比亚迪股份有限公司",
+    "split": "temporal_holdout",
+    "allowed_pages": [
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      117,
+      118,
+      119,
+      120,
+      121,
+      122,
+      123,
+      124,
+      125,
+      126,
+      127,
+      128,
+      129,
+      130,
+      131,
+      132,
+      133,
+      134,
+      135,
+      136,
+      137,
+      138,
+      139,
+      140,
+      141,
+      142,
+      143,
+      144,
+      145,
+      146,
+      147,
+      148,
+      149,
+      150,
+      151,
+      152,
+      153,
+      154,
+      155,
+      156,
+      157,
+      158,
+      159,
+      160,
+      161,
+      162,
+      163,
+      164,
+      165,
+      166,
+      167,
+      168,
+      169,
+      170,
+      171,
+      172,
+      173,
+      174,
+      175,
+      176,
+      177,
+      178,
+      179,
+      180,
+      181,
+      182,
+      183,
+      184,
+      185,
+      186,
+      187,
+      188,
+      189,
+      190,
+      191,
+      192,
+      193,
+      194,
+      195,
+      196,
+      197,
+      198,
+      199,
+      200,
+      201,
+      202,
+      203,
+      204,
+      205,
+      206,
+      207,
+      208,
+      209,
+      210,
+      211,
+      212,
+      213,
+      214,
+      215,
+      216,
+      217,
+      218,
+      219,
+      220,
+      221,
+      222,
+      223,
+      224,
+      225,
+      226,
+      227,
+      228,
+      229,
+      230,
+      231,
+      232,
+      233,
+      234,
+      235,
+      236,
+      237,
+      238,
+      239,
+      240,
+      241,
+      242,
+      243,
+      244,
+      245,
+      246,
+      247,
+      248,
+      249,
+      250,
+      251,
+      252,
+      253,
+      254,
+      255,
+      256,
+      257,
+      258,
+      259,
+      260,
+      261,
+      262,
+      263,
+      264,
+      265,
+      266,
+      267,
+      268
+    ],
+    "page_coordinates": {
+      "1": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "2": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "3": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "4": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "5": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "6": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "7": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "8": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "9": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "10": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "11": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "12": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "13": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "14": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "15": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "16": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "17": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "18": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "19": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "20": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "21": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "22": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "23": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "24": {
+        "pdf_size_points": [
+          595.5599975585938,
+          807.9600219726562
+        ],
+        "native_page_size": [
+          595.56,
+          807.96
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "25": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "26": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "27": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "28": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "29": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "30": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "31": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "32": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "33": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "34": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "35": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "36": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "37": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "38": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "39": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "40": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "41": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "42": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "43": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "44": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "45": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "46": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "47": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "48": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "49": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "50": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "51": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "52": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "53": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "54": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "55": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "56": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "57": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "58": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "59": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "60": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "61": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "62": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "63": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "64": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "65": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "66": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "67": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "68": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "69": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "70": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "71": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "72": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "73": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "74": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "75": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "76": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "77": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "78": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "79": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "80": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "81": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "82": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "83": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "84": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "85": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "86": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "87": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "88": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "89": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "90": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "91": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "92": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "93": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "94": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "95": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "96": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "97": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "98": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "99": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "100": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "101": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "102": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "103": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "104": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "105": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "106": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "107": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "108": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "109": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "110": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "111": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "112": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "113": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "114": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "115": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "116": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "117": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "118": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "119": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "120": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "121": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "122": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "123": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "124": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "125": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "126": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "127": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "128": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "129": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "130": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "131": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "132": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "133": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "134": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "135": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "136": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "137": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "138": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "139": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "140": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "141": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "142": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "143": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "144": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "145": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "146": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "147": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "148": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "149": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "150": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "151": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "152": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "153": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "154": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "155": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "156": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "157": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "158": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "159": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "160": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "161": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "162": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "163": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "164": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "165": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "166": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "167": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "168": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "169": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "170": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "171": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "172": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "173": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "174": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "175": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "176": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "177": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "178": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "179": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "180": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "181": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "182": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "183": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "184": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "185": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "186": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "187": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "188": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "189": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "190": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "191": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "192": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "193": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "194": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "195": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "196": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "197": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "198": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "199": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "200": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "201": {
+        "pdf_size_points": [
+          842.0399780273438,
+          595.2000122070312
+        ],
+        "native_page_size": [
+          842.04,
+          595.2
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "202": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "203": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "204": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "205": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "206": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "207": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "208": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "209": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "210": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "211": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "212": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "213": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "214": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "215": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "216": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "217": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "218": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "219": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "220": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "221": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "222": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "223": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "224": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "225": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "226": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "227": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "228": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "229": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "230": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "231": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "232": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "233": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "234": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "235": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "236": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "237": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "238": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "239": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "240": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "241": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "242": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "243": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "244": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "245": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "246": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "247": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "248": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "249": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "250": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "251": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "252": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "253": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "254": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "255": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "256": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "257": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "258": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "259": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "260": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "261": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "262": {
+        "pdf_size_points": [
+          841.6799926757812,
+          595.4400024414062
+        ],
+        "native_page_size": [
+          841.68,
+          595.44
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "263": {
+        "pdf_size_points": [
+          841.6799926757812,
+          595.4400024414062
+        ],
+        "native_page_size": [
+          841.68,
+          595.44
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "264": {
+        "pdf_size_points": [
+          841.6799926757812,
+          595.4400024414062
+        ],
+        "native_page_size": [
+          841.68,
+          595.44
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "265": {
+        "pdf_size_points": [
+          841.6799926757812,
+          595.4400024414062
+        ],
+        "native_page_size": [
+          841.68,
+          595.44
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "266": {
+        "pdf_size_points": [
+          595.4400024414062,
+          841.6799926757812
+        ],
+        "native_page_size": [
+          595.44,
+          841.68
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "267": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      },
+      "268": {
+        "pdf_size_points": [
+          595.2000122070312,
+          842.0399780273438
+        ],
+        "native_page_size": [
+          595.2,
+          842.04
+        ],
+        "rotation_degrees_from_pdf": 0,
+        "coordinate_units": "pdf_points_size_matched",
+        "precision": "native_JSON_numeric_values_preserved; no additional_accuracy_claim"
+      }
+    },
+    "parse_config_sha256": "d2a0d6ffd7621c1dbfabd14ae25999765038c8a469348714bcf4c0e5f2805146",
+    "catalog_dates": {
+      "publication_date": "2026-03-28",
+      "report_period_start": "2025-01-01",
+      "report_period_end": "2025-12-31",
+      "source_manifest": "",
+      "source_manifest_sha256": "63b952a013e93f95237fce7b37b782ca8fb25bbae30d889f49d84b546c36d06d",
+      "meaning": "Catalog source information; not automatically assigned to metric rows"
+    }
+  },
+  "associations": {
+    "#/tables/21": [
+      {
+        "id": "#/tables/21:table_scope",
+        "kind": "table_scope",
+        "target_table_ref": "#/tables/21",
+        "value": "standalone_simple_key_value",
+        "source": {
+          "doc_id": "byd_2025_710d8b2e08e3",
+          "pdf_sha256": "710d8b2e08e37ba521f1c4071d2c3e2369d3cadabc21a45073215d9f72138b0b",
+          "parse_json_sha256": "e5c3a76ba4342aa626863752b924cce76d2922e19c875dfd32055d8d43c616ec",
+          "native_schema_version": "1.11.0",
+          "document_version": "088b98f86834db060dd3ccbfc2c0591c5f61a8ae5e0baeeadcd43b40c9c9fe67",
+          "object_ref": "#/tables/21",
+          "text": "前五名客户合计销售金额（元）\n145,648,095,000.00\n前五名客户合计销售金额占年度销售总额比例\n18.12%\n前五名客户销售额中关联方销售额占年度销售总额比例\n0.00%",
+          "text_sha256": "680bab0efd5f29c78474dfdbd1ecbb0924b3e6d81b3396ba4c783e0eec4a229d",
+          "object_sha256": "6e2e784df372c5a520792c4d17e866f47580e5b9e52919acdbd43b79568392f8",
+          "physical_pages": [
+            31
+          ],
+          "provenance": [
+            {
+              "page_no": 31,
+              "bbox": {
+                "l": 55.39171621847473,
+                "t": 490.0834429692713,
+                "r": 539.0095336094798,
+                "b": 440.897819706927,
+                "coord_origin": "BOTTOMLEFT"
+              },
+              "charspan": [
+                0,
+                0
+              ]
+            }
+          ]
+        },
+        "source_quote": "前五名客户合计销售金额（元）",
+        "review": {
+          "status": "reviewed",
+          "reviewer": "Codex source review, not independent financial expert",
+          "note": "Original PDF p31 reviewed: standalone table with one label and one scalar value in each of all 3 rows; no true column header, no continuation. All rows including related-party percentage retained. Source review file 39af09df7954934cc34757889f95a294cc7d61f04937bd3e00befec8ee417d94"
+        }
+      },
+      {
+        "id": "#/tables/21:title",
+        "kind": "title",
+        "target_table_ref": "#/tables/21",
+        "value": "公司主要销售客户情况",
+        "source": {
+          "doc_id": "byd_2025_710d8b2e08e3",
+          "pdf_sha256": "710d8b2e08e37ba521f1c4071d2c3e2369d3cadabc21a45073215d9f72138b0b",
+          "parse_json_sha256": "e5c3a76ba4342aa626863752b924cce76d2922e19c875dfd32055d8d43c616ec",
+          "native_schema_version": "1.11.0",
+          "document_version": "088b98f86834db060dd3ccbfc2c0591c5f61a8ae5e0baeeadcd43b40c9c9fe67",
+          "object_ref": "#/texts/304",
+          "text": "公司主要销售客户情况",
+          "text_sha256": "56c4e9504832fc302c2f8e3c6bd8bbd980ead2e101123bbf49b03a6bfac34c04",
+          "object_sha256": "b8e7d75fcb42361f035a68e2eae2486186d290a0c2ccd7f5575ad1cf2ce19df8",
+          "physical_pages": [
+            31
+          ],
+          "provenance": [
+            {
+              "page_no": 31,
+              "bbox": {
+                "l": 56.664,
+                "t": 504.961,
+                "r": 146.664,
+                "b": 495.961,
+                "coord_origin": "BOTTOMLEFT"
+              },
+              "charspan": [
+                0,
+                10
+              ]
+            }
+          ]
+        },
+        "source_quote": "公司主要销售客户情况",
+        "review": {
+          "status": "reviewed",
+          "reviewer": "Codex source review, not independent financial expert",
+          "note": "Native reading order places this title immediately before this table; matching client/supplier row labels and original-page visual review confirm ownership, not geometric proximity alone."
+        }
+      },
+      {
+        "id": "#/tables/21:report_period",
+        "kind": "report_period",
+        "target_table_ref": "#/tables/21",
+        "value": "2025年年度报告",
+        "source": {
+          "doc_id": "byd_2025_710d8b2e08e3",
+          "pdf_sha256": "710d8b2e08e37ba521f1c4071d2c3e2369d3cadabc21a45073215d9f72138b0b",
+          "parse_json_sha256": "e5c3a76ba4342aa626863752b924cce76d2922e19c875dfd32055d8d43c616ec",
+          "native_schema_version": "1.11.0",
+          "document_version": "088b98f86834db060dd3ccbfc2c0591c5f61a8ae5e0baeeadcd43b40c9c9fe67",
+          "object_ref": "#/texts/295",
+          "text": "比亚迪股份有限公司2025年年度报告全文",
+          "text_sha256": "3f9f0ceeaff50d0e272133098923e674d2c51c1b1eccf5f88b476eeb74636a17",
+          "object_sha256": "949b11317eada3be13c173d2bec29d0981f9bf564dd56712fdee1d88c655141a",
+          "physical_pages": [
+            31
+          ],
+          "provenance": [
+            {
+              "page_no": 31,
+              "bbox": {
+                "l": 371.95,
+                "t": 798.171,
+                "r": 538.543,
+                "b": 789.171,
+                "coord_origin": "BOTTOMLEFT"
+              },
+              "charspan": [
+                0,
+                20
+              ]
+            }
+          ]
+        },
+        "source_quote": "2025年年度报告",
+        "review": {
+          "status": "reviewed",
+          "reviewer": "Codex source review, not independent financial expert",
+          "note": "Same-page report header identifies report period. This is not publication date and is not taken from filename."
+        }
+      },
+      {
+        "id": "#/tables/21:metric_period",
+        "kind": "metric_period",
+        "target_table_ref": "#/tables/21",
+        "value": "2025年度",
+        "source": {
+          "doc_id": "byd_2025_710d8b2e08e3",
+          "pdf_sha256": "710d8b2e08e37ba521f1c4071d2c3e2369d3cadabc21a45073215d9f72138b0b",
+          "parse_json_sha256": "e5c3a76ba4342aa626863752b924cce76d2922e19c875dfd32055d8d43c616ec",
+          "native_schema_version": "1.11.0",
+          "document_version": "088b98f86834db060dd3ccbfc2c0591c5f61a8ae5e0baeeadcd43b40c9c9fe67",
+          "object_ref": "#/texts/295",
+          "text": "比亚迪股份有限公司2025年年度报告全文",
+          "text_sha256": "3f9f0ceeaff50d0e272133098923e674d2c51c1b1eccf5f88b476eeb74636a17",
+          "object_sha256": "949b11317eada3be13c173d2bec29d0981f9bf564dd56712fdee1d88c655141a",
+          "physical_pages": [
+            31
+          ],
+          "provenance": [
+            {
+              "page_no": 31,
+              "bbox": {
+                "l": 371.95,
+                "t": 798.171,
+                "r": 538.543,
+                "b": 789.171,
+                "coord_origin": "BOTTOMLEFT"
+              },
+              "charspan": [
+                0,
+                20
+              ]
+            }
+          ]
+        },
+        "source_quote": "2025年年度报告",
+        "review": {
+          "status": "reviewed",
+          "reviewer": "Codex source review, not independent financial expert",
+          "note": "Reviewed annual-business subsection, single-value rows and each annual sales/procurement denominator together refer to current report annual activity; no comparison-year columns. No p8 expansion beyond allowed pages."
+        }
+      }
+    ],
+    "#/tables/23": [
+      {
+        "id": "#/tables/23:table_scope",
+        "kind": "table_scope",
+        "target_table_ref": "#/tables/23",
+        "value": "standalone_simple_key_value",
+        "source": {
+          "doc_id": "byd_2025_710d8b2e08e3",
+          "pdf_sha256": "710d8b2e08e37ba521f1c4071d2c3e2369d3cadabc21a45073215d9f72138b0b",
+          "parse_json_sha256": "e5c3a76ba4342aa626863752b924cce76d2922e19c875dfd32055d8d43c616ec",
+          "native_schema_version": "1.11.0",
+          "document_version": "088b98f86834db060dd3ccbfc2c0591c5f61a8ae5e0baeeadcd43b40c9c9fe67",
+          "object_ref": "#/tables/23",
+          "text": "前五名供应商合计采购金额（元）\n98,700,166,000.00\n前五名供应商合计采购金额占年度采购总额比例\n15.31%\n前五名供应商采购额中关联方采购额占年度采购总额比例\n1.15%",
+          "text_sha256": "38845b488d8862035baa795aac9b74b8fc1194f4289b73be43823e12b6662fbc",
+          "object_sha256": "82cafb8b6d0e2702e818800ac14c3936dc958352a74ae29784c50303ee599c01",
+          "physical_pages": [
+            31
+          ],
+          "provenance": [
+            {
+              "page_no": 31,
+              "bbox": {
+                "l": 55.72226939361368,
+                "t": 252.8398530203931,
+                "r": 539.0835917837668,
+                "b": 202.94239482838918,
+                "coord_origin": "BOTTOMLEFT"
+              },
+              "charspan": [
+                0,
+                0
+              ]
+            }
+          ]
+        },
+        "source_quote": "前五名供应商合计采购金额（元）",
+        "review": {
+          "status": "reviewed",
+          "reviewer": "Codex source review, not independent financial expert",
+          "note": "Original PDF p31 reviewed: standalone table with one label and one scalar value in each of all 3 rows; no true column header, no continuation. All rows including related-party percentage retained. Source review file 39af09df7954934cc34757889f95a294cc7d61f04937bd3e00befec8ee417d94"
+        }
+      },
+      {
+        "id": "#/tables/23:title",
+        "kind": "title",
+        "target_table_ref": "#/tables/23",
+        "value": "公司主要供应商情况",
+        "source": {
+          "doc_id": "byd_2025_710d8b2e08e3",
+          "pdf_sha256": "710d8b2e08e37ba521f1c4071d2c3e2369d3cadabc21a45073215d9f72138b0b",
+          "parse_json_sha256": "e5c3a76ba4342aa626863752b924cce76d2922e19c875dfd32055d8d43c616ec",
+          "native_schema_version": "1.11.0",
+          "document_version": "088b98f86834db060dd3ccbfc2c0591c5f61a8ae5e0baeeadcd43b40c9c9fe67",
+          "object_ref": "#/texts/308",
+          "text": "公司主要供应商情况",
+          "text_sha256": "62958f91470ed636f1b29fe1fa6c85c29f76b3de5208b53409a385f086e1e126",
+          "object_sha256": "37df2626063f7939b90faca5c7370ad74870f97bbff03412eecc67134f55a49c",
+          "physical_pages": [
+            31
+          ],
+          "provenance": [
+            {
+              "page_no": 31,
+              "bbox": {
+                "l": 56.664,
+                "t": 263.861,
+                "r": 137.664,
+                "b": 254.861,
+                "coord_origin": "BOTTOMLEFT"
+              },
+              "charspan": [
+                0,
+                9
+              ]
+            }
+          ]
+        },
+        "source_quote": "公司主要供应商情况",
+        "review": {
+          "status": "reviewed",
+          "reviewer": "Codex source review, not independent financial expert",
+          "note": "Native reading order places this title immediately before this table; matching client/supplier row labels and original-page visual review confirm ownership, not geometric proximity alone."
+        }
+      },
+      {
+        "id": "#/tables/23:report_period",
+        "kind": "report_period",
+        "target_table_ref": "#/tables/23",
+        "value": "2025年年度报告",
+        "source": {
+          "doc_id": "byd_2025_710d8b2e08e3",
+          "pdf_sha256": "710d8b2e08e37ba521f1c4071d2c3e2369d3cadabc21a45073215d9f72138b0b",
+          "parse_json_sha256": "e5c3a76ba4342aa626863752b924cce76d2922e19c875dfd32055d8d43c616ec",
+          "native_schema_version": "1.11.0",
+          "document_version": "088b98f86834db060dd3ccbfc2c0591c5f61a8ae5e0baeeadcd43b40c9c9fe67",
+          "object_ref": "#/texts/295",
+          "text": "比亚迪股份有限公司2025年年度报告全文",
+          "text_sha256": "3f9f0ceeaff50d0e272133098923e674d2c51c1b1eccf5f88b476eeb74636a17",
+          "object_sha256": "949b11317eada3be13c173d2bec29d0981f9bf564dd56712fdee1d88c655141a",
+          "physical_pages": [
+            31
+          ],
+          "provenance": [
+            {
+              "page_no": 31,
+              "bbox": {
+                "l": 371.95,
+                "t": 798.171,
+                "r": 538.543,
+                "b": 789.171,
+                "coord_origin": "BOTTOMLEFT"
+              },
+              "charspan": [
+                0,
+                20
+              ]
+            }
+          ]
+        },
+        "source_quote": "2025年年度报告",
+        "review": {
+          "status": "reviewed",
+          "reviewer": "Codex source review, not independent financial expert",
+          "note": "Same-page report header identifies report period. This is not publication date and is not taken from filename."
+        }
+      },
+      {
+        "id": "#/tables/23:metric_period",
+        "kind": "metric_period",
+        "target_table_ref": "#/tables/23",
+        "value": "2025年度",
+        "source": {
+          "doc_id": "byd_2025_710d8b2e08e3",
+          "pdf_sha256": "710d8b2e08e37ba521f1c4071d2c3e2369d3cadabc21a45073215d9f72138b0b",
+          "parse_json_sha256": "e5c3a76ba4342aa626863752b924cce76d2922e19c875dfd32055d8d43c616ec",
+          "native_schema_version": "1.11.0",
+          "document_version": "088b98f86834db060dd3ccbfc2c0591c5f61a8ae5e0baeeadcd43b40c9c9fe67",
+          "object_ref": "#/texts/295",
+          "text": "比亚迪股份有限公司2025年年度报告全文",
+          "text_sha256": "3f9f0ceeaff50d0e272133098923e674d2c51c1b1eccf5f88b476eeb74636a17",
+          "object_sha256": "949b11317eada3be13c173d2bec29d0981f9bf564dd56712fdee1d88c655141a",
+          "physical_pages": [
+            31
+          ],
+          "provenance": [
+            {
+              "page_no": 31,
+              "bbox": {
+                "l": 371.95,
+                "t": 798.171,
+                "r": 538.543,
+                "b": 789.171,
+                "coord_origin": "BOTTOMLEFT"
+              },
+              "charspan": [
+                0,
+                20
+              ]
+            }
+          ]
+        },
+        "source_quote": "2025年年度报告",
+        "review": {
+          "status": "reviewed",
+          "reviewer": "Codex source review, not independent financial expert",
+          "note": "Reviewed annual-business subsection, single-value rows and each annual sales/procurement denominator together refer to current report annual activity; no comparison-year columns. No p8 expansion beyond allowed pages."
+        }
+      }
+    ]
+  },
+  "table_refs": [
+    "#/tables/21",
+    "#/tables/23"
+  ],
+  "expected_values": [
+    "145,648,095,000.00",
+    "18.12%",
+    "0.00%",
+    "98,700,166,000.00",
+    "15.31%",
+    "1.15%"
+  ]
+}

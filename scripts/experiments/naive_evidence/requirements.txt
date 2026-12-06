@@ -1,0 +1,8 @@
+# Frozen A preparation and N1a binding (Python 3.12.13, Poppler 25.10.0).
+jieba==0.42.1
+rank-bm25==0.2.2
+numpy==2.5.4
+jsonschema==4.26.0
+# Optional native-pointer and historical replay modes.
+PyMuPDF==2.1
+pydantic==2.14.3

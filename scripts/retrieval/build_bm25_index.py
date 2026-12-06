@@ -25,6 +25,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from financial_report_rag.retrieval.bm25_store import BM25Store  # noqa: E402
+from financial_report_rag.parsing.mineru import validate_indexable_chunk  # noqa: E402
 from financial_report_rag.utils import read_jsonl  # noqa: E402
 
 
@@ -82,6 +83,8 @@ def main() -> None:
     output_path = output_dir / args.output_name
 
     chunks = load_chunks(chunks_meta_path, args.limit)
+    for chunk in chunks:
+        validate_indexable_chunk(chunk)
     start = time.perf_counter()
     store = BM25Store.from_chunks(chunks, tokenizer=args.tokenizer, include_source=args.include_source)
     store.save(output_path)
