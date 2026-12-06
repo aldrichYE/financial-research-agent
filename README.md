@@ -1,6 +1,6 @@
 # 汽车财报 RAG 问答
 
-面向比亚迪、上汽集团和长安汽车年报的查数、比较、原文解释与确定性计算。当前正式流程使用 **纯 BM25 结构化表格／正文双通道 + DeepSeek API**。本机只运行 PDF 解析、分词与检索，无需运行 Ollama、Embedding 或重排模型。生成结果经 N1a 原文逐字锚定和物理页引用核验，计算由 Python `Decimal` 执行。
+面向比亚迪、上汽集团和长安汽车年报的查数、比较、原文解释与确定性计算。当前正式流程使用 **BM25 结构化表格／正文双通道 + DeepSeek API**，也可选用百炼云端 Embedding 和本机 FAISS。两条路径均无需运行本地 Embedding、重排模型或 Ollama。生成结果经 N1a 原文逐字锚定和物理页引用核验，计算由 Python `Decimal` 执行。
 
 ## MacBook Air 本地启动
 
@@ -33,7 +33,7 @@ python scripts/retrieval/build_bm25_corpus.py \
 export FINANCIAL_RAG_INDEX_DIR="$PWD/data/processed/bm25_my_reports/index"
 ```
 
-默认先查 `data/processed/bm25_auto_2023_2025_stage5a_v3/index`，其次选最近写入登记清单且构建完成的 `bm25_*/index`。Git 工作树也会查主检出的数据目录。已有旧索引可通过环境变量、CLI `--index-dir` 或页面侧栏显式选用。
+索引按 `FINANCIAL_RAG_INDEX_DIR`、已完成的百炼混合索引、v3 纯 BM25、最近完成的纯 BM25、旧索引的顺序发现。Git 工作树也会查主检出的数据目录。CLI `--index-dir` 和页面侧栏可覆盖默认选择。
 
 **3. 打开页面或运行 CLI。** 页面默认只检索，可点击事实、计算、对比、原因解释和越期示例。查看证据后取消“只检索证据”即可调用 DeepSeek。
 
@@ -48,6 +48,46 @@ python scripts/generation/generate_answers.py --dry-run --retrieval-mode bm25 \
 ```
 
 移除 `--dry-run` 即可生成回答。示例使用比亚迪、上汽和长安 2023–2025 年报，索引需要包含这些原件。任一公司或年份超出当前索引时，回答会说明证据缺口。
+
+## 可选的百炼云端向量检索
+
+在运行命令的检出根目录编辑本机忽略的 `.env`，保留生成用的 `DEEPSEEK_API_KEY`，并加上：
+
+```dotenv
+DASHSCOPE_API_KEY='替换为对应地域的百炼密钥'
+# 默认是北京公共地址；使用其他地域或业务空间专属域名时填写：
+# DASHSCOPE_EMBEDDING_BASE_URL=https://你的WorkspaceId.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1
+```
+
+显式 `--base-url` 优先于 `DASHSCOPE_EMBEDDING_BASE_URL` 和 `DASHSCOPE_BASE_URL`。建库后由索引锁定端点、模型和维度。换地域或工作空间时用匹配的密钥和新目录建库。默认模型为 `text-embedding-v4`、1024 维，每批最多 10 条，每条最多 8,192 tokens。客户端用字符数和 UTF-8 字节数保守截断，记录每次截断。[百炼 OpenAI 兼容 Embedding 文档](https://www.alibabacloud.com/help/en/model-studio/embedding-interfaces-compatible-with-openai)
+
+```bash
+set -a
+source .env
+set +a
+
+BM25_INDEX="$PWD/data/processed/bm25_auto_2023_2025_stage5a_v3/index"
+HYBRID_INDEX="$PWD/data/processed/hybrid_auto_2023_2025_v3_bailian_v4_1024/index"
+
+python scripts/retrieval/build_cloud_vector_index.py \
+  --source-index "$BM25_INDEX" --output-dir "$HYBRID_INDEX" --resume
+```
+
+同一命令可启动构建或续跑匹配的未完成构建。每个成功批次提交到 `.embedding_cache/`，已提交向量直接复用。完整索引不能被覆写。`build_report.json` 记录本次运行的请求尝试、输入 Token、缓存、截断和失败项。
+
+```bash
+FINANCIAL_RAG_INDEX_DIR="$HYBRID_INDEX" streamlit run demo/app.py
+
+python scripts/generation/generate_answers.py --index-dir "$HYBRID_INDEX" \
+  --retrieval-mode hybrid --dry-run --query '上汽2025年末总资产是多少？' \
+  --output /tmp/financial-hybrid.jsonl
+```
+
+- `bm25` 只查关键词，无云端请求。CLI 默认使用此模式。
+- `dense` 只查向量，`hybrid` 融合向量与 BM25。云端服务失败时两者均报错。
+- `auto` 先尝试混合检索，服务失败后在 UI 与 Trace 明示 `bm25_fallback` 及原因。混合索引的页面默认用此模式。
+- `--dry-run` 跳过 DeepSeek 生成。云端模式仍会编码查询；BM25 dry-run 可完全离线。
+- 真实对照使用同一题集分别运行 `--index-dir "$BM25_INDEX" --retrieval-mode bm25` 和 `--index-dir "$HYBRID_INDEX" --retrieval-mode hybrid`，检查报告中的实际模式和 Top5／最终证据命中。
 
 ## 冻结评测
 

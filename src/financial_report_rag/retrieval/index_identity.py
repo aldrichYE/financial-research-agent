@@ -8,10 +8,12 @@ from pathlib import Path
 
 
 BM25_INDEX_SCHEMA = "financial.bm25_index.v1"
+HYBRID_INDEX_SCHEMA = "financial.hybrid_index.v1"
 
 
 _PROCESSED = Path("data/processed")
 _PREFERRED = _PROCESSED / "bm25_auto_2023_2025_stage5a_v3/index"
+_PREFERRED_HYBRID = _PROCESSED / "hybrid_auto_2023_2025_v3_bailian_v4_1024/index"
 _LEGACY = _PROCESSED / "indexes/bge_large_zh_v15"
 
 
@@ -31,39 +33,68 @@ def _shared_checkout(root: Path) -> Path | None:
     return common.parent if common.name == ".git" and common.is_dir() else None
 
 
-def _complete_bm25(directory: Path) -> bool:
-    try:
-        manifest = json.loads((directory / "index_manifest.json").read_text(encoding="utf-8"))
-        return (isinstance(manifest, dict)
-                and manifest.get("schema") == BM25_INDEX_SCHEMA
-                and manifest.get("index_mode") == "bm25" and manifest.get("status") == "complete"
-                and all((directory / name).is_file() for name in ("bm25.pkl", "chunks_meta.jsonl")))
-    except (OSError, ValueError):
-        return False
+def _preferred_index(roots, preferred, pattern, schema, mode, files):
+    def completed(directory):
+        entry = directory / "index_manifest.json"
+        try:
+            manifest = json.loads(entry.read_text(encoding="utf-8"))
+            if (isinstance(manifest, dict) and manifest.get("schema") == schema
+                    and manifest.get("index_mode") == mode and manifest.get("status") == "complete"
+                    and all((directory / name).is_file() for name in files)):
+                return entry.stat().st_mtime_ns
+        except (OSError, ValueError):
+            pass
+        return None
+
+    for root in roots:
+        candidate = root / preferred
+        if completed(candidate) is not None:
+            return candidate
+    indexed = [(stamp, str(path), path) for root in roots for path in (root / _PROCESSED).glob(pattern)
+               if (stamp := completed(path)) is not None]
+    return max(indexed)[2] if indexed else None
+
+
+def _checkout_roots(base_dir):
+    root = Path(base_dir).expanduser().resolve()
+    shared = _shared_checkout(root)
+    return (root, shared) if shared and shared != root else (root,)
+
+
+def default_bm25_index_dir(base_dir: str | Path) -> Path:
+    """Discover the BM25 source without considering a cloud index or override."""
+    roots = _checkout_roots(base_dir)
+    return (_preferred_index(roots, _PREFERRED, "bm25_*/index", BM25_INDEX_SCHEMA, "bm25",
+                             ("bm25.pkl", "chunks_meta.jsonl"))
+            or next((root / _LEGACY for root in roots if (root / _LEGACY / "index_manifest.json").is_file()),
+                    roots[0] / _PREFERRED))
 
 
 def default_index_dir(base_dir: str | Path) -> Path:
     """Pick a portable default; leave explicit choices for normal validation."""
-    root = Path(base_dir).expanduser().resolve()
-    configured = os.getenv("FINANCIAL_RAG_INDEX_DIR")
-    if configured and configured.strip():
-        return root / Path(configured).expanduser()
+    configured = os.getenv("FINANCIAL_RAG_INDEX_DIR", "").strip()
+    if configured:
+        return Path(base_dir).expanduser().resolve() / Path(configured).expanduser()
+    return (_preferred_index(_checkout_roots(base_dir), _PREFERRED_HYBRID, "hybrid_*/index",
+                             HYBRID_INDEX_SCHEMA, "hybrid", ("faiss_flat.index", "bm25.pkl", "chunks_meta.jsonl"))
+            or default_bm25_index_dir(base_dir))
 
-    shared = _shared_checkout(root)
-    roots = (root, shared) if shared and shared != root else (root,)
-    for base in roots:
-        candidate = base / _PREFERRED
-        if _complete_bm25(candidate):
-            return candidate
 
-    candidates = (child for base in roots for child in (base / _PROCESSED).glob("bm25_*/index")
-                  if _complete_bm25(child))
-    newest = max(candidates, default=None, key=lambda p: ((p / "index_manifest.json").stat().st_mtime_ns, str(p)))
-    if newest is not None:
-        return newest
+def hybrid_embedding_config(receipt):
+    """Require a complete, cloud-declared vector identity before loading a model."""
+    from .embeddings import cloud_embedding_config, embedding_config_from_manifest, is_cloud_embedding
+    import re
 
-    return next((base / _LEGACY for base in roots if (base / _LEGACY / "index_manifest.json").is_file()),
-                root / _PREFERRED)
+    embedding = receipt.get("embedding")
+    if (receipt.get("status") != "complete" or receipt.get("index_mode") != "hybrid"
+            or not isinstance(embedding, dict) or not is_cloud_embedding(embedding.get("backend"))
+            or not isinstance(embedding.get("model"), str)
+            or not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,128}", embedding["model"])
+            or type(embedding.get("dimension")) is not int or embedding["dimension"] <= 0):
+        raise ValueError("云端混合索引未完整登记 Embedding model/backend/dimension")
+    if embedding["model"] == "text-embedding-v4" and embedding["dimension"] != 1024:
+        raise ValueError("百炼 text-embedding-v4 索引须登记 1024 维")
+    return cloud_embedding_config(embedding_config_from_manifest(receipt))
 
 
 def _file_hash(path: Path) -> str:
@@ -83,6 +114,15 @@ def read_index_identity(index_dir: str | Path, *, index_type: str = "flat", bm25
     if receipt.get("status") not in (None, "complete"):
         raise ValueError(f"所选索引尚未完成：{receipt.get('status')}")
     bm25_only = receipt.get("schema") == BM25_INDEX_SCHEMA
+    hybrid = receipt.get("schema") == HYBRID_INDEX_SCHEMA
+    cloud = hybrid_embedding_config(receipt) if hybrid else None
+    if hybrid:
+        faiss = receipt.get("faiss")
+        if (index_type != "flat" or not isinstance(faiss, dict) or faiss.get("type") != "flat"
+                or faiss.get("metric") != "ip" or faiss.get("dimension") != cloud.dimension
+                or type(receipt.get("chunk_count")) is not int or receipt["chunk_count"] < 1
+                or faiss.get("ntotal") != receipt["chunk_count"]):
+            raise ValueError("云端混合索引的 FAISS 类型、维度或数量与登记不匹配")
     if bm25_only:
         if receipt.get("index_mode") != "bm25" or receipt.get("status") != "complete":
             raise ValueError("纯 BM25 索引必须登记 index_mode=bm25 和 status=complete")
@@ -103,7 +143,7 @@ def read_index_identity(index_dir: str | Path, *, index_type: str = "flat", bm25
     if not bm25_only:
         artifacts = {f"faiss_{index_type}.index": directory / f"faiss_{index_type}.index", **artifacts}
     recorded_hashes = receipt.get("artifact_sha256") or {}
-    require_hashes = bm25_only or receipt.get("schema") == "financial.mainline_index.v1"
+    require_hashes = bm25_only or hybrid or receipt.get("schema") == "financial.mainline_index.v1"
     if require_hashes and not set(artifacts) <= set(recorded_hashes):
         raise ValueError("正式索引缺少必要的 artifact 哈希登记")
     actual_hashes = {}
@@ -139,6 +179,11 @@ def read_index_identity(index_dir: str | Path, *, index_type: str = "flat", bm25
         "recorded_artifacts_verified": set(artifacts) <= set(recorded_hashes),
         "evidence_manifest_path": registry_path, "evidence_manifest_sha256": registry_hash,
     }
+    if cloud:
+        from urllib.parse import urlsplit
+        identity.update(index_mode="hybrid", backend=cloud.backend, endpoint_host=urlsplit(cloud.endpoint).hostname,
+                        text_version=cloud.text_version, source_index_identity=receipt.get("source_index_identity"),
+                        table_chunk_count=receipt.get("table_chunk_count"), prose_chunk_count=receipt.get("prose_chunk_count"))
     if bm25_only:
         identity.update(index_mode="bm25", fact_chunk_count=0, model_digest=None, dimension=None,
                         table_chunk_count=receipt["table_chunk_count"], prose_chunk_count=receipt["prose_chunk_count"])

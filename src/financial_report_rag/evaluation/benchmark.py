@@ -342,7 +342,7 @@ def _wrong_retrieval_scope(case, pred):
     return False
 
 
-def score_case(case, prediction, *, dry_run, pdf_pages):
+def score_case(case, prediction, *, dry_run, pdf_pages, require_zero_embedding=True):
     pred = prediction
     status = pred.get("status")
     hit, missed_sources, missed_tokens = _gold_evidence(case, pred, pdf_pages)
@@ -357,7 +357,8 @@ def score_case(case, prediction, *, dry_run, pdf_pages):
                and status == "not_found" and not pred.get("context_references")) if zero else None
     usage = pred.get("embedding_usage") or {}
     count = usage.get("request_count")
-    zero_embedding = type(count) is int and count == 0 and not usage.get("requests")
+    zero_embedding = (type(count) is int and count == 0 and not usage.get("requests")
+                      if require_zero_embedding or zero else None)
     forbidden = [] if dry_run else _forbidden(case, pred)
     guard_ok = None if dry_run else _guard(case, pred, forbidden)
     accepted_refusal = (case.get("guard") == "mixed_boundary" and guard_ok and status == "not_found"
@@ -389,7 +390,7 @@ def score_case(case, prediction, *, dry_run, pdf_pages):
             cause = "citation_or_protocol_error"
         elif guard_ok is False or zero_ok is False:
             cause = "negative_guard_violation"
-        elif not zero_embedding:
+        elif zero_embedding is False:
             cause = "citation_or_protocol_error"
         elif wrong_binding or (hit is False and _wrong_retrieval_scope(case, pred)):
             cause = "scope_or_period_mismatch"
