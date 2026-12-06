@@ -28,7 +28,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from financial_report_rag.generation.context_formatter import ContextFormatConfig  # noqa: E402
-from financial_report_rag.retrieval.index_identity import read_index_identity  # noqa: E402
+from financial_report_rag.retrieval.index_identity import default_index_dir, read_index_identity  # noqa: E402
 from financial_report_rag.generation.llm_client import DEFAULT_MAX_TOKENS, OpenAIChatClient, OpenAIChatConfig  # noqa: E402
 from financial_report_rag.generation.answer_service import answer_question, default_deepseek_model  # noqa: E402
 from financial_report_rag.generation.provider import resolve_provider_route  # noqa: E402
@@ -59,7 +59,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--sleep-seconds", type=float, default=0.0)
 
-    parser.add_argument("--index-dir", default=os.getenv("FINANCIAL_RAG_INDEX_DIR", "data/processed/indexes/bge_large_zh_v15"))
+    parser.add_argument("--index-dir", help="覆盖环境变量或默认发现的索引目录。")
     parser.add_argument("--index-type", choices=["flat", "ivf", "hnsw"], default="flat")
     parser.add_argument("--bm25-path", default="")
     parser.add_argument("--retrieval-mode", choices=["bm25", "auto", "hybrid"], default="bm25",
@@ -98,12 +98,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--summary-evidence-pack", action="store_true", help="仅对 summary 题启用证据包压缩和专属 prompt。")
     parser.add_argument("--summary-evidence-points-per-context", type=int, default=6)
     parser.add_argument("--summary-evidence-max-chars", type=int, default=7000)
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.index_dir is None:
+        args.index_dir = str(default_index_dir(ROOT))
+    return args
 
 
 def resolve_path(path_text: str) -> Path:
     """把项目相对路径解析为绝对路径。"""
-    path = Path(path_text)
+    path = Path(path_text).expanduser()
     if path.is_absolute():
         return path
     return ROOT / path

@@ -19,7 +19,7 @@ if str(SRC) not in sys.path:
 
 from financial_report_rag.generation.answer_service import FLASH_BASE_URL, answer_question, default_deepseek_model  # noqa: E402
 from financial_report_rag.generation.llm_client import DEFAULT_MAX_TOKENS, OpenAIChatClient, OpenAIChatConfig  # noqa: E402
-from financial_report_rag.retrieval.index_identity import read_index_identity  # noqa: E402
+from financial_report_rag.retrieval.index_identity import default_index_dir, read_index_identity  # noqa: E402
 from financial_report_rag.retrieval.query_service import persist_query_record  # noqa: E402
 
 
@@ -27,7 +27,7 @@ from financial_report_rag.retrieval.query_service import persist_query_record  #
 class DemoConfig:
     """Cache the configured mode and selected index identity."""
 
-    index_dir: str = "data/processed/indexes/bge_large_zh_v15"
+    index_dir: str
     index_type: str = "flat"
     bm25_path: str = ""
     index_identity: str = ""
@@ -117,9 +117,11 @@ def apply_page_style() -> None:
 def sample_questions() -> dict[str, tuple[str, str]]:
     """提供可以一键填入的演示问题。"""
     return {
-        "事实型": ("fact", "比亚迪2026 Q1 营收多少"),
-        "对比型": ("compare", "保利发展 vs 华发股份，哪家公司2025年实现营收更高"),
-        "汇总型": ("summary", "新型储能政策对发展目标、应用场景、技术路线和市场机制是如何安排的？"),
+        "单项事实": ("auto", "比亚迪2023年营收有多少？请按年报数字报到元。"),
+        "确定性计算": ("auto", "长安汽车2024年研发人员数量比2023年增加多少人？同比增长率是多少？"),
+        "跨公司对比": ("auto", "比亚迪和上汽集团2025年末总资产分别是多少元？请按合并口径对比。"),
+        "原因分析": ("auto", "上汽2023年经营活动产生的现金流量净额为何同比增长？请把原文事实与推断分开。"),
+        "越期拒答": ("auto", "长安汽车2026年一季度营业收入是多少？"),
     }
 
 
@@ -345,8 +347,8 @@ def main() -> None:
     with st.sidebar:
         st.header("运行配置")
         selected_directory = st.text_input(
-            "索引目录", value=os.environ.get("FINANCIAL_RAG_INDEX_DIR", DemoConfig.index_dir), key="index_directory",
-            help="明确选择已有索引目录；不会自动换到其他索引。",
+            "索引目录", value=str(default_index_dir(ROOT)), key="index_directory",
+            help="默认发现正式索引。此处可以改为其他已建好的索引目录。",
         )
         try:
             selected_path = Path(selected_directory).expanduser()
@@ -385,7 +387,7 @@ def main() -> None:
     )
     query = st.text_area(
         "问题",
-        value=st.session_state.get("query", "比亚迪2026 Q1 营收多少"),
+        value=st.session_state.get("query", samples["单项事实"][1]),
         height=90,
     )
     run = st.button("开始问答", type="primary", width="stretch", disabled=identity is None)

@@ -239,12 +239,15 @@ def _plain_markdown(text):
     return re.sub(r"([\\\[\]<>])", r"\\\1", " ".join(text.split()))
 
 
+_NON_UNIT_LABELS = {"原文短语", "短语", "文本", "无", "不适用"}
+
+
 def _render_grounded(result):
     facts = []
     for item in result["facts"]:
         summary = " · ".join(_plain_markdown(item[key]) for key in ("company", "period", "scope", "label") if item[key])
         value, unit = item["value"].strip(), item["unit"].strip()
-        if unit and not value.endswith(unit):
+        if unit and unit not in _NON_UNIT_LABELS and not value.endswith(unit):
             value += unit
         value = _plain_markdown(value)
         facts.append(f"- {summary} {value} {_citation_suffix([item['ref']])}")

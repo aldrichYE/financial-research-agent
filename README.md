@@ -1,14 +1,70 @@
-# 金融研报 RAG 问答系统
+# 汽车财报 RAG 问答
 
-本项目面向金融研报和政策 PDF 问答场景，针对多栏排版、表格连续、页码证据定位和跨文档汇总等问题，设计并实现了一套可评测、可演示的 RAG 系统。
+面向比亚迪、上汽集团和长安汽车年报的查数、比较、原文解释与确定性计算。当前正式流程使用 **纯 BM25 结构化表格／正文双通道 + DeepSeek API**。本机只运行 PDF 解析、分词与检索，无需运行 Ollama、Embedding 或重排模型。生成结果经 N1a 原文逐字锚定和物理页引用核验，计算由 Python `Decimal` 执行。
 
-当前正式路线：
+## MacBook Air 本地启动
 
-```text
-PDF 解析 -> 表格保护切块 -> FAISS Dense 索引 + BM25 索引
-        -> 按问题类型路由召回 -> Cross-Encoder rerank
-        -> 父文档扩展 -> 证据约束生成 -> 规则评测 + LLM Judge
+**1. 安装依赖，配置生成凭据。** 在项目根目录运行。只检索时可跳过 `.env`。
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 ```
+
+如需生成，在本机忽略的 `.env` 中设置：
+
+```dotenv
+DEEPSEEK_API_KEY='替换为你的密钥'
+DEEPSEEK_MODEL=deepseek-chat
+```
+
+```bash
+set -a
+source .env
+set +a
+```
+
+**2. 选用现有索引或一键建库。** 已有 v3 时可直接进入第 3 步。为新 PDF 建库时，将可选中文字的年报放到 `data/raw/my_reports/`，为本次构建指定新目录。
+
+```bash
+python scripts/retrieval/build_bm25_corpus.py \
+  --pdf-dir data/raw/my_reports --output-dir data/processed/bm25_my_reports/index
+export FINANCIAL_RAG_INDEX_DIR="$PWD/data/processed/bm25_my_reports/index"
+```
+
+默认先查 `data/processed/bm25_auto_2023_2025_stage5a_v3/index`，其次选最近写入登记清单且构建完成的 `bm25_*/index`。Git 工作树也会查主检出的数据目录。已有旧索引可通过环境变量、CLI `--index-dir` 或页面侧栏显式选用。
+
+**3. 打开页面或运行 CLI。** 页面默认只检索，可点击事实、计算、对比、原因解释和越期示例。查看证据后取消“只检索证据”即可调用 DeepSeek。
+
+```bash
+streamlit run demo/app.py
+```
+
+```bash
+python scripts/generation/generate_answers.py --dry-run --retrieval-mode bm25 \
+  --query '比亚迪2023年营收有多少？请按年报数字报到元。' \
+  --output /tmp/financial-answer.jsonl
+```
+
+移除 `--dry-run` 即可生成回答。示例使用比亚迪、上汽和长安 2023–2025 年报，索引需要包含这些原件。任一公司或年份超出当前索引时，回答会说明证据缺口。
+
+## 冻结评测
+
+以下命令使用同一套正式问答服务和确定性评分。每轮将原始预测、评分 JSON 与 Markdown 报告写入新时间戳目录 `work/eval_runs/`。去掉 `--dry-run` 会调用 DeepSeek，`--max-requests` 可限制请求数。由于两套金标的来源页绑定到指定原件，复测须使用收录这 9 份年报的 v3 索引。
+
+```bash
+INDEX="${FINANCIAL_RAG_INDEX_DIR:-data/processed/bm25_auto_2023_2025_stage5a_v3/index}"
+python scripts/evaluation/run_benchmark.py --index-dir "$INDEX" --dry-run
+python scripts/evaluation/run_benchmark.py --index-dir "$INDEX" \
+  --eval data/eval/auto_financial_holdout_v1.jsonl --dry-run
+```
+
+| 题集与版本 | 最终送模证据命中 | 真实严格通过 |
+|---|---:|---:|
+| 24 题冻结主基准，Stage-4 v2 | 10/21 | 11/24 |
+| 24 题冻结主基准，Stage-5A v3 | 21/21 | 20/24 |
+<!-- stage6-results -->
 
 ## 历史基线结果
 
@@ -67,47 +123,9 @@ scripts/                  数据处理、索引构建、检索评测、生成评
 src/financial_report_rag/  可复用核心代码
 ```
 
-## 环境准备
+## 历史实验与可选索引命令
 
-使用 Python 3.11 或以上，在项目根目录创建虚拟环境：
-
-```bash
-cd /path/to/financial_research_assistant
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-```
-
-本地模型默认放在：
-
-```text
-models/bge-large-zh-v1.5
-models/bge-reranker-v2-m3
-```
-
-如果需要调用生成模型，设置 OpenAI-compatible API：
-
-```bash
-export DEEPSEEK_API_KEY="你的 key"
-export OPENAI_BASE_URL="https://api.deepseek.com"
-export OPENAI_MODEL="deepseek-chat"
-```
-
-## 运行 Demo
-
-Demo 支持输入问题、展示路由策略、召回证据、引用来源和最终回答。没有 API Key 时也可以使用 dry-run 模式，只看检索证据和 prompt。
-
-```bash
-cd /path/to/financial_research_assistant
-source .venv/bin/activate
-FINANCIAL_RAG_INDEX_DIR=/absolute/path/to/index streamlit run demo/app.py
-```
-
-更多说明见 [docs/demo.md](docs/demo.md)。
-
-## 常用命令
-
-原生表事实处理已接入正式入口，使用单一策略参数 `--table-strategy native_facts`。
+以下命令用于复现实验和构建可选索引。日常财报问答使用上面的纯 BM25 入口。
 已审核的单页两列键值表，以及经显式来源审读的单层年度比较原生片段生成完整事实；
 年度片段仅覆盖自身原生行，不自动连接下一页，不将片段完整等同于逻辑整表完整。
 不支持的表型或来源关联不完整的表进入
