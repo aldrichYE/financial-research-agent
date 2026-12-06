@@ -13,6 +13,7 @@ from ..retrieval.evidence import assess_query_coverage
 
 _SCOPE = {"consolidated": "合并", "parent": "母公司", "unspecified": "未注明"}
 _CAUSE = re.compile(r"主要[是为系因]|(?:主要|变动|增加|增长|下降|减少)原因|(?:系|由于).+所致|由于|受.+影响|所致")
+_SENTENCE = re.compile(r"[^。！？；]+[。！？；]?")
 _METRIC_ALIAS = {
     "revenue": ("营业收入", "营业总收入", "营收"),
     "operating_cost": ("营业成本", "营业总成本"),
@@ -90,13 +91,16 @@ def _proven_explanations(target, narrative):
         if item.get("kind") != "source_fact":
             continue
         for ref, quote in zip(item["refs"], item["quotes"], strict=True):
-            normalized = "".join(quote.split())
-            key = ref, normalized
-            if (ref in refs and key not in seen and _CAUSE.search(normalized)
-                    and any(term in normalized for term in terms)):
-                seen.add(key)
-                # Display only the anchored source passage for causation, never the model's paraphrase.
-                proofs.append({"kind": "source_fact", "point": quote, "refs": [ref], "quotes": [quote]})
+            if ref not in refs:
+                continue
+            for match in _SENTENCE.finditer(quote):
+                sentence = match[0].strip()
+                normalized = "".join(sentence.split())
+                key = ref, normalized
+                if key not in seen and _CAUSE.search(normalized) and any(term in normalized for term in terms):
+                    seen.add(key)
+                    # The signed sentence is a continuous slice of the anchored quote.
+                    proofs.append({"kind": "source_fact", "point": sentence, "refs": [ref], "quotes": [sentence]})
     return proofs
 
 

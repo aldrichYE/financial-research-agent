@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 import pymupdf
 from streamlit.testing.v1 import AppTest
 
+from financial_report_rag.facts.answer_path import _proven_explanations
 from financial_report_rag.facts.fact_executor import execute_plan
 from financial_report_rag.facts.fact_store import connect_fact_store
 from financial_report_rag.facts.query_plan import build_query_plan
@@ -92,6 +93,13 @@ def offline_model(quote=CAUSE):
 
 
 class CitationColumnTests(unittest.TestCase):
+    def test_adjacent_causal_sentence_about_another_metric_is_not_signed(self):
+        adjacent = "本年度营业收入下降。财务费用变化主要系汇兑损失增加所致。"
+        target = {"allowed_doc_ids": ["saic_2024"], "metric_labels": ["营业收入"], "metrics": ["revenue"]}
+        result = {"references": [{"ref_id": "资料1", "doc_id": "saic_2024"}],
+                  "analysis": [{"kind": "source_fact", "refs": [1], "quotes": [adjacent]}]}
+        self.assertEqual(_proven_explanations(target, result), [])
+
     def test_percent_outside_both_year_value_columns_does_not_bind(self):
         quote = "| 营业收入 | 100 | 80 | 25% |"
         body = "\n".join(("| 项目 | 2024年度 | 2023年度 | 同比 |", "| --- | --- | --- | --- |", quote))
