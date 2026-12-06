@@ -10,14 +10,15 @@ import uuid
 
 from financial_report_rag.generation.context_formatter import ContextFormatConfig, format_contexts
 from .evidence import assess_query_coverage, configure_context_for_index
-from .routed_retriever import RoutedRetrievalOutput, normalize_question_type
+from .routed_retriever import RoutedRetrievalOutput, RoutedRetriever, normalize_question_type
 
 
 _QUERY_LOCK_INITIALIZATION = threading.Lock()
 
 
 def run_evidence_query(retriever, query: str, question_type: str = "fact", *, index_identity: dict, retrieve=None,
-                       question_id="demo_001", context_config=None, observation=None) -> dict:
+                       question_id="demo_001", context_config=None, observation=None,
+                       as_of_date=None, version_registry=None) -> dict:
     """Use one coverage decision for candidate selection and evidence validation."""
     # Streamlit caches retrievers across sessions. Keep this call's request-list
     # boundary, retrieval and context assembly together; otherwise another query
@@ -30,11 +31,13 @@ def run_evidence_query(retriever, query: str, question_type: str = "fact", *, in
     with lock:
         return _run_evidence_query(retriever, query, question_type,
                                    index_identity=index_identity, retrieve=retrieve,
-                                   question_id=question_id, context_config=context_config, observation=observation)
+                                   question_id=question_id, context_config=context_config, observation=observation,
+                                   as_of_date=as_of_date, version_registry=version_registry)
 
 
 def _run_evidence_query(retriever, query: str, question_type: str, *, index_identity: dict, retrieve=None,
-                       question_id="demo_001", context_config=None, observation=None) -> dict:
+                       question_id="demo_001", context_config=None, observation=None,
+                        as_of_date=None, version_registry=None) -> dict:
     """Build a receipt for one query while holding the retriever lock."""
     if not query.strip():
         raise ValueError("请输入问题")
@@ -47,18 +50,25 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
     # 先用选定索引登记的公司和报告期判断是否需要检索。
     prepare_started = time.perf_counter()
     coverage = assess_query_coverage(query, getattr(retriever, "metadata", []),
-                                     inventory=getattr(retriever, "documents", None))
+                                     inventory=getattr(retriever, "documents", None),
+                                     as_of_date=as_of_date, version_registry=version_registry,
+                                     version_metadata=getattr(retriever, "version_metadata", None))
     if observation is None:
         observation = {}
     observation.update(query=query, mode_requested=mode, coverage=coverage,
                        prepare_ms=(time.perf_counter() - prepare_started) * 1000)
+    governance = coverage.get("governance")
+    active = set(governance["active_doc_ids"]) if governance else None
     company_docs = set(coverage.get("matched_doc_ids", []))
     company_slots = {company: set(ids) for company, ids in coverage.get("matched_company_doc_ids", {}).items()}
     if not coverage["allow_context"]:
         routed = RoutedRetrievalOutput.skipped_for_coverage(query, question_type, mode, coverage)
         config = ContextFormatConfig()
     else:
-        scope = {"allowed_doc_ids": company_docs} if company_docs else {}
+        allowed = company_docs if company_docs else active
+        scope = {"allowed_doc_ids": allowed} if allowed is not None else {}
+        if governance and not retrieve and isinstance(retriever, RoutedRetriever):
+            scope["_coverage"] = coverage
         if len(company_slots) >= 2:
             scope["company_doc_ids"] = company_slots
         retrieval_started = time.perf_counter()
@@ -86,7 +96,9 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
     for item in routed.results:
         # code 初始为空；只有候选不符合范围要求时才设置拒绝原因。
         code = None
-        if company_docs and item.chunk.get("doc_id") not in company_docs:
+        if active is not None and item.chunk.get("doc_id") not in active:
+            code = "query_document_version_excluded"
+        elif company_docs and item.chunk.get("doc_id") not in company_docs:
             code = "query_company_mismatch" if item.chunk.get("doc_id") in known_docs else "query_company_unverified"
         if code:
             rejected.append({"chunk_id": item.chunk.get("chunk_id", ""), "doc_id": item.chunk.get("doc_id"),

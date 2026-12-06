@@ -76,12 +76,12 @@ def source_page_counts(identity):
     return counts
 
 
-def predict(question_id, query, retriever, identity, client_factory, dry_run):
+def predict(question_id, query, retriever, identity, client_factory, dry_run, *, as_of_date=None, version_registry=None):
     before = retriever.retrieval_calls
     started = time.perf_counter()
     result, execution = answer_question(
         lambda: retriever, query, "auto", question_id=question_id, index_identity=identity,
-        client_factory=client_factory, dry_run=dry_run,
+        client_factory=client_factory, dry_run=dry_run, as_of_date=as_of_date, version_registry=version_registry,
     )
     record = execution["record"] if execution else {}
     stages = current_trace_stages(result["pipeline_trace"])

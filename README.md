@@ -89,6 +89,19 @@ python scripts/generation/generate_answers.py --index-dir "$HYBRID_INDEX" \
 - `--dry-run` 跳过 DeepSeek 生成。云端模式仍会编码查询；BM25 dry-run 可完全离线。
 - 真实对照使用同一题集分别运行 `--index-dir "$BM25_INDEX" --retrieval-mode bm25` 和 `--index-dir "$HYBRID_INDEX" --retrieval-mode hybrid`，检查报告中的实际模式和 Top5／最终证据命中。
 
+## 历史时点与反馈回归
+
+页面侧栏的「截止时点」只使用当日或此前已经登记披露的有效报告。选择截止日时，缺少可核验披露日的报告会被排除。版本登记表按索引中的 `doc_id` 填写，可用 `documents` 包装。单个条目可填写 `report_version`、`version_rank`、`filing_date`、`status`、`supersedes_doc_id` 和 `restatement_note`。省略截止日及额外登记表时，既有无版本元数据的索引沿用原检索行为。
+
+```bash
+python scripts/generation/generate_answers.py --dry-run --retrieval-mode bm25 \
+  --query '上汽2024年末总资产是多少？' --as-of-date 2025-05-01 \
+  --version-registry report_versions.json --output /tmp/historical.jsonl \
+  --trace-output /tmp/historical-traces.jsonl
+```
+
+在答复下提交反馈会将评价与当前 Run ID 绑定。命令行可调用 `scripts/evaluation/manage_feedback.py --help`，依次使用 `submit`、`triage`、`mark-fixed`、`promote` 和 `verify`。日志和独立回归题默认保存在 `work/feedback/`。`promote --case-json` 接受与冻结题集相同的证据和预期字段。`verify --mode replay --verification-trace <文件> --verification-run-id <ID>` 可验证修复后已落盘的 Trace，`--mode dry-run` 只复测 BM25 证据，`--mode live` 会调用已配置的模型。
+
 ## 冻结评测
 
 以下命令使用同一套正式问答服务和确定性评分。每轮将原始预测、评分 JSON 与 Markdown 报告写入新时间戳目录 `work/eval_runs/`。去掉 `--dry-run` 会调用 DeepSeek，`--max-requests` 可限制请求数。由于两套金标的来源页绑定到指定原件，复测须使用收录这 9 份年报的 v3 索引。

@@ -435,7 +435,8 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
 
 
 def answer_question(retriever_factory, query, question_type="auto", *, index_identity, client_factory,
-                    question_id="demo_001", context_config=None, summary_config=None, dry_run=False):
+                    question_id="demo_001", context_config=None, summary_config=None, dry_run=False,
+                    as_of_date=None, version_registry=None):
     """Run one query. The second return value is its retrieval receipt for UI/CLI auditing."""
     observation = {}
     requested_type = question_type
@@ -461,7 +462,8 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
             question_type = "compare" if len(coverage.get("matched_company_doc_ids", {})) >= 2 else "fact"
         classify_ms = (time.perf_counter() - classify_started) * 1000
         execution = run_evidence_query(retriever, query, question_type, index_identity=index_identity,
-                                       question_id=question_id, context_config=context_config, observation=observation)
+                                       question_id=question_id, context_config=context_config, observation=observation,
+                                       as_of_date=as_of_date, version_registry=version_registry)
     except (Exception, SystemExit) as exc:
         result = _error(_base_result(query, question_type, index_identity), "retrieval",
                         "所选索引检索或证据回读失败。", exc)
