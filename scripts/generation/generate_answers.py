@@ -64,6 +64,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-agent-steps", type=int, choices=range(3), default=2, help="最多补检 0 至 2 步。")
     parser.add_argument("--as-of-date", help="只使用该日期已披露的有效报告，格式 YYYY-MM-DD。")
     parser.add_argument("--version-registry", type=Path, help="可选的报告版本登记表 JSON。")
+    parser.add_argument("--kb-version", help="固定受管 KB 的历史快照版本。")
     parser.add_argument("--index-dir", help="覆盖环境变量或默认发现的索引目录。")
     parser.add_argument("--index-type", choices=["flat", "ivf", "hnsw"], default="flat")
     parser.add_argument("--bm25-path", default="")
@@ -271,23 +272,31 @@ def main() -> None:
         raise SystemExit("没有可处理的问题。")
 
     @lru_cache(maxsize=1)
+    def retriever_for(path):
+        settings = argparse.Namespace(**vars(args))
+        settings.index_dir = path
+        settings.kb_version = None
+        return build_retriever(settings)
+
     def retriever():
         if index_problem is not None:
             raise index_problem
-        return build_retriever(args)
+        return retriever_for(identity["index_dir"])
 
     @lru_cache(maxsize=1)
     def client():
         return build_llm_client(args)
 
     directory = resolve_path(args.index_dir)
-    index_problem = None
-    try:
-        identity = read_index_identity(directory, index_type=args.index_type,
-                                       bm25_path=resolve_path(args.bm25_path) if args.bm25_path else None)
-    except (OSError, ValueError, TypeError) as index_error:
-        identity = {"index_dir": str(directory)}
-        index_problem = index_error
+    def pin_index():
+        try:
+            return read_index_identity(directory, index_type=args.index_type,
+                                       kb_version=getattr(args, "kb_version", None),
+                                       bm25_path=resolve_path(args.bm25_path) if args.bm25_path else None), None
+        except (OSError, ValueError, TypeError) as error:
+            return {"index_dir": str(directory)}, error
+
+    identity, index_problem = pin_index()
     output_path = resolve_path(args.output)
     trace_path = resolve_path(args.trace_output) if args.trace_output else None
     if trace_path:
@@ -302,6 +311,8 @@ def main() -> None:
             print(f"生成预算已用 {used}/{args.max_requests}，剩余 {len(questions) - index + 1} 题未运行。")
             break
         remaining = args.max_requests - used if not args.dry_run and args.max_requests is not None else None
+        if index > 1 and not getattr(args, "kb_version", None) and (directory / "current.json").is_file():
+            identity, index_problem = pin_index()
         row = generate_one(question, retriever, client, identity, args, remaining_requests=remaining)
         used += row["generation_requests"]
         failed |= row["status"] == "error"

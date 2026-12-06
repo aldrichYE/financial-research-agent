@@ -109,7 +109,7 @@ class PureBm25CorpusTests(unittest.TestCase):
                 read_index_identity(directory)
 
     def test_modes_and_ui(self):
-        with patch(f"{ROUTED}.FlagEmbeddingModel") as embed, patch(f"{ROUTED}.load_faiss_index") as faiss:
+        with patch(f"{ROUTED}.FlagEmbeddingModel") as embed, patch(f"{ROUTED}.open_vector_store") as faiss:
             bm25 = self.retriever().retrieve("经营活动现金净额")
             auto = self.retriever("auto").retrieve("经营活动现金净额")
             with self.assertRaisesRegex(RuntimeError, "^BM25-only index has no dense vectors$"):

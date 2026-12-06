@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -301,7 +302,7 @@ class CloudRoutingAndAppTests(unittest.TestCase):
 
     def test_dimension_mismatch_refused_before_cloud_request(self):
         router = self.router("dense")
-        router.index = type("WrongIndex", (), {"d": 512, "ntotal": len(router.metadata)})()
+        router.vector_store = SimpleNamespace(dimension=512)
         with patch.object(FlagEmbeddingModel, "_cloud_request") as remote:
             with self.assertRaisesRegex(EmbeddingUnavailableError, "FAISS 维度"):
                 router.retrieve("经营活动现金净额")

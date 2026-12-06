@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 import pymupdf
 
-from financial_report_rag.evaluation.benchmark import _gold_evidence, render_report, score_case, summarize
+from financial_report_rag.evaluation.benchmark import VerifiedSourcePages, _gold_evidence, render_report, score_case, summarize
 from financial_report_rag.generation.answer_service import answer_question, default_deepseek_model
 from financial_report_rag.pipeline_trace import (
     PIPELINE_STAGES, attach_judge_stage, current_trace_stages, evidence_for_scoring,
@@ -66,13 +66,15 @@ def load_cases(path):
 
 def source_page_counts(identity):
     documents = json.loads(Path(identity["manifest_path"]).read_text(encoding="utf-8"))["documents"]
-    counts = {}
+    counts = VerifiedSourcePages()
     for doc in documents:
         source = Path(doc["source"]).resolve(strict=True)
         if file_sha256(source) != doc["source_sha256"]:
             raise ValueError(f"原件哈希与索引不符 {source}")
         with pymupdf.open(source) as pdf:
             counts[str(source)] = len(pdf)
+        if identity.get("is_managed_kb") and doc.get("source_filename"):
+            counts.filenames[str(source)] = doc["source_filename"]
     return counts
 
 
@@ -113,7 +115,7 @@ def run(args):
         raise ValueError("--max-requests 须为非负整数")
     dataset = args.eval.resolve()
     cases = load_cases(dataset)
-    identity = read_index_identity(args.index_dir)
+    identity = read_index_identity(args.index_dir, kb_version=getattr(args, "kb_version", None))
     pdf_pages = source_page_counts(identity)
     retriever = MeasuredRetriever(RoutedRetrieverConfig(index_dir=identity["index_dir"], retrieval_mode=args.retrieval_mode,
                                                                  embedding_backend=args.embedding_backend,
@@ -253,6 +255,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--eval", type=Path, default=ROOT / "data/eval/auto_financial_benchmark_v1.jsonl")
     parser.add_argument("--index-dir", type=Path, required=True)
+    parser.add_argument("--kb-version", help="固定本轮评测的受管 KB 历史快照")
     parser.add_argument("--agent-mode", choices=["off", "auto"], default="off")
     parser.add_argument("--max-agent-steps", type=int, choices=range(3), default=2)
     parser.add_argument("--dry-run", action="store_true")

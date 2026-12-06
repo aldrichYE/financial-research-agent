@@ -4,11 +4,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 
 
 BM25_INDEX_SCHEMA = "financial.bm25_index.v1"
 HYBRID_INDEX_SCHEMA = "financial.hybrid_index.v1"
+KB_VERSION_RE = re.compile(r"kb_v[0-9]{4,}_[0-9a-f]{12}")
 
 
 _PROCESSED = Path("data/processed")
@@ -83,7 +85,6 @@ def default_index_dir(base_dir: str | Path) -> Path:
 def hybrid_embedding_config(receipt):
     """Require a complete, cloud-declared vector identity before loading a model."""
     from .embeddings import cloud_embedding_config, embedding_config_from_manifest, is_cloud_embedding
-    import re
 
     embedding = receipt.get("embedding")
     if (receipt.get("status") != "complete" or receipt.get("index_mode") != "hybrid"
@@ -102,9 +103,51 @@ def _file_hash(path: Path) -> str:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-def read_index_identity(index_dir: str | Path, *, index_type: str = "flat", bm25_path: str | Path | None = None) -> dict:
+def read_kb_history(root):
+    """Read committed JSONL records while allowing an interrupted final append."""
+    path = root / "history.jsonl"
+    if not path.is_file():
+        return []
+    data = path.read_bytes()
+    return [json.loads(line) for line in data[:data.rfind(b"\n") + 1].splitlines()]
+
+
+def resolve_snapshot(index_dir, kb_version=None):
+    """Pin a managed snapshot using one atomic pointer read."""
+    root = Path(index_dir).expanduser().resolve()
+    if kb_version is None and root.parent.name == "snapshots" and KB_VERSION_RE.fullmatch(root.name):
+        if (root / "catalog.json").is_file():
+            return root, root.parent.parent, root.name
+    pointer = root / "current.json"
+    if not pointer.is_file() and kb_version is None:
+        return root, None, None
+    current = json.loads(pointer.read_text(encoding="utf-8"))["kb_version_id"] if pointer.is_file() else None
+    version = kb_version if kb_version is not None else current
+    if not isinstance(version, str) or not KB_VERSION_RE.fullmatch(version):
+        raise ValueError("无效的 kb_version_id")
+    if version != current and version not in {row["kb_version_id"] for row in read_kb_history(root)}:
+        raise ValueError(f"所选 KB 快照尚未发布或不存在：{version}")
+    directory = root / "snapshots" / version
+    if directory.resolve() != directory or not (directory / "catalog.json").is_file():
+        raise ValueError(f"所选 KB 快照不存在：{version}")
+    return directory, root, version
+
+
+def snapshot_trace_fields(identity):
+    return {
+        "kb_root": identity.get("kb_root"), "kb_version_id": identity.get("kb_version_id"),
+        "snapshot_dir": identity.get("snapshot_dir"),
+        "vector_backend": identity.get("vector_backend") or (
+            "bm25" if identity.get("index_mode") == "bm25" else "faiss" if identity.get("index_dir") else None),
+    }
+
+
+def read_index_identity(index_dir: str | Path, *, index_type: str = "flat", bm25_path: str | Path | None = None,
+                        kb_version: str | None = None) -> dict:
     """Return verified on-disk identity, or raise without choosing another index."""
-    directory = Path(index_dir).expanduser().resolve()
+    directory, kb_root, version = resolve_snapshot(index_dir, kb_version)
+    if version and bm25_path and Path(bm25_path).expanduser().resolve() != directory / "bm25.pkl":
+        raise ValueError("受管 KB 必须使用同一快照中的 BM25")
     receipt_path = directory / "index_manifest.json"
     if not receipt_path.is_file():
         raise ValueError(f"所选索引缺少 index_manifest.json：{directory}")
@@ -115,14 +158,35 @@ def read_index_identity(index_dir: str | Path, *, index_type: str = "flat", bm25
         raise ValueError(f"所选索引尚未完成：{receipt.get('status')}")
     bm25_only = receipt.get("schema") == BM25_INDEX_SCHEMA
     hybrid = receipt.get("schema") == HYBRID_INDEX_SCHEMA
-    cloud = hybrid_embedding_config(receipt) if hybrid else None
+    vector = receipt.get("vector_store") or {}
+    vector_backend = "bm25" if bm25_only else vector.get("backend", "faiss")
+    managed = bool(version or receipt.get("kb_version_id"))
+    if version and receipt.get("kb_version_id") != version:
+        raise ValueError("KB 快照版本与 manifest 不一致")
+    offline = managed and receipt.get("embedding", {}).get("backend") == "deterministic"
+    cloud = hybrid_embedding_config(receipt) if hybrid and not offline else None
     if hybrid:
-        faiss = receipt.get("faiss")
-        if (index_type != "flat" or not isinstance(faiss, dict) or faiss.get("type") != "flat"
-                or faiss.get("metric") != "ip" or faiss.get("dimension") != cloud.dimension
-                or type(receipt.get("chunk_count")) is not int or receipt["chunk_count"] < 1
-                or faiss.get("ntotal") != receipt["chunk_count"]):
-            raise ValueError("云端混合索引的 FAISS 类型、维度或数量与登记不匹配")
+        dimension = receipt.get("embedding", {}).get("dimension")
+        count = receipt.get("chunk_count")
+        if (index_type != "flat" or type(dimension) is not int or dimension <= 0
+                or type(count) is not int or count < (0 if managed else 1)):
+            raise ValueError("混合索引维度或数量无效")
+        if vector_backend == "faiss":
+            faiss = receipt.get("faiss") or {}
+            if (faiss.get("type") != "flat" or faiss.get("metric") != "ip"
+                    or faiss.get("dimension") != dimension or faiss.get("ntotal") != count):
+                raise ValueError("云端混合索引的 FAISS 类型、维度或数量与登记不匹配")
+        elif vector_backend == "qdrant":
+            from .vector_backends import qdrant_settings
+
+            qdrant_settings(vector)
+            if (vector.get("dimension") != dimension or vector.get("count") != count
+                    or not re.fullmatch(r"kb_[A-Za-z0-9_]+", vector.get("collection_name", ""))
+                    or (managed and (vector.get("kb_version_id") != receipt.get("kb_version_id")
+                                     or vector["collection_name"] != f"kb_{receipt['kb_version_id']}"))):
+                raise ValueError("Qdrant 集合、维度或点数与登记不一致")
+        else:
+            raise ValueError(f"未知向量后端：{vector_backend}")
     if bm25_only:
         if receipt.get("index_mode") != "bm25" or receipt.get("status") != "complete":
             raise ValueError("纯 BM25 索引必须登记 index_mode=bm25 和 status=complete")
@@ -140,8 +204,22 @@ def read_index_identity(index_dir: str | Path, *, index_type: str = "flat", bm25
         "chunks_meta.jsonl": directory / "chunks_meta.jsonl",
         "bm25.pkl": Path(bm25_path).expanduser().resolve() if bm25_path else directory / "bm25.pkl",
     }
-    if not bm25_only:
-        artifacts = {f"faiss_{index_type}.index": directory / f"faiss_{index_type}.index", **artifacts}
+    if vector_backend == "faiss":
+        name = vector.get("index_file", f"faiss_{index_type}.index")
+        if name != f"faiss_{index_type}.index":
+            raise ValueError("FAISS 索引文件名无效")
+        artifacts = {name: directory / name, **artifacts}
+    if managed:
+        artifacts["catalog.json"] = directory / "catalog.json"
+        if vector_backend == "faiss":
+            artifacts["vector_chunk_ids.json"] = directory / "vector_chunk_ids.json"
+    if vector_backend == "qdrant" and vector["storage_mode"] == "local":
+        storage = directory / "qdrant"
+        local_files = {str(file.relative_to(directory)): file for file in storage.rglob("*")
+                       if file.is_file() and file.name != ".lock"}
+        if "qdrant/meta.json" not in local_files:
+            raise ValueError("Qdrant 本机索引缺少 meta.json")
+        artifacts.update(local_files)
     recorded_hashes = receipt.get("artifact_sha256") or {}
     require_hashes = bm25_only or hybrid or receipt.get("schema") == "financial.mainline_index.v1"
     if require_hashes and not set(artifacts) <= set(recorded_hashes):
@@ -187,5 +265,13 @@ def read_index_identity(index_dir: str | Path, *, index_type: str = "flat", bm25
     if bm25_only:
         identity.update(index_mode="bm25", fact_chunk_count=0, model_digest=None, dimension=None,
                         table_chunk_count=receipt["table_chunk_count"], prose_chunk_count=receipt["prose_chunk_count"])
+    if hybrid and offline:
+        identity.update(index_mode="hybrid", table_chunk_count=receipt.get("table_chunk_count"),
+                        prose_chunk_count=receipt.get("prose_chunk_count"))
+    if kb_root is not None:
+        identity.update(kb_root=str(kb_root), kb_version_id=version, snapshot_dir=str(directory),
+                        vector_backend=vector_backend, is_managed_kb=True)
+    elif vector_backend == "qdrant":
+        identity["vector_backend"] = vector_backend
     identity["identity_id"] = hashlib.sha256(json.dumps(identity, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     return identity
