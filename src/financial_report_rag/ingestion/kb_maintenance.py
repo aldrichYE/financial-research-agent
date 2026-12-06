@@ -30,7 +30,7 @@ _BACKUP_SCHEMA = "financial.kb_backup.v1"
 _JOB_ID = re.compile(r"[a-f0-9]{32}")
 _PUBLISHED = {"publish", "rollback", "canary_promote"}
 _TERMINAL_FEEDBACK = {"verified_regression", "wont_fix"}
-_OPS = {"sessions_db": "sessions.sqlite", "ops_db": "ops.sqlite", "feedback_dir": "feedback",
+_OPS = {"sessions_db": "sessions.sqlite", "ops_db": "ops.sqlite", "memory_db": "memory.sqlite", "feedback_dir": "feedback",
         "gates_dir": "gates", "sample_pool": "sample_pool.jsonl", "trace_dir": "traces"}
 
 
@@ -377,7 +377,13 @@ def _copy_ops(root, staging, include_ops):
     if set(overrides) - set(_OPS):
         raise ValueError("未知运行数据备份项")
     for key, name in _OPS.items():
-        source = _existing_path(root, overrides.get(key), name)
+        selected = overrides.get(key)
+        if key == "memory_db" and selected is None:
+            selected = os.getenv("FINANCIAL_RAG_MEMORY_DB")
+            if not selected and not (root / name).exists():
+                restored = root / "ops" / name
+                selected = restored if restored.is_file() else Path("work/service") / name
+        source = _existing_path(root, selected, name)
         target = staging / "ops" / name
         if source.is_dir():
             if staging.is_relative_to(source):
@@ -385,6 +391,8 @@ def _copy_ops(root, staging, include_ops):
             _copy_tree(source, target, omit=(".feedback.lock", ".receipts.lock"))
         elif source.is_file():
             _copy_file(source, target, sqlite=key.endswith("_db"))
+            if key == "memory_db":
+                target.chmod(0o600)
         if target.exists():
             archived[key] = str(source)
     return archived
@@ -537,7 +545,11 @@ def _restore_ops(staging, mappings, previous, target, old_hashes, identities):
     for path in (ops / "traces").glob("*.jsonl"):
         _rewrite_lines(path, mappings)
     _restore_sqlite_records(ops / "sessions.sqlite", "turns", "turn_id", mappings)
+    _restore_sqlite_records(ops / "sessions.sqlite", "pinned_findings", "finding_id", mappings)
     _restore_sqlite_records(ops / "ops.sqlite", "runs", "run_id", mappings)
+    memory = ops / "memory.sqlite"
+    if memory.is_file():
+        memory.chmod(0o600)
     gates = GateStore(ops / "gates")
     key = gates.directory / ".receipt-key"
     if key.is_file():
@@ -557,7 +569,7 @@ def _restore_sqlite_records(db_path, table, row_id, mappings):
     with closing(sqlite3.connect(db_path)) as db, db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
             return
-        # SQL identifiers come from the two fixed schema call sites above.
+        # SQL identifiers come from the fixed schema call sites above.
         for key, data in db.execute(f"SELECT {row_id}, record FROM {table}").fetchall():
             record = json.loads(data)
             relocated = _relocate(record, mappings)

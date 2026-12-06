@@ -441,12 +441,14 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
                     index_dir=None, kb_version=None,
                     question_id="demo_001", context_config=None, summary_config=None, dry_run=False,
                     as_of_date=None, version_registry=None, agent_mode="off", max_agent_steps=2,
-                    session_id=None, session_rewrite=None, progress=None, answer_engine=None, rollout_bucket=None):
+                    session_id=None, session_rewrite=None, progress=None, answer_engine=None, rollout_bucket=None,
+                    context_mode="stateless", memory_context=None):
     """Run one query and optionally supplement a grounded answer within its original scope."""
     from ..agent.bounded_agent import run_bounded_agent, validate_agent_options
     from ..facts.answer_path import compose_fact_answer, explanation_coverage, run_fact_query
     from ..retrieval.index_identity import read_index_identity, snapshot_trace_fields
     from ..retrieval.routed_retriever import RoutedRetriever, RoutedRetrieverConfig
+    from ..service.context_mode import display_amounts, resolve_context
 
     validate_agent_options(agent_mode, max_agent_steps)
     index_identity = index_identity or {}
@@ -459,9 +461,29 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
     observation = {"progress": progress} if progress else {}
     requested_type = question_type
     classify_ms = None
+    memory = None
+    if memory_context is not None or context_mode != "stateless":
+        memory = resolve_context(query, context_mode, memory=memory_context, identity=index_identity,
+                                 as_of_date=as_of_date, session_id=session_id)
+        as_of_date = memory.as_of_date
+        session_rewrite = memory.rewrite
+        query = session_rewrite["standalone_query"]
+        if progress:
+            progress("rewrite", "applied" if session_rewrite["rewritten"] else "skipped")
+
+    def with_display(result):
+        if memory is not None and (conversions := display_amounts(result, memory.display_unit)):
+            result["display_amounts"] = conversions
+            lines = [f"- {' · '.join(_plain_markdown(item[key]) for key in ('company', 'period', 'label') if item.get(key))}"
+                     f" {item['display_value']} {item['display_unit']} {_citation_suffix([item['ref']])}"
+                     for item in conversions]
+            result["answer"] += "\n\n展示单位换算\n" + "\n".join(lines)
+        return result
 
     def snapshot(stage_query, result, execution, observed, answer_ms=None):
         actual_type = execution["record"]["question_type"] if execution else result.get("question_type", question_type)
+        if memory is not None:
+            observed = {**observed, "memory_context": memory.receipt}
         return build_pipeline_trace(query=stage_query, requested_type=requested_type, actual_type=actual_type,
                                     identity=index_identity, question_id=question_id, dry_run=dry_run,
                                     summary_config=summary_config, result=result, execution=execution,
@@ -469,6 +491,7 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
                                     session_id=session_id, session_rewrite=session_rewrite, rollout_bucket=rollout_bucket)
 
     def finish(result, execution, answer_ms=None):
+        with_display(result)
         trace = snapshot(query, result, execution, observation, answer_ms)
         result.update(run_id=trace["run_id"], pipeline_trace=trace)
         if execution:
@@ -480,10 +503,10 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
                                       _fixed_coverage=coverage)
 
         def answer(merged):
-            return answer_from_evidence(query, question_type, merged, client_factory=client_factory,
-                                        summary_config=summary_config, answer_engine=result.get("answer_engine"))
+            return with_display(answer_from_evidence(query, question_type, merged, client_factory=client_factory,
+                                                    summary_config=summary_config, answer_engine=result.get("answer_engine")))
 
-        if result.get("fact_layer") is None:
+        if result.get("fact_layer") is None and (memory is None or memory.shortcut is None):
             if progress:
                 progress("agent", "evaluating" if agent_mode == "auto" and not dry_run else "skipped")
             result, execution = run_bounded_agent(
@@ -494,6 +517,8 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
             result["rollout_bucket"] = rollout_bucket
         if session_id is not None or session_rewrite is not None:
             result.update(session_id=session_id, session_rewrite=session_rewrite)
+        if memory is not None:
+            result.update(memory.receipt, memory_constraint_updates=memory.updates)
         return result, execution
 
     def make_retriever():
@@ -501,6 +526,14 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
             return retriever_factory()
         kwargs = RoutedRetrieverConfig(index_dir=index_identity["index_dir"])
         return retriever_factory(kwargs) if retriever_factory else RoutedRetriever(kwargs)
+
+    if memory is not None and memory.shortcut is not None:
+        shortcut = dict(memory.shortcut)
+        code = shortcut.pop("code")
+        observation.update(query=query, coverage={"allow_context": False, "code": code})
+        result = _base_result(query, question_type, index_identity)
+        result.update(shortcut)
+        return finish(result, None)
 
     try:
         structured = run_fact_query(index_identity, query, question_type, as_of_date=as_of_date,

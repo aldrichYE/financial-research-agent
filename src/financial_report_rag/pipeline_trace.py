@@ -127,6 +127,7 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
         pin["rollout_bucket"] = rollout_bucket
     session = ({"session_id": session_id, "session_rewrite": session_rewrite}
                if session_id is not None or session_rewrite is not None else {})
+    memory = observed.get("memory_context") or {}
     record = execution["record"] if execution else {}
     routed = observed.get("routed")
     raw = record.get("retrieval_trace") or observed.get("failed_retrieval_trace") or getattr(routed, "trace", {})
@@ -209,15 +210,25 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
                     else "executed" if result.get("messages") or result.get("references") else "skipped")
     anchors = {r.get("ref_id") for r in result.get("references", [])}
     refs = {r.get("ref_id") for r in fmt.references} if fmt else set()
+    answer_version = "answer.existing_grounded_protocol.v1"
     if fact_layer is not None:
         answer_state = "error" if err else "executed"
+        answer_version = "answer.financial_facts.v1"
         refs.update(fact_layer["structured_reference_ids"])
+    elif memory and coverage["code"] in {"memory_recap", "memory_constraint"}:
+        answer_state = "executed"
+        answer_version = ("answer.session_recap.v1" if coverage["code"] == "memory_recap"
+                          else "answer.session_constraint.v1")
+        if result.get("recap"):
+            refs.update(r.get("ref_id") for r in result["recap"]["references"])
     citation_anchored = bool(anchors) and anchors <= refs
     reranked = (cloud_rerank["status"] == "completed" if cloud_rerank else bool(after_rerank) or "rerank" in durations)
     answer = {**_only(result, _ANSWER_FIELDS), "dry_run": dry_run, "citation_anchored": citation_anchored,
               "decimal_calculation_count": sum(c.get("status") == "verified" for c in result.get("calculations", [])),
               "scope_guard_applied": coverage_skip or targeted["enabled"] or bool(observed.get("rejections")) or
               bool(actual_type == "fact" and result.get("answer_engine") == "legacy" and result.get("messages"))}
+    if memory:
+        answer.update({key: result[key] for key in ("recap", "display_amounts") if key in result})
     stage8_prediction = {**answer, **exposed, "question_id": question_id, "retrieval_mode_requested": requested,
                          "retrieval_calls": observed.get("retrieval_calls", 0), "embedding_usage": usage}
     parent_ids = _ids(parents)
@@ -246,7 +257,7 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
         _node("prepare", "executed" if "coverage" in observed else "error", "prepare.coverage.v1",
               ms=observed.get("prepare_ms"), inputs={"query": query},
               output={"query": query.strip() if fact_layer is not None else normalized,
-                      "index_identity": identity, "coverage": coverage, **pin, **session, **governance,
+                      "index_identity": identity, "coverage": coverage, **pin, **session, **governance, **memory,
                       "embedding": {"model": identity.get("model"), "dimension": identity.get("dimension"),
                                     "text_version": identity.get("text_version")}}),
         _node("rewrite", "executed" if expanded is not None else "skipped", "rewrite.structured_financial.v2" if plan else "rewrite.bm25_synonym.v1",
@@ -302,7 +313,7 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
                                          **(c.get("reference") or {}), "text": c["before_text"]}
                                         for c in diagnostics if c.get("before_text")]},
               delta=candidate_delta(eligible_ids, _ids(final_contexts))),
-        _node("answer", answer_state, "answer.financial_facts.v1" if fact_layer is not None else "answer.existing_grounded_protocol.v1",
+        _node("answer", answer_state, answer_version,
               ms=answer_ms if answer_state != "skipped" else None,
               inputs={"query": document_query if document_query and execution else query, "dry_run": dry_run,
                       "summary_config": asdict(summary_config) if summary_config and fact_layer is None else None,
