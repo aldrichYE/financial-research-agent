@@ -160,6 +160,7 @@ class FeedbackStore:
             "schema": FEEDBACK_SCHEMA, "feedback_id": uuid4().hex, "created_at": timestamp, "updated_at": timestamp,
             "rating": rating, "triage_category": category, "user_comment": comment.strip(),
             "run_id": trace["run_id"], "question_id": trace["question_id"], "query": prepare["query"],
+            "kb_version_id": trace.get("kb_version_id"),
             "index_identity_id": (prepare.get("index_identity") or {}).get("identity_id"), "trace_path": str(path),
             "pipeline_stage_hint": pipeline_stage_hint(trace), "status": "open", "root_cause": None,
             "fix_record": None, "regression_case_id": None, "verification": None,

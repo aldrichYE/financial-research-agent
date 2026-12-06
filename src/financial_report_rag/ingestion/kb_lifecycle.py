@@ -127,7 +127,7 @@ def _manifest_files(directory, spec):
     return {name: _file_hash(directory / name) for name in names}
 
 
-def verify_snapshot_consistency(snapshot_dir):
+def verify_snapshot_consistency(snapshot_dir, *, relocated_documents=None):
     """Read all stores and require one closed evidence graph before publication."""
     directory = Path(snapshot_dir).resolve()
     identity = read_index_identity(directory)
@@ -155,6 +155,11 @@ def verify_snapshot_consistency(snapshot_dir):
     for key, row in active.items():
         pdf = Path(row["stored_pdf"])
         _name(row.get("source_filename", pdf.name))
+        if relocated_documents:
+            final, staged = relocated_documents
+            if pdf.parent != final:
+                raise KBValidationError(f"恢复快照的原 PDF 路径越界：{key}")
+            pdf = staged / pdf.name
         if pdf.name != f"{_name(key)}.pdf" or _file_hash(pdf) != row["source_sha256"]:
             raise KBValidationError(f"原 PDF 不存在或哈希错误：{key}")
         with pymupdf.open(pdf) as document:
@@ -238,8 +243,10 @@ class KnowledgeBase:
             if (kind == "init") != (pointer is None):
                 raise KBValidationError("KB 已存在或尚未初始化")
             current = pointer["kb_version_id"] if pointer else None
-            counter = max((int(path.name.split("_")[1][1:]) for path in (self.root / "snapshots").iterdir()
-                           if KB_VERSION_RE.fullmatch(path.name)), default=0)
+            seen = {path.name for path in (self.root / "snapshots").iterdir()}
+            seen.update(row.get("kb_version_id", "") for row in read_kb_history(self.root))
+            counter = max((int(version.split("_")[1][1:]) for version in seen
+                           if KB_VERSION_RE.fullmatch(version)), default=0)
             job_id = job_id or uuid4().hex
             if self._job_path(job_id).exists():
                 raise KBValidationError("入库任务已存在")
@@ -311,7 +318,8 @@ class KnowledgeBase:
                  **{field: manifest.get(field) for field in ("parent_version_id", "published_at", "chunk_count")},
                  "doc_count": len(manifest["documents"]), "vector_backend": manifest["vector_store"]["backend"]}
                 for version in sorted(ids, reverse=True)
-                if (manifest := _read(self.root / "snapshots" / version / "index_manifest.json"))]
+                if (path := self.root / "snapshots" / version / "index_manifest.json").is_file()
+                and (manifest := _read(path))]
 
     def rollback(self, kb_version_id):
         with self._writer():

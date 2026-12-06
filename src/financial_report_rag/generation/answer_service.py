@@ -10,6 +10,7 @@ from financial_report_rag.pipeline_trace import build_pipeline_trace
 from financial_report_rag.retrieval.evidence import assess_query_coverage
 from financial_report_rag.retrieval.query_service import run_evidence_query
 from financial_report_rag.retrieval.routed_retriever import EmbeddingUnavailableError, retrieval_error_detail
+from financial_report_rag.retrieval.snapshot_leases import lease_managed_answer
 from .calculator import calculate, parse_decimal
 from .citation_verifier import CitationVerifier, literal_text_is_present, reference_number
 from .fact_answer import FACT_PROTOCOL, NUMBER, compact, company_key, metric_text, metric_years, ref_number, validate_facts
@@ -434,6 +435,7 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
     return result
 
 
+@lease_managed_answer
 def answer_question(retriever_factory, query, question_type="auto", *, index_identity=None, client_factory,
                     index_dir=None, kb_version=None,
                     question_id="demo_001", context_config=None, summary_config=None, dry_run=False,

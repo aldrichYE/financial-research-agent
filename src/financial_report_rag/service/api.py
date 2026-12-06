@@ -27,6 +27,7 @@ from ..evaluation.feedback_loop import FeedbackStore
 from ..generation.answer_service import FLASH_BASE_URL, _render_grounded, answer_question, default_deepseek_model
 from ..generation.llm_client import OpenAIChatClient, OpenAIChatConfig
 from ..ingestion.kb_lifecycle import KnowledgeBase, _write
+from ..ingestion.kb_maintenance import gc_snapshots
 from ..governance.runtime import OpsRuntime
 from ..governance.rollout import RolloutConflict
 from ..pipeline_trace import _safe_snapshot, current_trace_stages
@@ -53,6 +54,11 @@ _MESSAGES = {
 
 class _Input(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class GCInput(_Input):
+    retain_recent: int = Field(default=3, ge=0)
+    protect_referenced: bool = True
 
 
 class QAInput(_Input):
@@ -541,6 +547,20 @@ def create_app(*, index_dir=None, session_db=None, feedback_dir=None, trace_dir=
     @app.get("/v1/ops/summary")
     def ops_summary(window_hours: float = Query(24, gt=0, le=8784), kb_version_id: str | None = None):
         return manage(ops.summary, window_hours=window_hours, kb_version_id=kb_version_id)
+
+    def gc(*, dry_run, retain_recent, protect_referenced):
+        require_kb()
+        return manage(gc_snapshots, kb_root=kb.root, dry_run=dry_run, retain_recent=retain_recent,
+                      protect_referenced=protect_referenced, gate_store=ops.gates,
+                      feedback_store=feedback, sample_pool=ops.pool_path, pool=retrievers)
+
+    @app.get("/v1/ops/gc/preview")
+    def preview_gc(retain_recent: int = Query(3, ge=0), protect_referenced: bool = True):
+        return gc(dry_run=True, retain_recent=retain_recent, protect_referenced=protect_referenced)
+
+    @app.post("/v1/ops/gc")
+    def execute_gc(payload: GCInput):
+        return gc(dry_run=False, **payload.model_dump())
 
     @app.get("/v1/ops/samples")
     def ops_samples(limit: int = Query(50, ge=1, le=1000), window_hours: float = Query(24, gt=0, le=8784),

@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import Lock
 
 from ..retrieval.index_identity import read_index_identity, resolve_snapshot
+from ..retrieval.snapshot_leases import snapshot_lease
 from ..retrieval.routed_retriever import RoutedRetriever, RoutedRetrieverConfig
 
 
@@ -17,11 +18,12 @@ class _Entry:
 
 
 class RetrieverPool:
-    def __init__(self, max_size=4, *, factory=RoutedRetriever):
+    def __init__(self, max_size=4, *, factory=RoutedRetriever, register_leases=True):
         if max_size < 1:
             raise ValueError("RetrieverPool requires a positive capacity")
         self.max_size = max_size
         self._factory = factory
+        self._register_leases = register_leases
         self._entries = {}
         self._lru = OrderedDict()
         self._lock = Lock()
@@ -30,7 +32,14 @@ class RetrieverPool:
 
     @contextmanager
     def acquire(self, index_dir, kb_version=None, *, index_type="flat", bm25_path=None):
-        directory, root, version = resolve_snapshot(index_dir, kb_version)
+        resolved = resolve_snapshot(index_dir, kb_version)
+        with snapshot_lease(*resolved, enabled=self._register_leases):
+            with self._acquire(resolved, index_type, bm25_path) as handle:
+                yield handle
+
+    @contextmanager
+    def _acquire(self, resolved, index_type, bm25_path):
+        directory, root, version = resolved
         sparse = Path(bm25_path).expanduser().resolve() if bm25_path else directory / "bm25.pkl"
         key = (directory, version, index_type, sparse)
         with self._lock:
@@ -88,6 +97,11 @@ class RetrieverPool:
                     "active_leases": sum(entry.leases for entry in self._entries.values()),
                     "cached_versions": [key[1] for key in self._lru],
                     "cached_handles": len(self._lru), "max_size": self.max_size}
+
+    def active_versions(self, root):
+        with self._lock:
+            return {key[1] for key, entry in self._entries.items()
+                    if key[1] and key[0].parent.parent == root and entry.leases}
 
     def close_all(self):
         with self._lock:
