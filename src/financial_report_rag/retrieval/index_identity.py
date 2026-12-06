@@ -143,9 +143,9 @@ def snapshot_trace_fields(identity):
 
 
 def read_index_identity(index_dir: str | Path, *, index_type: str = "flat", bm25_path: str | Path | None = None,
-                        kb_version: str | None = None) -> dict:
+                        kb_version: str | None = None, _resolved=None) -> dict:
     """Return verified on-disk identity, or raise without choosing another index."""
-    directory, kb_root, version = resolve_snapshot(index_dir, kb_version)
+    directory, kb_root, version = _resolved if _resolved is not None else resolve_snapshot(index_dir, kb_version)
     if version and bm25_path and Path(bm25_path).expanduser().resolve() != directory / "bm25.pkl":
         raise ValueError("受管 KB 必须使用同一快照中的 BM25")
     receipt_path = directory / "index_manifest.json"

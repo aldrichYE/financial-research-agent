@@ -40,7 +40,7 @@ def _only(record, keys):
 
 
 def _safe_snapshot(value):
-    names = ("DEEPSEEK_API_KEY", "DASHSCOPE_API_KEY", "OPENAI_API_KEY", "MINERU_API_TOKEN", "QDRANT_API_KEY")
+    names = ("DEEPSEEK_API_KEY", "DASHSCOPE_API_KEY", "OPENAI_API_KEY", "MINERU_API_TOKEN", "QDRANT_API_KEY", "FINANCIAL_RAG_API_TOKEN")
     secrets = {secret for name in names if len(secret := os.getenv(name, "").strip()) >= 4}
 
     def scrub(item):
@@ -121,8 +121,10 @@ def evidence_for_scoring(result, execution):
 
 
 def build_pipeline_trace(*, query, requested_type, actual_type, identity, question_id, dry_run, summary_config,
-                         result, execution, observed, classify_ms, answer_ms):
+                         result, execution, observed, classify_ms, answer_ms, session_id=None, session_rewrite=None):
     pin = snapshot_trace_fields(identity)
+    session = ({"session_id": session_id, "session_rewrite": session_rewrite}
+               if session_id is not None or session_rewrite is not None else {})
     record = execution["record"] if execution else {}
     routed = observed.get("routed")
     raw = record.get("retrieval_trace") or observed.get("failed_retrieval_trace") or getattr(routed, "trace", {})
@@ -236,12 +238,12 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
     stages = [
         _node("prepare", "executed" if "coverage" in observed else "error", "prepare.coverage.v1",
               ms=observed.get("prepare_ms"), inputs={"query": query},
-              output={"query": normalized, "index_identity": identity, "coverage": coverage, **pin, **governance,
+              output={"query": normalized, "index_identity": identity, "coverage": coverage, **pin, **session, **governance,
                       "embedding": {"model": identity.get("model"), "dimension": identity.get("dimension"),
                                     "text_version": identity.get("text_version")}}),
         _node("rewrite", "executed" if expanded is not None else "skipped", "rewrite.structured_financial.v2" if plan else "rewrite.bm25_synonym.v1",
               ms=durations.get("rewrite"), inputs={"original_query": normalized},
-              output={"sanitized_query": sanitized, "expanded_bm25_query": expanded, "synonym_expansions": additions,
+              output={**session, "sanitized_query": sanitized, "expanded_bm25_query": expanded, "synonym_expansions": additions,
                       "main_rewrite": plan["main_rewrite"] if plan else None,
                       "main_rewrite_status": "applied" if plan else "not_configured",
                       "subqueries": plan["subqueries"] if plan else []}),
@@ -302,7 +304,7 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
     ]
     return _safe_snapshot({"schema": PIPELINE_TRACE_SCHEMA, "run_id": str(uuid4()),
                            "created_at": datetime.now(timezone.utc).isoformat(), "question_id": question_id,
-                           "metadata": pin, **pin, "stages": stages})
+                           "metadata": {**pin, **session}, **pin, "stages": stages})
 
 
 def failed_stage_hint(trace, score):

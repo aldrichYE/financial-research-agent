@@ -139,6 +139,35 @@ python scripts/generation/generate_answers.py --dry-run --retrieval-mode bm25 \
 
 混合索引页面默认开启受控补检，CLI 默认关闭。用 `--agent-mode auto --max-agent-steps 2` 可启用。每一步至多检索两条去重查询，沿用原公司、口径和财报版本范围。越期、库外拒答、已确认空白子行及数学拒算会保留首轮结果。新证据仍经过原有引文和计算核验。Trace 顶层的 `agent_loop` 记录各轮与总用量，评测报告分列额外调用。
 
+## FastAPI、SSE 与多轮会话
+
+Streamlit 默认本机直调。在「多轮会话」展开栏新建会话后，可以续问「那 2023 年呢？」或「母公司口径呢？」。页面会展示原始追问和用于检索的独立查询。SQLite 持久化用户问题、回答、引用与版本记录；生成仍从当次钉死的快照检索原文，通过引用与数值核验。
+
+```bash
+python scripts/service/run_api.py --host 127.0.0.1 --port 8000 \
+  --index-dir "$KB" --session-db work/service/sessions.sqlite --feedback-dir work/feedback
+curl -fsS http://127.0.0.1:8000/readyz
+curl -fsS -X POST http://127.0.0.1:8000/v1/sessions \
+  -H 'Content-Type: application/json' -d '{"title":"财报对照"}'
+```
+
+把返回的 `session_id` 填进后续请求。设置 `dry_run:true` 与 `retrieval_mode:"bm25"` 即可离线检查。选用「FastAPI 服务」时，Streamlit 从 API 读取会话与受管 KB 状态，问答走同一 HTTP 接口。地址可通过 `FINANCIAL_RAG_API_URL` 预填。
+
+```bash
+curl -N -X POST http://127.0.0.1:8000/v1/qa/stream \
+  -H 'Content-Type: application/json' \
+  -d '{"question":"比亚迪2024年营业收入是多少？","retrieval_mode":"bm25","dry_run":true}'
+
+curl -fsS -X POST http://127.0.0.1:8000/v1/kb/documents \
+  -F 'file=@new-report.pdf' -F 'filing_date=2026-04-01'
+curl -fsS "http://127.0.0.1:8000/v1/kb/jobs/$JOB_ID"
+```
+
+- `/v1/qa` 同步返回结果。`/v1/qa/stream` 先发送阶段事件，核验后发送 `delta`，最后发送与同步契约一致的 `final` 和 `done`。Dry-run 和拒答可直接发送最终状态。可用 `X-Request-ID` 与结果中的 `run_id` 对照跟踪。
+- 上传 PDF 后即返回 HTTP 202 及 `job_id`。发布前读请求继续使用旧快照。失败任务可用 `POST /v1/kb/jobs/{job_id}/resume` 恢复。更正上传填写 `operation=correct`、`supersedes_doc_id`、`filing_date`、`report_version`。
+- 默认监听回环。本机配置 `FINANCIAL_RAG_API_TOKEN` 后，所有 `/v1/*` 请求携带 `Authorization: Bearer <token>`。绑定非回环地址必须设置 Token；携带 Token 的远端 UI 请求使用 HTTPS。`--rate-limit-per-minute` 配置滑动窗口，超限返回 429 和 `Retry-After`。
+- API 以单进程托管 KB 写队列，使用 SQLite 会话库。持有同一服务 Token 的客户端共享该服务的会话与管理权限。
+
 ## 冻结评测
 
 以下命令使用同一套正式问答服务和确定性评分。每轮将原始预测、评分 JSON 与 Markdown 报告写入新时间戳目录 `work/eval_runs/`。去掉 `--dry-run` 会调用 DeepSeek，`--max-requests` 可限制请求数。由于两套金标的来源页绑定到指定原件，复测须使用收录这 9 份年报的 v3 索引。
