@@ -27,7 +27,8 @@ SUITES = (
     ("holdout", ROOT / "data/eval/auto_financial_holdout_v1.jsonl", 8),
 )
 FORMAL_MODULES = ("test_answer_service", "test_daily_entry", "test_query_service", "test_query_trace",
-                  "test_original_statement_row", "test_v31_delivery_and_reliability", "test_v40_m1_fact_layer")
+                  "test_original_statement_row", "test_v31_delivery_and_reliability", "test_v40_m1_fact_layer",
+                  "test_v41_memory_context_modes")
 HISTORICAL_EXCLUSIONS = (
     "test_generation_provider.GenerationProviderTests.test_cli_rejects_bad_route_before_retrieving_or_reading_credentials",
     "test_generation_provider.GenerationProviderTests.test_deepseek_default_uses_only_its_own_key_and_endpoint",
@@ -40,7 +41,8 @@ CORE_IMPORTS = (
     "financial_report_rag.generation.answer_service", "financial_report_rag.ingestion.kb_lifecycle",
     "financial_report_rag.ingestion.kb_maintenance", "financial_report_rag.pipeline_trace",
     "financial_report_rag.retrieval.routed_retriever", "financial_report_rag.service.api",
-    "financial_report_rag.service.retriever_pool",
+    "financial_report_rag.service.retriever_pool", "financial_report_rag.service.context_mode",
+    "financial_report_rag.service.memory_store",
 )
 CLOUD_CALL_LIMIT = 2
 OFFLINE_NETWORK_LOG = "FINANCIAL_RAG_OFFLINE_NETWORK_LOG"
@@ -77,6 +79,7 @@ def offline_environment(artifacts, blocked_log):
                FINANCIAL_RAG_ANSWER_ENGINE="", FINANCIAL_RAG_QUERY_LOG_DIR=str(artifacts / "journals"),
                FINANCIAL_RAG_OPS_DB=str(artifacts / "ops.sqlite"),
                FINANCIAL_RAG_SESSION_DB=str(artifacts / "sessions.sqlite"),
+               FINANCIAL_RAG_MEMORY_DB=str(artifacts / "memory.sqlite"),
                FINANCIAL_RAG_FEEDBACK_DIR=str(artifacts / "feedback"), STREAMLIT_BROWSER_GATHER_USAGE_STATS="false")
     env[OFFLINE_NETWORK_LOG] = str(blocked_log)
     return env

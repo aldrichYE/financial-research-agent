@@ -86,6 +86,9 @@ def replay_answer(stages, *, live=False, client_factory=None):
     answer = stages["answer"]
     start = answer["output"]
     layer_answer = answer["version"] == "answer.financial_facts.v1"
+    if answer["version"] in {"answer.session_recap.v1", "answer.session_constraint.v1"}:
+        return {"status": "skipped", "reason": "会话结果由确定性规则生成，无模型输入",
+                "signed_result": start, "generation_requests": 0}
     if layer_answer and not answer["input"].get("document_answer_engine"):
         return {"status": "skipped", "reason": "结构化事实直接签发，无模型回答输入",
                 "signed_result": start, "generation_requests": 0}
@@ -117,7 +120,11 @@ def replay_answer(stages, *, live=False, client_factory=None):
 def replay_judge(trace, stages, dataset=None, *, case=None):
     if case is None:
         case = next((case for case in load_cases(dataset) if case["question_id"] == trace["question_id"]), None)
-    if not case or case["query"].strip() != stages["prepare"]["output"]["query"]:
+    prepare = stages["prepare"]["output"]
+    expected_query = prepare["query"]
+    if prepare.get("context_mode") and (rewrite := prepare.get("session_rewrite")):
+        expected_query = rewrite["original_query"]
+    if not case or case["query"].strip() != expected_query:
         raise ValueError("题集与 Trace 的题号或问句不匹配")
     node = stages["judge"]
     pred = node["input"]["prediction"]

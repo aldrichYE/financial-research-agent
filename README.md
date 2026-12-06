@@ -170,6 +170,33 @@ curl -fsS "http://127.0.0.1:8000/v1/kb/jobs/$JOB_ID"
 - 默认监听回环。本机配置 `FINANCIAL_RAG_API_TOKEN` 后，所有 `/v1/*` 请求携带 `Authorization: Bearer <token>`。绑定非回环地址必须设置 Token；携带 Token 的远端 UI 请求使用 HTTPS。`--rate-limit-per-minute` 配置滑动窗口，超限返回 429 和 `Retry-After`。
 - API 以单进程托管 KB 写队列，使用 SQLite 会话库。持有同一服务 Token 的客户端共享该服务的会话与管理权限。
 
+## v4.1 上下文模式与研究白板
+
+在 Streamlit 侧栏选择「上下文模式」，在问答区展开「记忆与研究白板」管理偏好、会话约束与已核验发现。
+
+| 模式 | 使用范围 |
+| --- | --- |
+| `stateless` | 单次审计。问答跳过会话历史、会话约束和长期偏好。 |
+| `session_working` | 继承同快照近期追问中的槽位和已明确保存的会话约束，并支持汇总本会话已核验发现。 |
+| `profile_memory` | 另用指定 `profile_id` 的关注公司与结构化默认值，可问「比较我关注的公司 2024 年营收」。 |
+
+当轮显式条件优先于会话持久约束，长期偏好随后补充，剩余字段使用系统默认值。问答仍根据当次快照和截止时点重新核验原文或结构化事实。偏好单位仅提供额外的展示折算。点击「汇总本会话已核验发现」可查看有效书签的运行号和原文页码。快照或披露截止时点变化后，过期书签标为 `stale` 并提示重新查询。十阶段 Trace 的 `prepare` 记录 `context_mode`、`profile_id` 和 `memory_applied`。
+
+```bash
+python scripts/service/manage_memory.py profile-set auto-research \
+  --watchlist-companies 比亚迪 上汽 --default-display-unit yi_yuan --json
+python scripts/generation/generate_answers.py --index-dir "$KB" \
+  --context-mode profile_memory --profile-id auto-research --retrieval-mode bm25 --dry-run \
+  --query '比较我关注的公司 2024 年营收'
+python scripts/service/manage_memory.py session-constraints "$SESSION_ID" --statement-scope parent --json
+python scripts/service/manage_memory.py session-recap "$SESSION_ID" --index-dir "$KB" --as-of-date 2025-05-01 --json
+python scripts/service/manage_memory.py profile-forget auto-research --json
+```
+
+`--session-id` 关联已有会话。生成 CLI 与 FastAPI 缺省按是否提供会话选择 `session_working` 或 `stateless`。FastAPI 的 `/v1/qa` 和 `/v1/qa/stream` 支持 `context_mode` 与 `profile_id`。管理端点位于 `/v1/memory/profiles/{profile_id}` 和 `/v1/sessions/{session_id}/{working-memory,constraints,recap}`，通过 `FINANCIAL_RAG_API_TOKEN` 配置 Bearer Token 后访问。
+
+会话与白板同存 `sessions.sqlite`，删除会话时同时删除白板。长期偏好另存 `work/service/memory.sqlite`，可使用 `FINANCIAL_RAG_MEMORY_DB` 或 CLI 的 `--memory-db` 指定。会话库使用 `FINANCIAL_RAG_SESSION_DB` 或 `--session-db` 指定。用 `backup --include-ops` 可连同这两个 SQLite 库一起备份。Streamlit「遗忘此 Profile」及 `profile-forget` 会删除当前长期偏好记录。
+
 ## v3.0 运行治理与发布
 
 问答继续走同一套财报原文检索、N1a 与 Decimal 核验。API、Streamlit 本机直调和生成 CLI 会把运行指标写入 SQLite WAL，地址由 `FINANCIAL_RAG_OPS_DB` 或 `--ops-db` 指定，默认 `work/governance/ops.sqlite`。Streamlit「运行治理」页可查看分位延迟、窗口告警、版本对比、待审样本和灰度状态。远端页面通过鉴权后的 `/v1/ops/*` 访问同一账本。

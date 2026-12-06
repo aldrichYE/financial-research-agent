@@ -34,6 +34,9 @@ from financial_report_rag.generation.llm_client import DEFAULT_MAX_TOKENS, OpenA
 from financial_report_rag.generation.answer_service import answer_question, default_deepseek_model  # noqa: E402
 from financial_report_rag.generation.provider import resolve_provider_route  # noqa: E402
 from financial_report_rag.generation.summary_evidence import SummaryEvidenceConfig  # noqa: E402
+from financial_report_rag.service.context_mode import CONTEXT_MODES, ContextModeError, select_context_mode  # noqa: E402
+from financial_report_rag.service.memory_store import ProfileMemoryStore, SessionWorkingMemory, validate_profile_id  # noqa: E402
+from financial_report_rag.service.session_store import SessionConflict, SessionStore, persist_session_turn  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
@@ -64,6 +67,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--agent-mode", choices=["off", "auto"], default="off", help="是否按证据缺口执行受控补检。")
     parser.add_argument("--max-agent-steps", type=int, choices=range(3), default=2, help="最多补检 0 至 2 步。")
     parser.add_argument("--as-of-date", help="只使用该日期已披露的有效报告，格式 YYYY-MM-DD。")
+    parser.add_argument("--context-mode", choices=CONTEXT_MODES, help="上下文模式。有会话时默认为 session_working。")
+    parser.add_argument("--session-id", help="多轮会话 ID。")
+    parser.add_argument("--profile-id", help="profile_memory 使用的长期偏好 ID。")
+    parser.add_argument("--session-db", type=Path, help="会话和研究白板 SQLite 路径。")
+    parser.add_argument("--memory-db", type=Path, help="长期偏好 SQLite 路径。")
     parser.add_argument("--version-registry", type=Path, help="可选的报告版本登记表 JSON。")
     parser.add_argument("--ops-db", type=Path, help="运行遥测 SQLite 路径。")
     parser.add_argument("--kb-version", help="固定受管 KB 的历史快照版本。")
@@ -220,7 +228,8 @@ def load_rows(path: Path) -> list[dict]:
     raise ValueError(f"不支持的评测集格式：{path}")
 
 
-def generate_one(question, retriever_factory, client_factory, identity, args, *, remaining_requests=None):
+def generate_one(question, retriever_factory, client_factory, identity, args, *,
+                 remaining_requests=None, memory_options=None):
     native = bool(identity.get("fact_chunk_count"))
     context_config = ContextFormatConfig(
         max_contexts=args.max_contexts,
@@ -238,7 +247,7 @@ def generate_one(question, retriever_factory, client_factory, identity, args, *,
         client_factory=client_factory, question_id=question["question_id"], context_config=context_config,
         dry_run=args.dry_run, summary_config=summary, as_of_date=getattr(args, "as_of_date", None),
         version_registry=getattr(args, "version_registry", None),
-        agent_mode=getattr(args, "agent_mode", "off"), max_agent_steps=steps)
+        agent_mode=getattr(args, "agent_mode", "off"), max_agent_steps=steps, **(memory_options or {}))
     record = execution["record"] if execution else {}
     return {**result, "question_id": question["question_id"], "strategy": record.get("strategy"),
             "dry_run": args.dry_run, "generated_at": datetime.now().isoformat(timespec="seconds"),
@@ -265,6 +274,11 @@ def main() -> None:
     """执行回答生成。"""
     args = parse_args()
     try:
+        context_mode = select_context_mode(getattr(args, "context_mode", None),
+                                           session_id=getattr(args, "session_id", None),
+                                           profile_id=getattr(args, "profile_id", None))
+        if context_mode == "profile_memory":
+            validate_profile_id(args.profile_id)
         if not args.dry_run:
             resolve_provider(args)
     except ValueError as exc:
@@ -272,6 +286,14 @@ def main() -> None:
     questions = iter_questions(args)
     if not questions:
         raise SystemExit("没有可处理的问题。")
+
+    session_id = getattr(args, "session_id", None) if context_mode != "stateless" else None
+    sessions = (SessionStore(getattr(args, "session_db", None) or os.getenv("FINANCIAL_RAG_SESSION_DB")
+                             or ROOT / "work/service/sessions.sqlite") if session_id else None)
+    working_memory = SessionWorkingMemory(sessions) if sessions is not None else None
+    profiles = (ProfileMemoryStore(getattr(args, "memory_db", None) or os.getenv("FINANCIAL_RAG_MEMORY_DB")
+                                   or ROOT / "work/service/memory.sqlite")
+                if context_mode == "profile_memory" else None)
 
     @lru_cache(maxsize=1)
     def retriever_for(path):
@@ -322,13 +344,41 @@ def main() -> None:
         remaining = args.max_requests - used if not args.dry_run and args.max_requests is not None else None
         if index > 1 and not getattr(args, "kb_version", None) and (directory / "current.json").is_file():
             identity, index_problem = pin_index()
+        memory_options, session = {}, None
+        if context_mode != "stateless" or getattr(args, "context_mode", None) is not None:
+            memory = {}
+            memory_options = {"context_mode": context_mode, "memory_context": memory}
+            if sessions is not None:
+                session = sessions.get_session(session_id, recent=3)
+                if session is None:
+                    raise SystemExit("会话不存在。")
+                board = working_memory.get(session_id)
+                memory.update(
+                    history=[turn for turn in session["turns"] if turn.get("kb_version_id") == identity.get("kb_version_id")],
+                    constraints=board["session_constraints"], findings=board["pinned_findings"],
+                )
+                memory_options["session_id"] = session_id
+            if profiles is not None:
+                memory.update(profile_id=args.profile_id, profile=profiles.get_profile(args.profile_id))
         started = time.perf_counter()
-        row = generate_one(question, retriever, client, identity, args, remaining_requests=remaining)
+        try:
+            row = generate_one(question, retriever, client, identity, args, remaining_requests=remaining,
+                               **({"memory_options": memory_options} if memory_options else {}))
+        except ContextModeError as exc:
+            raise SystemExit(f"上下文配置错误：{exc}") from None
         used += row["generation_requests"]
         failed |= row["status"] == "error"
         write_jsonl(output_path, [row])
         if trace_path:
             write_jsonl(trace_path, [row["pipeline_trace"]])
+        if session is not None and row.get("session_rewrite") is not None and row.get("recap") is None:
+            try:
+                persist_session_turn(sessions, session, row["session_rewrite"], row,
+                                     as_of_date=row.get("effective_as_of_date"), trace_path=trace_path or output_path,
+                                     verified_result=row, record_memory=True)
+            except (SessionConflict, KeyError):
+                print("会话已更新，本次结果未写入会话历史。", file=sys.stderr)
+                failed = True
         if telemetry is not None:
             try:
                 telemetry.record_run(row, elapsed_ms=(time.perf_counter() - started) * 1000,
