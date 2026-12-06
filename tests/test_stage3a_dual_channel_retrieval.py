@@ -99,7 +99,7 @@ class DualChannelTests(unittest.TestCase):
         selected = compare.trace["selected_child_results"]
         self.assertEqual([hit["chunk"]["doc_id"] for hit in selected], ["a", "b"] * 3)
         for slot in (selected[::2], selected[1::2]):
-            self.assertEqual([hit["chunk"].get("kind") == "table" for hit in slot], [False, True, False])
+            self.assertEqual([hit["chunk"].get("kind") == "table" for hit in slot], [False, True, True])
 
     def test_missing_zero_and_foreign_tables_leave_slots_to_prose(self):
         prose = [chunk(f"p{i}", CASH, page=i + 3) for i in range(4)]

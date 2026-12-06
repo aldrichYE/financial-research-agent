@@ -113,7 +113,8 @@ GROUNDED_SYSTEM_PROMPT = """你是财报与研报问答助手。只使用本次�
 原文明确陈述用 source_fact，基于原文的推断用 inference。point 直接写内容，程序会添加“原文事实”或“推断”标签。资料年份或口径不同，分开说明。
 只问数值或计算时，analysis 可为空。问原因或综合解释时，将核心结论放入 analysis，facts 仅列关键披露数值或留空。各段避免重复长引文，每条引用取足以支撑该点的最短连续原文。
 资料未明确标明合并或母公司口径时，scope 填“未注明”。
-请列出各缺失的具体项。回答完整为 answered，部分有据为 partial，缺证为 insufficient。无相应内容的数组为空。
+仅当问题本身明确要求的事项在资料中缺失时才列入 missing；不要把问题未要求的额外金额拆解或延伸细节写入 missing。对所问项目的空白子行、未覆盖年份或口径不符，须写明具体缺口。
+回答完整为 answered，部分有据为 partial，缺证为 insufficient。无相应内容的数组为空。
 字段与类型如下，各操作数 value 为原文数字字符串，单位另填，ref 为整数：
 {
   "status": "answered|partial|insufficient",

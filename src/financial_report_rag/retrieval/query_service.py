@@ -50,13 +50,7 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
     company_docs = set(coverage.get("matched_doc_ids", []))
     company_slots = {company: set(ids) for company, ids in coverage.get("matched_company_doc_ids", {}).items()}
     if not coverage["allow_context"]:
-        trace = {"query": query, "retrieval_mode_requested": mode, "retrieval_mode_actual": "skipped",
-                 "fallback_reason": None, "skipped_reason": coverage["code"],
-                 "requested_years": coverage["requested_years"],
-                 "excluded_older_doc_ids": coverage["excluded_older_doc_ids"],
-                 "query_statement_scope": coverage["query_statement_scope"],
-                 "dense_candidates": [], "bm25_candidates": [], "selected_child_results": []}
-        routed = RoutedRetrievalOutput(query, question_type, "coverage_skipped", [], [], [], trace)
+        routed = RoutedRetrievalOutput.skipped_for_coverage(query, question_type, mode, coverage)
         config = ContextFormatConfig()
     else:
         scope = {"allowed_doc_ids": company_docs} if company_docs else {}
