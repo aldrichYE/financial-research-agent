@@ -335,14 +335,14 @@ def _context_candidates(results: list[SearchLikeResult], max_contexts: int, *, t
 
 _VALUE_CELL = re.compile(r"[（(]?[+-]?(?:[￥¥])?\d[\d,]*(?:\.\d+)?(?:%|千元|万元|亿元|元|人|股)?[）)]?")
 _UNITS_OR_SCOPE = re.compile(r"单位[：:]|以人民币.*为单位|币种[：:]|口径[：:]")
-_SCOPE_LABELS = {"consolidated": "合并", "parent": "母公司", "unspecified": "未注明"}
+_SCOPE_LABELS = {"consolidated": "合并", "parent": "母公司"}
 _GRANULARITY_LABELS = {"company_summary": "公司级汇总", "entity_detail": "附注实体明细"}
 
 
 def financial_context_header(context):
     parts = []
-    if context.effective_statement_scope:
-        parts.append(f"scope={_SCOPE_LABELS.get(context.effective_statement_scope, context.effective_statement_scope)}")
+    if context.effective_statement_scope in _SCOPE_LABELS:
+        parts.append(f"scope={_SCOPE_LABELS[context.effective_statement_scope]}")
     if context.table_granularity in _GRANULARITY_LABELS:
         parts.append(f"granularity={_GRANULARITY_LABELS[context.table_granularity]}")
     if context.statement_name:

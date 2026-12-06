@@ -302,8 +302,13 @@ def _apply_grounded_answer(result, data, query, sources, references):
     if not verified_refs and not gaps:
         raise ValueError("回答未提供可核验内容或证据缺口")
     result["missing"] = list(dict.fromkeys(gaps))
-    result["references"] = [ref for ref in references if reference_number(ref.get("ref_id")) in verified_refs]
-    result["status"] = "not_found" if not verified_refs else "partial" if gaps else "answered"
+    if data["status"] == "insufficient" and not result["facts"] and not result["calculations"]:
+        # Explanation-only citations cannot turn an explicit refusal into a
+        # grounded answer. Keep the missing reason and omit its claim references.
+        result.update(status="not_found", references=[], analysis=[])
+    else:
+        result["references"] = [ref for ref in references if reference_number(ref.get("ref_id")) in verified_refs]
+        result["status"] = "not_found" if not verified_refs else "partial" if gaps else "answered"
     result["answer"] = _render_grounded(result)
 
 

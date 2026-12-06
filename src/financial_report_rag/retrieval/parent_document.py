@@ -25,6 +25,60 @@ _CASH_FLOW = re.compile(r"(?:经营|投资|筹资)活动.*(?:产生|现金|流�
 _BALANCE = re.compile(r"^(?:[一二三四五六七八九十][、.])?(?:非流动负债|流动负债|非流动资产|流动资产)[：:]?$")
 _CONTINUED = re.compile(r"^(?:[（(]续[）)]|续表|续上表)$")
 
+_SUMMARY_HEADING = re.compile(
+    r"^(?:[（(]?[一二三四五六七八九十0-9]+[)）、.．])?"
+    r"(主要会计数据(?:(?:和|及|与)财务指标)?)(?:[（(]续[）)])?[：:]?$")
+_PARENT_SUMMARY_OR_NOTES = re.compile(
+    r"^(?:[（(]?[一二三四五六七八九十0-9]+[)）、.．])?(?:母公司|公司|单体)(?:口径)?"
+    r"(?:主要会计数据.*|财务报表(?:主要)?项目(?:注释|说明)|财务报表附注)[：:]?$")
+_NUMBERED_HEADING = re.compile(r"^[一二三四五六七八九十]+[、．.].+")
+_CONSOLIDATED_CAPTIONS = {
+    "归属于上市公司股东的净利润", "归属于上市公司股东的扣除非经常性损益的净利润",
+    "归属于母公司股东的净利润", "归属于母公司所有者的净利润", "少数股东损益", "归属于上市公司股东的净资产",
+}
+_SUMMARY_CAPTIONS = {"营业收入", "总资产", "基本每股收益", "稀释每股收益", "加权平均净资产收益率",
+                     "经营活动产生的现金流量净额"}
+_CAPTION_UNIT = re.compile(r"[（(](?:人民币)?(?:元(?:/股)?|千元|万元|亿元|%)[）)]$")
+_AMOUNT = re.compile(r"[（(]?[+-−]?[0-9][0-9,，]*(?:\.[0-9]+)?[%％]?[）)]?")
+
+
+def _table_captions(lines):
+    rows = []
+    for line in lines:
+        if not line.startswith("|"):
+            continue
+        cells = [cell for cell in line.strip("|").split("|") if cell]
+        if cells and not all(re.fullmatch(r":?-+:?", cell) for cell in cells):
+            rows.append(cells)
+    for index, row in enumerate(rows):
+        if not any(_AMOUNT.fullmatch(cell) for cell in row[1:]):
+            continue
+        label = row[0]
+        yield _CAPTION_UNIT.sub("", label)
+        # Some PDF grids place the rest of a wrapped caption into empty
+        # following rows. Never join across a second row carrying amounts.
+        for trailing in rows[index + 1:index + 3]:
+            if len(trailing) != 1 or not re.match(r"[（(\u3400-\u9fff]", trailing[0]):
+                break
+            label += trailing[0]
+            yield _CAPTION_UNIT.sub("", label)
+
+
+def _summary_evidence_scope(lines, preamble, page, previous_summary, title):
+    captions = set(_table_captions(lines))
+    group_caption = bool(captions & _CONSOLIDATED_CAPTIONS)
+    preceding = {}
+    if previous_summary and not title and not any(_NUMBERED_HEADING.fullmatch(line) for line in preamble):
+        header_page, name, columns = previous_summary
+        current_columns = next((line.count("|") - 1 for line in lines if line.startswith("|")), 0)
+        compatible = columns == current_columns or not columns and group_caption
+        continuation = group_caption or bool(captions & _SUMMARY_CAPTIONS)
+        if 0 < page - header_page <= 2 and compatible and continuation:
+            preceding = {"statement_name": name, "inherited_from_page": header_page}
+    if group_caption or preceding:
+        return {"effective_statement_scope": "consolidated", **preceding}
+    return {}
+
 
 def _normalized_lines(chunk):
     return [re.sub(r"\s+", "", line) for line in str(chunk.get("text") or "").splitlines() if line.strip()]
@@ -79,9 +133,10 @@ def _structural_annotations(chunks):
         pages = parse_pages(chunk.get("pages"))
         if pages and chunk.get("doc_id"):
             by_document[chunk["doc_id"]].append((pages[0], order, chunk))
-    annotations = {}
+    annotations, evidence_scopes = {}, {}
     for items in by_document.values():
         last_heading = None
+        last_summary = None
         page_prose = defaultdict(list)
         for page, _, chunk in sorted(items):
             heading = _statement_heading(chunk)
@@ -89,6 +144,19 @@ def _structural_annotations(chunks):
                 last_heading = (page, heading)
             elif any(_NOTES.fullmatch(line) for line in _normalized_lines(chunk)[:8]):
                 last_heading = None
+            lines = _normalized_lines(chunk)
+            first_table = next((index for index, line in enumerate(lines) if line.startswith("|")), len(lines))
+            preamble = lines[:first_table]
+            title = next((match[1] for line in preamble if (match := _SUMMARY_HEADING.fullmatch(line))), None)
+            table_context = _normalized_lines({"text": chunk.get("table_context")})
+            explicit_parent = bool((heading and heading[0] == "parent")
+                                   or any(_PARENT_SUMMARY_OR_NOTES.fullmatch(line) for line in (*preamble, *table_context)))
+            if heading or any(_NOTES.fullmatch(line) for line in preamble) or explicit_parent:
+                last_summary = None
+            elif title:
+                columns = lines[first_table].count("|") - 1 if first_table < len(lines) else 0
+                if columns or not last_summary or last_summary[0] != page:
+                    last_summary = (page, title, columns)
             if chunk.get("table_kind") != "data":
                 page_prose[page].append(chunk)
                 continue
@@ -104,8 +172,14 @@ def _structural_annotations(chunks):
                         structure["inherited_from_page"] = header_page
             elif heading:
                 structure["statement_name"] = heading[1]
-            annotations[(chunk["doc_id"], chunk.get("chunk_id"))] = structure
-    return annotations
+            key = (chunk["doc_id"], chunk.get("chunk_id"))
+            annotations[key] = structure
+            if (structure["effective_statement_scope"] == "unspecified"
+                    and structure["table_granularity"] == "company_summary" and not explicit_parent):
+                evidence_scope = _summary_evidence_scope(lines, preamble, page, last_summary, title)
+                if evidence_scope:
+                    evidence_scopes[key] = evidence_scope
+    return annotations, evidence_scopes
 
 
 _DETAIL_INTENT = re.compile(r"逐项|各项|各家|明细|构成|被投资单位|供应商|客户名称|前[五十]大")
@@ -137,7 +211,7 @@ class ParentDocumentStore:
     def __init__(self, chunks: list[dict], *, structured=False):
         """按 source/page 为 child chunk 建立页级索引。"""
         self.page_chunks: dict[str, dict[int, list[dict]]] = defaultdict(lambda: defaultdict(list))
-        self.annotations = _structural_annotations(chunks) if structured else {}
+        self.annotations, self.evidence_scopes = _structural_annotations(chunks) if structured else ({}, {})
         for order, chunk in enumerate(chunks):
             chunk = self.annotate(chunk)
             source = str(chunk.get("source") or chunk.get("doc_id") or "")
@@ -152,6 +226,11 @@ class ParentDocumentStore:
     def annotate(self, chunk: dict) -> dict:
         structure = self.annotations.get((chunk.get("doc_id"), chunk.get("chunk_id")))
         return {**chunk, **structure} if structure else chunk
+
+    def annotate_evidence_scope(self, chunk: dict) -> dict:
+        """Fill report scope in evidence only, after candidate and sibling selection."""
+        scope = self.evidence_scopes.get((chunk.get("doc_id"), chunk.get("chunk_id")))
+        return {**chunk, **scope} if scope else chunk
 
     def make_parent_chunk(
         self,
@@ -205,7 +284,7 @@ class ParentDocumentStore:
             parent_chunk["embedding_text"] = parent_text
             parent_chunk["evidence_text"] = parent_text
         parent_chunk["metadata"] = metadata
-        parent_chunk["child_hits"] = [child_hit_metadata(child_chunk)]
+        parent_chunk["child_hits"] = [child_hit_metadata(self.annotate_evidence_scope(child_chunk))]
         # Keep protected evidence as objects. The formatter budgets each original
         # hit first, then optional neighbors, and never treats a whole parent
         # page as one indivisible table/B block.
@@ -235,7 +314,7 @@ class ParentDocumentStore:
             protected.sort(key=lambda item: (
                 item.get("table_kind") != "data", not bool(set(child_pages) & set(parse_pages(item.get("pages"))))))
         if protected:
-            parent_chunk["parent_evidence"] = protected
+            parent_chunk["parent_evidence"] = [self.annotate_evidence_scope(item) for item in protected]
             parent_chunk["parent_prose"] = prose_neighbors
             parent_chunk["parent_prose_text"] = self._join_pages(source, parent_pages, prose_only=True)
         return parent_chunk
@@ -296,7 +375,7 @@ def expand_results_to_parents(
             max_chars=max_chars,
         )
         parent_id = str(parent_chunk.get("parent_id") or parent_chunk.get("chunk_id") or "")
-        hit = child_hit_metadata(result.chunk)
+        hit = child_hit_metadata(parent_store.annotate_evidence_scope(result.chunk))
         hit["_context_hit_rank"] = result.rank
         hit["_context_hit_score"] = result.score
         if parent_id in parent_positions:
