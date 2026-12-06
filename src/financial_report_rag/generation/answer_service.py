@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import time
 
 from financial_report_rag.pipeline_trace import build_pipeline_trace
@@ -178,7 +179,7 @@ def _ground_fact(item, verifier):
         if not literal_text_is_present(value, quote):
             raise ValueError("原文引文中没有所报道的事实值")
     else:
-        quote = verifier.anchor(ref, fields["quote"], value)
+        quote = verifier.anchor(ref, fields["quote"], value, period=fields["period"])
     return {**fields, "ref": ref, "quote": quote}, [ref]
 
 
@@ -198,7 +199,7 @@ def _ground_calculation(item, verifier, query):
         fields = {key: _text_field(term, key, required=key in {"value", "role", "quote"})
                   for key in ("role", "value", "unit", "period", "scope", "quote")}
         ref = _model_reference(term.get("ref"))
-        quote = verifier.anchor(ref, fields["quote"], fields["value"])
+        quote = verifier.anchor(ref, fields["quote"], fields["value"], period=fields["period"])
         operands.append({**fields, "ref": ref, "quote": quote})
     computed = calculate(op, operands, allow_scope_comparison=_allow_scope_comparison(query))
     if computed["status"] != "verified":
@@ -443,6 +444,7 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
                     session_id=None, session_rewrite=None, progress=None, answer_engine=None, rollout_bucket=None):
     """Run one query and optionally supplement a grounded answer within its original scope."""
     from ..agent.bounded_agent import run_bounded_agent, validate_agent_options
+    from ..facts.answer_path import compose_fact_answer, explanation_coverage, run_fact_query
     from ..retrieval.index_identity import read_index_identity, snapshot_trace_fields
     from ..retrieval.routed_retriever import RoutedRetriever, RoutedRetrieverConfig
 
@@ -481,11 +483,12 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
             return answer_from_evidence(query, question_type, merged, client_factory=client_factory,
                                         summary_config=summary_config, answer_engine=result.get("answer_engine"))
 
-        if progress:
-            progress("agent", "evaluating" if agent_mode == "auto" and not dry_run else "skipped")
-        result, execution = run_bounded_agent(
-            result, execution, query=query, agent_mode=agent_mode, max_agent_steps=max_agent_steps,
-            dry_run=dry_run, search=search, answer=answer, snapshot=snapshot)
+        if result.get("fact_layer") is None:
+            if progress:
+                progress("agent", "evaluating" if agent_mode == "auto" and not dry_run else "skipped")
+            result, execution = run_bounded_agent(
+                result, execution, query=query, agent_mode=agent_mode, max_agent_steps=max_agent_steps,
+                dry_run=dry_run, search=search, answer=answer, snapshot=snapshot)
         result.update(snapshot_trace_fields(index_identity))
         if rollout_bucket is not None:
             result["rollout_bucket"] = rollout_bucket
@@ -493,12 +496,47 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
             result.update(session_id=session_id, session_rewrite=session_rewrite)
         return result, execution
 
+    def make_retriever():
+        if index_dir is None:
+            return retriever_factory()
+        kwargs = RoutedRetrieverConfig(index_dir=index_identity["index_dir"])
+        return retriever_factory(kwargs) if retriever_factory else RoutedRetriever(kwargs)
+
     try:
-        if index_dir is not None:
-            kwargs = RoutedRetrieverConfig(index_dir=index_identity["index_dir"])
-            retriever = retriever_factory(kwargs) if retriever_factory else RoutedRetriever(kwargs)
-        else:
-            retriever = retriever_factory()
+        structured = run_fact_query(index_identity, query, question_type, as_of_date=as_of_date,
+                                    version_registry=version_registry)
+    except (ValueError, sqlite3.Error, OSError) as exc:
+        result = _error(_base_result(query, question_type, index_identity), "fact_layer", "无法读取或核对当前快照的财务事实。", exc)
+        return finish(result, None)
+    if structured is not None:
+        elapsed = time.perf_counter()
+        target = structured["narrative_target"]
+        cutoff = structured["as_of_date"]
+        narrative, execution, unavailable = None, None, False
+        question_type = "fact" if target or structured["plan"]["intent"] == "lookup" else "compare"
+        observation.update(coverage={"allow_context": False, "code": "structured_fact_only"},
+                           query=query.strip(), prepare_ms=structured["elapsed_ms"])
+        if target and target["allowed_doc_ids"]:
+            try:
+                retriever = make_retriever()
+                coverage = explanation_coverage(retriever, target, as_of_date=cutoff,
+                                                version_registry=version_registry)
+                execution = run_evidence_query(retriever, target["query"], "fact", index_identity=index_identity,
+                                               question_id=question_id, context_config=context_config,
+                                               observation=observation, as_of_date=cutoff,
+                                               version_registry=version_registry, _fixed_coverage=coverage)
+                narrative = answer_from_evidence(target["query"], "fact", execution, client_factory=client_factory,
+                                                 dry_run=dry_run, answer_engine="grounded")
+                unavailable = bool(narrative.get("error"))
+            except (Exception, SystemExit):
+                # Retrieval and prose generation are optional once the audited numbers are available.
+                unavailable = True
+        result = compose_fact_answer(_base_result(query, question_type, index_identity), structured,
+                                     narrative=narrative, execution=execution,
+                                     explanation_error=unavailable, dry_run=dry_run)
+        return finish(result, execution, structured["elapsed_ms"] + (time.perf_counter() - elapsed) * 1000)
+    try:
+        retriever = make_retriever()
         if agent_mode == "auto" and hasattr(retriever, "_is_cloud_index") and (
                 retriever.config.retrieval_mode != "bm25" and not retriever._is_cloud_index()
                 and not getattr(retriever, "kb_version_id", None)):

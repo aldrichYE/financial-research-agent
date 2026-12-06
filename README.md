@@ -225,6 +225,21 @@ python -B scripts/ci/check_runtime.py --index-dir "$NEW_KB"
 - 备份包含保留快照、原件、可恢复任务与缓存。 `--include-ops` 归档可用的会话、遥测、反馈、Trace 和发布门禁。SQLite 通过热备 API 单库快照读取。恢复核对备份文件哈希、重定位原件与快照路径、核对全部快照后发布全新 KB 目录。只恢复可信备份，BM25 是本机 pickle 格式。远端 Qdrant 的集合须由其运维工具单独备份。
 - 以恢复出的运行账本启动 API 时，分别将 `FINANCIAL_RAG_SESSION_DB`、`FINANCIAL_RAG_OPS_DB` 与 `FINANCIAL_RAG_FEEDBACK_DIR` 指向新 KB 的 `ops/sessions.sqlite`、`ops/ops.sqlite` 与 `ops/feedback`。恢复出的未完成任务可通过 `manage_kb.py --kb-root "$NEW_KB" resume "$JOB_ID"` 续跑。
 
+## v4.0-M1 可追溯财务事实
+
+受管 KB 的新快照登记 `facts.sqlite`，支持营业收入、营业成本、净利润、归母净利润、资产总计、负债合计、经营现金流净额和研发费用。原科目、报表口径、年度列、币种单位、物理页和原文行随每个观测保存。空白格和列期不明确的金额不参与计算。比较列和重述保留供查询时仲裁，历史时点查询需要已登记的披露日。
+
+```bash
+python scripts/retrieval/manage_kb.py --kb-root "$NEW_KB" init \
+  --from-index "$HYBRID_INDEX" --vector-backend qdrant --json
+python scripts/generation/generate_answers.py --index-dir "$NEW_KB" \
+  --retrieval-mode bm25 --dry-run \
+  --query '上汽集团2024年合并经营活动产生的现金流量净额是多少？' \
+  --output "$NEW_ANSWER_JSONL"
+```
+
+计划只允许登记的公司、期间、科目和计算，数字通过参数化只读查询与 Python `Decimal` 计算签发。解释类问题用同一个快照和 `as_of_date` 检索已选公司，分别展示可追溯数字、已核验原文与缺口。Streamlit、CLI JSONL 和 FastAPI（含 SSE 最终负载）使用同一 `fact_layer` 结果。设置 `--dry-run` 和 BM25 可以取结构化结果并预览解释证据。未识别的问法或旧快照仍走文档问答。
+
 ## 冻结评测
 
 以下命令使用同一套正式问答服务和确定性评分。每轮将原始预测、评分 JSON 与 Markdown 报告写入新时间戳目录 `work/eval_runs/`。去掉 `--dry-run` 会调用 DeepSeek，`--max-requests` 可限制请求数。由于两套金标的来源页绑定到指定原件，复测须使用收录这 9 份年报的 v3 索引。

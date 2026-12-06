@@ -337,6 +337,9 @@ def main() -> None:
                 print("运行遥测写入失败。", file=sys.stderr)
         print(f"[{index}/{len(questions)}] wrote {question['question_id']} -> {display_path(output_path)}")
         actual = row.get("retrieval_mode_actual")
+        if row.get("fact_layer") is not None:
+            layer = row["fact_layer"]
+            print(f"财务事实快照：{layer['kb_version_id']} · 原文解释：{layer['dual_engine']['status']}")
         if actual:
             message = f"实际检索模式：{actual}"
             if actual == "bm25_fallback":

@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ..evaluation.feedback_loop import FeedbackStore
+from ..facts.answer_path import render_fact_answer
 from ..generation.answer_service import FLASH_BASE_URL, _render_grounded, answer_question, default_deepseek_model
 from ..generation.llm_client import OpenAIChatClient, OpenAIChatConfig
 from ..ingestion.kb_lifecycle import KnowledgeBase, _write
@@ -198,10 +199,16 @@ def _projection(result, execution, request_id, rewrite, session_id):
     receipt = execution["record"] if execution else {}
     retrieval = stages["retrieval"]["output"]
     status = result["status"]
+    fact_layer = result.get("fact_layer")
     unavailable = status == "error"
-    signed = _render_grounded({**result, "missing": []}) if status in {"answered", "partial"} else ""
+    signed = ""
+    if status in {"answered", "partial"}:
+        signed = (render_fact_answer(result, include_gaps=False) if fact_layer is not None
+                  else _render_grounded({**result, "missing": []}))
     if unavailable:
         display, gaps = _MESSAGES["answer_failed"], []
+    elif fact_layer is not None:
+        display, gaps = result["answer"], result["missing"]
     elif status == "partial":
         gaps = ["已核验资料只覆盖问题的一部分。"]
         display = signed + "\n\n" + gaps[0]
@@ -218,6 +225,7 @@ def _projection(result, execution, request_id, rewrite, session_id):
         "question_type": result["question_type"], "references": result["references"],
         "context_references": receipt.get("references", []),
         "facts": result["facts"], "calculations": result["calculations"], "analysis": result["analysis"],
+        **({"fact_layer": fact_layer} if fact_layer is not None else {}),
         "missing": gaps,
         "retrieval_mode_actual": receipt.get("retrieval_mode_actual"),
         "pipeline_trace_summary": {

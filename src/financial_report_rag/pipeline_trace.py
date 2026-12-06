@@ -194,6 +194,8 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
     additions = (expanded[len(sanitized):].split()
                  if isinstance(sanitized, str) and isinstance(expanded, str) and expanded.startswith(sanitized) else [])
     plan = raw.get("rewrite_plan")
+    fact_layer = result.get("fact_layer")
+    document_query = (fact_layer or {}).get("dual_engine", {}).get("query")
     eligible = [{"chunk": c["chunk"], "rank": c["rank"], "score": c["score"],
                  "context_input_rank": c.get("context_input_rank"), "restore_input_rank": c.get("restore_input_rank", False)}
                 for c in ctx.get("input_results", [])]
@@ -207,6 +209,9 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
                     else "executed" if result.get("messages") or result.get("references") else "skipped")
     anchors = {r.get("ref_id") for r in result.get("references", [])}
     refs = {r.get("ref_id") for r in fmt.references} if fmt else set()
+    if fact_layer is not None:
+        answer_state = "error" if err else "executed"
+        refs.update(fact_layer["structured_reference_ids"])
     citation_anchored = bool(anchors) and anchors <= refs
     reranked = (cloud_rerank["status"] == "completed" if cloud_rerank else bool(after_rerank) or "rerank" in durations)
     answer = {**_only(result, _ANSWER_FIELDS), "dry_run": dry_run, "citation_anchored": citation_anchored,
@@ -240,7 +245,8 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
     stages = [
         _node("prepare", "executed" if "coverage" in observed else "error", "prepare.coverage.v1",
               ms=observed.get("prepare_ms"), inputs={"query": query},
-              output={"query": normalized, "index_identity": identity, "coverage": coverage, **pin, **session, **governance,
+              output={"query": query.strip() if fact_layer is not None else normalized,
+                      "index_identity": identity, "coverage": coverage, **pin, **session, **governance,
                       "embedding": {"model": identity.get("model"), "dimension": identity.get("dimension"),
                                     "text_version": identity.get("text_version")}}),
         _node("rewrite", "executed" if expanded is not None else "skipped", "rewrite.structured_financial.v2" if plan else "rewrite.bm25_synonym.v1",
@@ -296,17 +302,20 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
                                          **(c.get("reference") or {}), "text": c["before_text"]}
                                         for c in diagnostics if c.get("before_text")]},
               delta=candidate_delta(eligible_ids, _ids(final_contexts))),
-        _node("answer", answer_state, "answer.existing_grounded_protocol.v1",
+        _node("answer", answer_state, "answer.financial_facts.v1" if fact_layer is not None else "answer.existing_grounded_protocol.v1",
               ms=answer_ms if answer_state != "skipped" else None,
-              inputs={"query": query, "dry_run": dry_run,
-                      "summary_config": asdict(summary_config) if summary_config else None},
+              inputs={"query": document_query if document_query and execution else query, "dry_run": dry_run,
+                      "summary_config": asdict(summary_config) if summary_config and fact_layer is None else None,
+                      **({"document_answer_engine": fact_layer["dual_engine"]["document_answer_engine"]}
+                         if fact_layer is not None else {})},
               output=answer),
         _node("judge", "executed", "runtime_guard.v1", ms=judge_ms,
               inputs={"prediction": stage8_prediction}, output=runtime),
     ]
     return _safe_snapshot({"schema": PIPELINE_TRACE_SCHEMA, "run_id": str(uuid4()),
                            "created_at": datetime.now(timezone.utc).isoformat(), "question_id": question_id,
-                           "metadata": {**pin, **session}, **pin, "stages": stages})
+                           "metadata": {**pin, **session}, **pin, "stages": stages,
+                           **({"fact_layer": fact_layer} if fact_layer is not None else {})})
 
 
 def failed_stage_hint(trace, score):
