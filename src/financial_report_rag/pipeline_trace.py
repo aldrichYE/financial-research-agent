@@ -75,7 +75,8 @@ def _node(stage, status, version, *, ms=None, inputs=None, output=None, delta=No
 
 def _candidate(snapshot):
     chunk = snapshot.get("chunk", {})
-    return {**_only(chunk, ("chunk_id", "doc_id", "pages", "has_table", "table_kind", "statement_scope")),
+    return {**_only(chunk, ("chunk_id", "doc_id", "pages", "has_table", "table_kind", "statement_scope",
+                             "effective_statement_scope", "table_granularity", "statement_name", "inherited_from_page")),
             **_only(snapshot, ("rank", "score"))}
 
 
@@ -102,8 +103,10 @@ def evidence_for_scoring(result, execution):
         reference = candidate["reference"]
         text = candidate["after_text"]
         if text and render_context_text([contexts[reference["ref_id"]]]) in prompt:
-            evidence.append({**_only(candidate["chunk"], ("company", "report_period", "statement_scope", "doc_id")),
-                             **reference, "text": text})
+            chunk = candidate["chunk"]
+            scope = chunk.get("effective_statement_scope", chunk.get("statement_scope"))
+            evidence.append({**_only(chunk, ("company", "report_period", "doc_id")),
+                             **reference, "statement_scope": scope, "text": text})
     refs = {item["ref_id"] for item in evidence}
     raw = record.get("retrieval_trace", {}).get("selected_child_results", [])
     return {
@@ -119,7 +122,7 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
                          result, execution, observed, classify_ms, answer_ms):
     record = execution["record"] if execution else {}
     routed = observed.get("routed")
-    raw = record.get("retrieval_trace") or getattr(routed, "trace", {})
+    raw = record.get("retrieval_trace") or observed.get("failed_retrieval_trace") or getattr(routed, "trace", {})
     coverage = _only(record.get("coverage") or observed.get("coverage") or {}, _COVERAGE_FIELDS)
     fmt = execution["formatted"] if execution else None
     ctx = fmt.trace if fmt else {}
@@ -140,7 +143,14 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
     sparse, dense = _candidates(raw, "bm25_candidates"), _candidates(raw, "dense_candidates")
     fused = _candidates(raw, "fused_before_compare")
     after_rerank = _candidates(raw, "rerank_results")
-    rerank_before = _candidates(raw, "hybrid_results")
+    cloud_rerank = raw.get("cloud_rerank")
+    if cloud_rerank:
+        rerank_before = fused
+    else:
+        rerank_before = _candidates(raw, "hybrid_results")
+    targeted_candidates = _candidates(raw, "targeted_candidates") or dense + sparse
+    general_candidates = _candidates(raw, "general_candidates")
+    advanced = bool(raw.get("general_enabled"))
     prose, tables = _candidates(raw, "prose_candidates"), _candidates(raw, "table_candidates")
     constraints = raw.get("constraints", {})
     lanes = bool(raw.get("dual_channel_enabled"))
@@ -152,7 +162,12 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
                 "excluded_older_doc_ids": coverage["excluded_older_doc_ids"],
                 "report_year_weights": raw.get("report_year_weights", {}),
                 "query_statement_scope": coverage["query_statement_scope"]}
-    policies = {"targeted": targeted, "general": {"enabled": False}}
+    if advanced:
+        targeted["enabled"] = True
+    policies = {"targeted": targeted, "general": ({"enabled": True, "max_per_company_slot": 4,
+                  "company_hard_boundary": constraints.get("company"),
+                  "report_year_weights": {}, "statement_scope_penalty": False, "table_channel_quota": False}
+                 if advanced else {"enabled": False})}
     router_config = raw.get("config", {})
     algorithms = {"bm25": {"enabled": actual in {"bm25", "bm25_fallback", "hybrid"}},
                   "dense": {"enabled": actual in {"dense", "hybrid"}},
@@ -169,6 +184,7 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
     sanitized, expanded = raw.get("sanitized_bm25_query"), raw.get("expanded_bm25_query")
     additions = (expanded[len(sanitized):].split()
                  if isinstance(sanitized, str) and isinstance(expanded, str) and expanded.startswith(sanitized) else [])
+    plan = raw.get("rewrite_plan")
     eligible = [{"chunk": c["chunk"], "rank": c["rank"], "score": c["score"],
                  "context_input_rank": c.get("context_input_rank"), "restore_input_rank": c.get("restore_input_rank", False)}
                 for c in ctx.get("input_results", [])]
@@ -183,7 +199,7 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
     anchors = {r.get("ref_id") for r in result.get("references", [])}
     refs = {r.get("ref_id") for r in fmt.references} if fmt else set()
     citation_anchored = bool(anchors) and anchors <= refs
-    reranked = bool(after_rerank) or "rerank" in durations
+    reranked = (cloud_rerank["status"] == "completed" if cloud_rerank else bool(after_rerank) or "rerank" in durations)
     answer = {**_only(result, _ANSWER_FIELDS), "dry_run": dry_run, "citation_anchored": citation_anchored,
               "decimal_calculation_count": sum(c.get("status") == "verified" for c in result.get("calculations", [])),
               "scope_guard_applied": coverage_skip or targeted["enabled"] or bool(observed.get("rejections")) or
@@ -191,7 +207,23 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
     stage8_prediction = {**answer, **exposed, "question_id": question_id, "retrieval_mode_requested": requested,
                          "retrieval_calls": observed.get("retrieval_calls", 0), "embedding_usage": usage}
     parent_ids = _ids(parents)
-    rerank_delta = candidate_delta(_ids(rerank_before), _ids(after_rerank if reranked else rerank_before))
+    rerank_input = (_ids(rerank_before)[:len(cloud_rerank["input_ids"])]
+                    if cloud_rerank and "input_ids" in cloud_rerank else _ids(rerank_before))
+    guarded = _ids(selected)
+    if cloud_rerank:
+        rerank_after = guarded if reranked else rerank_input
+        rerank_receipt = {**cloud_rerank, "enabled": reranked, "backend": "dashscope",
+                          "before_ids": rerank_input, "semantic_candidates": after_rerank, "after_ids": rerank_after}
+    else:
+        rerank_after = _ids(after_rerank if reranked else rerank_before)
+        rerank_receipt = {"enabled": reranked, "backend": router_config.get("reranker_backend") if reranked else None,
+                          "model": router_config.get("reranker_model") if reranked else None,
+                          "before_ids": rerank_input, "after_ids": rerank_after}
+    rerank_delta = candidate_delta(rerank_input, rerank_after)
+    rerank_status = cloud_rerank["status"] if cloud_rerank else (
+        "executed" if reranked else "skipped" if retrieval_state in {"skipped", "error"} else "not_configured")
+    if rerank_status == "completed":
+        rerank_status = "executed"
     judge_started = time.perf_counter()
     runtime = {"status": result.get("status"), "has_error": bool(err), "citation_anchored": citation_anchored,
                "has_missing": bool(result.get("missing")), "offline_benchmark": None}
@@ -202,10 +234,12 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
               output={"query": normalized, "index_identity": identity, "coverage": coverage,
                       "embedding": {"model": identity.get("model"), "dimension": identity.get("dimension"),
                                     "text_version": identity.get("text_version")}}),
-        _node("rewrite", "executed" if expanded is not None else "skipped", "rewrite.bm25_synonym.v1",
+        _node("rewrite", "executed" if expanded is not None else "skipped", "rewrite.structured_financial.v2" if plan else "rewrite.bm25_synonym.v1",
               ms=durations.get("rewrite"), inputs={"original_query": normalized},
               output={"sanitized_query": sanitized, "expanded_bm25_query": expanded, "synonym_expansions": additions,
-                      "main_rewrite": None, "main_rewrite_status": "not_configured", "subqueries": []}),
+                      "main_rewrite": plan["main_rewrite"] if plan else None,
+                      "main_rewrite_status": "applied" if plan else "not_configured",
+                      "subqueries": plan["subqueries"] if plan else []}),
         _node("classify", "executed" if classify_ms is not None else "skipped", "classify.auto_company_count.v1",
               ms=classify_ms, inputs={"question_type_requested": requested_type},
               output={"question_type_requested": requested_type, "question_type_actual": actual_type,
@@ -213,36 +247,36 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
                                                 "auto_multi_company" if actual_type == "compare" else
                                                 "auto_default_fact" if actual_type == "fact" else None),
                       "query_statement_scope": coverage["query_statement_scope"]}),
-        _node("route", routing_state, "route.issuer_scope.v1", ms=durations.get("route"),
+        _node("route", routing_state, "route.dual_filter.v2" if advanced else "route.issuer_scope.v1", ms=durations.get("route"),
               inputs={"requested_mode": requested}, output=route),
-        _node("retrieval", retrieval_state, "retrieval.hybrid_dual_channel.v1",
+        _node("retrieval", retrieval_state, "retrieval.structural_dual_filter.v2" if advanced else "retrieval.hybrid_dual_channel.v1",
               ms=(observed.get("retrieval_ms") if actual == "bm25_fallback" else
                   durations.get("retrieval", observed.get("retrieval_ms"))),
               inputs={k: route[k] for k in ("content_channels", "algorithms", "filter_policy")},
               output={"by_channel": by_channel,
                       "by_algorithm": {"bm25": sparse, "dense": dense, "fused": fused if actual == "hybrid" else []},
-                      "by_filter": {"targeted": dense + sparse, "general": []},
+                      "by_filter": {"targeted": targeted_candidates, "general": general_candidates},
+                      "filter_delta": candidate_delta(_ids(targeted_candidates), _ids(fused)),
+                      "structural_rejections": raw.get("structural_rejections", []),
                       "selected_child_results": selected, "parent_expanded": parents,
                       "embedding_usage": usage, "retrieval_calls": observed.get("retrieval_calls", 0),
                       "fusion_delta": candidate_delta(dict.fromkeys(_ids(dense) + _ids(sparse)), _ids(fused)),
                       "parent_delta": candidate_delta(_ids(selected), parent_ids)},
               delta=candidate_delta(dict.fromkeys(_ids(dense) + _ids(sparse)), parent_ids),
               notes=("fallback time includes failed dense attempt",) if actual == "bm25_fallback" else ()),
-        _node("rerank", "executed" if reranked else "skipped" if retrieval_state in {"skipped", "error"} else "not_configured",
-              "rerank.existing_cross_encoder.v1", ms=durations.get("rerank"),
-              inputs={"before_ids": _ids(rerank_before)},
-              output={"enabled": reranked, "backend": router_config.get("reranker_backend") if reranked else None,
-                      "model": router_config.get("reranker_model") if reranked else None,
-                      "before_ids": _ids(rerank_before), "after_ids": _ids(after_rerank if reranked else rerank_before)},
-              delta=rerank_delta),
+        _node("rerank", rerank_status,
+              "rerank.dashscope.v2" if cloud_rerank else "rerank.existing_cross_encoder.v1",
+              ms=cloud_rerank.get("elapsed_ms") if cloud_rerank else durations.get("rerank"),
+              inputs={"before_ids": rerank_input}, output=rerank_receipt, delta=rerank_delta),
         _node("boundary", "executed" if coverage_skip or routed else "skipped", "boundary.registered_scope.v1",
               ms=observed.get("boundary_ms"), inputs={"candidate_ids": parent_ids},
               output={"allow_context": coverage["allow_context"], "code": coverage["code"],
                       "query_statement_scope": coverage["query_statement_scope"],
-                      "rejections": observed.get("rejections", []), "eligible_candidates": eligible},
+                      "rejections": observed.get("rejections", []),
+                      "structural_rejections": raw.get("structural_rejections", []), "eligible_candidates": eligible},
               delta=candidate_delta(parent_ids, eligible_ids)),
         _node("truncation", "skipped" if coverage_skip else "executed" if fmt else "error" if routed else "skipped",
-              "truncation.context_format.v1", ms=observed.get("truncation_ms"),
+              "truncation.financial_rows.v2" if advanced else "truncation.context_format.v1", ms=observed.get("truncation_ms"),
               inputs={"config": ctx.get("config"), "custom_formatter": observed.get("custom_formatter", False)},
               output={"selected_ids": _ids(final_contexts), "skipped": fmt.skipped if fmt else [],
                       "trims": [{"chunk_id": c["chunk_id"], **trim} for c in diagnostics for trim in c.get("trims", [])],

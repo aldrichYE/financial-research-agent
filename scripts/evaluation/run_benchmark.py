@@ -84,12 +84,14 @@ def predict(question_id, query, retriever, identity, client_factory, dry_run):
         client_factory=client_factory, dry_run=dry_run,
     )
     record = execution["record"] if execution else {}
-    observed = current_trace_stages(result["pipeline_trace"])["retrieval"]["output"]
+    stages = current_trace_stages(result["pipeline_trace"])
+    observed = stages["retrieval"]["output"]
     return {**result, "question_id": question_id, "dry_run": dry_run,
             "retrieval_calls": retriever.retrieval_calls - before, "retrieval_mode_actual": record.get("retrieval_mode_actual"),
             "retrieval_mode_requested": retriever.config.retrieval_mode, "coverage": record.get("coverage", {}),
             "fallback_reason": record.get("fallback_reason"),
             "embedding_usage": record.get("embedding_usage", observed["embedding_usage"]), "elapsed_seconds": time.perf_counter() - started,
+            "rerank_usage": stages["rerank"]["output"],
             **evidence_for_scoring(result, execution)}
 
 
@@ -112,7 +114,9 @@ def run(args):
     identity = read_index_identity(args.index_dir)
     pdf_pages = source_page_counts(identity)
     retriever = MeasuredRetriever(RoutedRetrieverConfig(index_dir=identity["index_dir"], retrieval_mode=args.retrieval_mode,
-                                                                 embedding_backend=args.embedding_backend))
+                                                                 embedding_backend=args.embedding_backend,
+                                                                 rerank_mode=args.rerank_mode))
+    rerank_mode = retriever.config.rerank_mode
     key_env, endpoint, model = resolve_provider_route(provider=args.provider, key_env=None, base_url="",
                                                        model=default_deepseek_model())
 
@@ -130,6 +134,8 @@ def run(args):
     used = 0
     embedding_batches, embedding_attempts = 0, 0
     embedding_tokens = 0
+    rerank_batches, rerank_attempts, rerank_tokens = 0, 0, 0
+    rerank_statuses = {}
     actual_modes = {}
     predictions_file = directory / "predictions.jsonl"
     with predictions_file.open("x", encoding="utf-8") as handle:
@@ -147,6 +153,14 @@ def run(args):
                 tokens = request.get("prompt_eval_count")
                 embedding_tokens = (embedding_tokens + tokens
                                     if embedding_tokens is not None and tokens is not None else None)
+            rerank = prediction["rerank_usage"]
+            status = rerank.get("status") or ("skipped" if actual == "skipped" else "not_configured")
+            rerank_statuses[status] = rerank_statuses.get(status, 0) + 1
+            if rerank.get("attempts"):
+                rerank_batches += 1
+                rerank_attempts += rerank["attempts"]
+                tokens = rerank.get("total_tokens")
+                rerank_tokens = rerank_tokens + tokens if rerank_tokens is not None and tokens is not None else None
             handle.write(json.dumps(prediction, ensure_ascii=False) + "\n")
             handle.flush()
             print(f'{case["question_id"]}  {prediction["status"]}  requests={used}', flush=True)
@@ -171,11 +185,15 @@ def run(args):
     evaluation["failed_stages"] = {stage: sum(r["failed_stage_hint"] == stage for r in results)
                                    for stage in PIPELINE_STAGES}
     commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True)
+    candidate = subprocess.run(["git", "rev-parse", "--verify", "MERGE_HEAD"], cwd=ROOT,
+                               capture_output=True, text=True)
     evaluation.update(eval_file=str(dataset), eval_sha256=file_sha256(dataset), index_identity=identity,
-                      git_commit=commit.stdout.strip(), dataset_size=len(cases), complete=len(cases) == len(results),
+                      git_commit=commit.stdout.strip(), integration_candidate=candidate.stdout.strip() or None, dataset_size=len(cases), complete=len(cases) == len(results),
                       not_run=[c["question_id"] for c in cases[len(results):]], provider=args.provider,
                       model=model, retrieval_mode=args.retrieval_mode, max_requests=args.max_requests,
-                      retrieval_modes_actual=actual_modes,
+                      retrieval_modes_actual=actual_modes, rerank_mode=rerank_mode,
+                      rerank_usage={"batches": rerank_batches, "attempts": rerank_attempts,
+                                    "total_tokens": rerank_tokens, "statuses": rerank_statuses},
                       embedding_usage={"batches": embedding_batches, "attempts": embedding_attempts,
                                        "prompt_eval_count": embedding_tokens},
                       elapsed_seconds=round(time.perf_counter() - started, 3))
@@ -187,6 +205,8 @@ def run(args):
         handle.write(f"\n实际模式题数：{json.dumps(actual_modes, ensure_ascii=False)}。"
                      f"Embedding 共 {embedding_batches} 批 / {embedding_attempts} 次尝试，"
                      f"输入 Token：{embedding_tokens if embedding_tokens is not None else '未返回'}。\n")
+        handle.write(f"云端精排共 {rerank_batches} 批 / {rerank_attempts} 次尝试，"
+                     f"Token：{rerank_tokens if rerank_tokens is not None else '未返回'}。\n")
         handle.write("\n## 十阶段错因汇总\n\n")
         handle.write("阶段计数 " + " / ".join(f"{stage} {count}"
                                                 for stage, count in evaluation["failed_stages"].items()) + "。\n\n")
@@ -204,6 +224,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--provider", choices=["deepseek"], default="deepseek")
     parser.add_argument("--retrieval-mode", choices=["bm25", "dense", "auto", "hybrid"], default="bm25")
+    parser.add_argument("--rerank-mode", choices=["off", "auto", "cloud"])
     parser.add_argument("--embedding-backend",
                         choices=["sentence-transformers", "flagembedding", "ollama", "openai-compatible"],
                         default="sentence-transformers", help="正式混合索引以登记的后端为准")

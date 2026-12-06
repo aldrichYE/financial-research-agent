@@ -65,6 +65,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--bm25-path", default="")
     parser.add_argument("--retrieval-mode", choices=["bm25", "dense", "auto", "hybrid"], default="bm25",
                         help="BM25、严格向量、自动降级或严格混合检索。")
+    parser.add_argument("--rerank-mode", choices=["off", "auto", "cloud"],
+                        help="云端语义精排。混合索引默认 auto，纯 BM25 索引默认 off。")
     parser.add_argument("--embedding-model", default="models/bge-large-zh-v1.5")
     parser.add_argument("--embedding-backend", choices=["sentence-transformers", "flagembedding", "ollama", "openai-compatible"], default="sentence-transformers")
     parser.add_argument("--embedding-batch-size", type=int, default=16)
