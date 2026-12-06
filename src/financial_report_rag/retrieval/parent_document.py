@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections import defaultdict
 from copy import deepcopy
 from typing import Literal
@@ -16,130 +15,13 @@ ParentMode = Literal["none", "page", "window"]
 SearchLikeResult = SearchResult | HybridSearchResult | RerankResult
 
 
-_MAIN_STATEMENT = re.compile(
-    r"^(?:[（(]?[一二三四五六七八九十0-9]+[)）、.．])?(合并|母公司|公司)"
-    r"(资产负债表|利润表|现金流量表|(?:所有者|股东)权益变动表)(?:[（(]续[）)])?$")
-_NOTES = re.compile(r"^(?:[（(]?[一二三四五六七八九十0-9]+[)）、.．])?(?:财务报表附注|附注)[：:]?$")
-_DETAIL = re.compile(r"被投资单位|客户名称|供应商名称|(?:合营|联营)企业[：:]?$")
-_CASH_FLOW = re.compile(r"(?:经营|投资|筹资)活动.*(?:产生|现金|流量)")
-_BALANCE = re.compile(r"^(?:[一二三四五六七八九十][、.])?(?:非流动负债|流动负债|非流动资产|流动资产)[：:]?$")
-_CONTINUED = re.compile(r"^(?:[（(]续[）)]|续表|续上表)$")
-
-
-def _normalized_lines(chunk):
-    return [re.sub(r"\s+", "", line) for line in str(chunk.get("text") or "").splitlines() if line.strip()]
-
-
-def _statement_heading(chunk):
-    for line in _normalized_lines(chunk):
-        if line.startswith("|"):
-            break
-        match = _MAIN_STATEMENT.fullmatch(line)
-        if match:
-            return ("consolidated" if match[1] == "合并" else "parent", match[1] + match[2], match[2])
-    return None
-
-
-def _opening_cells(chunk):
-    rows = [line for line in _normalized_lines(chunk) if line.startswith("|")]
-    return [cell for row in rows[:6] for cell in row.split("|") if cell]
-
-
-def _continuation_families(chunk):
-    cells = _opening_cells(chunk)
-    if any(_CASH_FLOW.search(cell) for cell in cells):
-        return {"现金流量表"}
-    if any(_BALANCE.fullmatch(cell) for cell in cells):
-        return {"资产负债表"}
-    if any(_CONTINUED.fullmatch(cell) for cell in [*_normalized_lines(chunk)[:8], *cells]):
-        return {"资产负债表", "利润表", "现金流量表", "所有者权益变动表", "股东权益变动表"}
-    return set()
-
-
-def _entity_details(chunk, preceding_prose):
-    if any(_DETAIL.search(cell) for cell in _opening_cells(chunk)):
-        return True
-    headings = {re.sub(r"\s+", "", line) for line in str(chunk.get("table_context") or "").splitlines()
-                if len(line.strip()) >= 5}
-    if not headings:
-        return False
-    # A split PDF grid can lose its first column. Only associate an entity
-    # header from the same page and matching section, never from another note.
-    for item in preceding_prose:
-        lines = _normalized_lines(item)
-        for index, line in enumerate(lines):
-            if line in headings and any(_DETAIL.search(part) for part in lines[index + 1:index + 9]):
-                return True
-    return False
-
-
-def _structural_annotations(chunks):
-    by_document = defaultdict(list)
-    for order, chunk in enumerate(chunks):
-        pages = parse_pages(chunk.get("pages"))
-        if pages and chunk.get("doc_id"):
-            by_document[chunk["doc_id"]].append((pages[0], order, chunk))
-    annotations = {}
-    for items in by_document.values():
-        last_heading = None
-        page_prose = defaultdict(list)
-        for page, _, chunk in sorted(items):
-            heading = _statement_heading(chunk)
-            if heading:
-                last_heading = (page, heading)
-            elif any(_NOTES.fullmatch(line) for line in _normalized_lines(chunk)[:8]):
-                last_heading = None
-            if chunk.get("table_kind") != "data":
-                page_prose[page].append(chunk)
-                continue
-            scope = chunk.get("statement_scope") or "unspecified"
-            structure = {"effective_statement_scope": scope, "table_granularity": "company_summary"}
-            if _entity_details(chunk, page_prose[page]):
-                structure["table_granularity"] = "entity_detail"
-            elif scope == "unspecified" and last_heading:
-                header_page, (inherited_scope, name, family) = last_heading
-                if page - header_page <= 2 and (heading or family in _continuation_families(chunk)):
-                    structure.update(effective_statement_scope=inherited_scope, statement_name=name)
-                    if page != header_page:
-                        structure["inherited_from_page"] = header_page
-            elif heading:
-                structure["statement_name"] = heading[1]
-            annotations[(chunk["doc_id"], chunk.get("chunk_id"))] = structure
-    return annotations
-
-
-_DETAIL_INTENT = re.compile(r"逐项|各项|各家|明细|构成|被投资单位|供应商|客户名称|前[五十]大")
-_CAUSAL_INTENT = re.compile(r"原因|为何|为什么|解释|驱动|何以")
-
-
-def structure_rejection(chunk, statement_scope, query):
-    """An inherited parent statement and an unidentified entity detail are not group evidence."""
-    if chunk.get("effective_statement_scope") == "parent":
-        if statement_scope == "consolidated_default" and chunk.get("inherited_from_page") is not None:
-            return "inherited_parent_scope"
-        if statement_scope == "consolidated_default" and "合并" in query:
-            return "incompatible_parent_scope"
-    if (chunk.get("table_granularity") == "entity_detail" and _CAUSAL_INTENT.search(query)
-            and not _DETAIL_INTENT.search(query)):
-        # An explicitly named entity can still be queried. Unlabeled numeric
-        # slices from an entity schedule do not explain issuer-level movement.
-        for cell in str(chunk.get("text") or "").split("|"):
-            name = cell.strip()
-            if 4 <= len(name) <= 40 and name.endswith(("公司", "集团", "合伙企业")) and name in query:
-                return None
-        return "entity_detail_for_issuer_cause"
-    return None
-
-
 class ParentDocumentStore:
     """基于已有 child chunk 元数据构建轻量 parent 文档库。"""
 
-    def __init__(self, chunks: list[dict], *, structured=False):
+    def __init__(self, chunks: list[dict]):
         """按 source/page 为 child chunk 建立页级索引。"""
         self.page_chunks: dict[str, dict[int, list[dict]]] = defaultdict(lambda: defaultdict(list))
-        self.annotations = _structural_annotations(chunks) if structured else {}
         for order, chunk in enumerate(chunks):
-            chunk = self.annotate(chunk)
             source = str(chunk.get("source") or chunk.get("doc_id") or "")
             for page in parse_pages(chunk.get("pages") or []):
                 copied = deepcopy(chunk)
@@ -148,10 +30,6 @@ class ParentDocumentStore:
         for pages in self.page_chunks.values():
             for page_chunks in pages.values():
                 page_chunks.sort(key=lambda item: (item.get("_parent_order", 0), str(item.get("chunk_id") or "")))
-
-    def annotate(self, chunk: dict) -> dict:
-        structure = self.annotations.get((chunk.get("doc_id"), chunk.get("chunk_id")))
-        return {**chunk, **structure} if structure else chunk
 
     def make_parent_chunk(
         self,
@@ -221,19 +99,6 @@ class ParentDocumentStore:
                 else:
                     prose_neighbors.append(child_hit_metadata(item))
                 seen_ids.add(key)
-        if child_chunk.get("effective_statement_scope") and child_chunk.get("table_kind") == "data":
-            scope = child_chunk["effective_statement_scope"]
-            granularity = child_chunk.get("table_granularity")
-            # Keep same-scope numeric siblings ahead of prose, and exclude
-            # other financial statements/notes from the sibling expansion.
-            protected = [item for item in protected
-                         if item.get("table_kind") != "data" or (
-                             item.get("effective_statement_scope") == scope
-                             and item.get("table_granularity") == granularity
-                             and (not child_chunk.get("statement_name")
-                                  or item.get("statement_name") in (None, child_chunk["statement_name"])))]
-            protected.sort(key=lambda item: (
-                item.get("table_kind") != "data", not bool(set(child_pages) & set(parse_pages(item.get("pages"))))))
         if protected:
             parent_chunk["parent_evidence"] = protected
             parent_chunk["parent_prose"] = prose_neighbors

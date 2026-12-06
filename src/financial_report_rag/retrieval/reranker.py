@@ -2,20 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import math
-import os
-import time
 from dataclasses import dataclass
 from typing import Literal
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
-from urllib.request import Request, build_opener
 
 import numpy as np
 
-from .embeddings import (CloudEmbeddingError, EmbeddingConfig, _NoEmbeddingRedirect, _retry_after,
-                         _transient_network_error, _usage_token, cloud_endpoint)
 from .hybrid_retriever import HybridSearchResult
 from .vector_store import SearchResult
 
@@ -47,94 +39,6 @@ class RerankResult:
     retrieval_score: float
     retrieval_rank: int
     rerank_score: float
-
-
-_RERANK_PATH = "/api/v1/services/rerank/text-rerank/text-rerank"
-DEFAULT_RERANK_MODEL = "qwen3-rerank"
-
-
-class CloudRerankError(RuntimeError):
-    """A sanitized rerank failure and its request receipt."""
-
-    def __init__(self, reason, receipt):
-        super().__init__(reason)
-        self.receipt = dict(receipt)
-
-
-class CloudReranker:
-    """Score a bounded batch with DashScope. All receipts exclude credentials."""
-
-    def __init__(self, *, base_url="", model="", timeout=15, max_retries=2):
-        self.base_url = base_url
-        self.model = model or os.getenv("DASHSCOPE_RERANK_MODEL") or DEFAULT_RERANK_MODEL
-        self.timeout = timeout
-        self.max_retries = max(0, min(3, max_retries))
-
-    def _endpoint(self):
-        explicit = self.base_url or os.getenv("DASHSCOPE_RERANK_BASE_URL")
-        base = explicit or os.getenv("DASHSCOPE_BASE_URL") or "https://dashscope.aliyuncs.com"
-        parsed = urlsplit(cloud_endpoint(EmbeddingConfig(endpoint=base)))
-        if explicit and parsed.path not in ("", "/"):
-            return parsed.geturl()
-        return f"{parsed.scheme}://{parsed.netloc}{_RERANK_PATH}"
-
-    def _request(self, endpoint, key, payload):
-        request = Request(endpoint, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                          headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
-        with build_opener(_NoEmbeddingRedirect()).open(request, timeout=self.timeout) as response:
-            return json.load(response)
-
-    def score(self, query: str, documents: list[str]) -> tuple[list[float], dict]:
-        receipt = {"model": self.model, "documents": len(documents), "attempts": 0, "total_tokens": None}
-        key = os.environ.get("DASHSCOPE_API_KEY", "").strip()
-        if not key:
-            raise CloudRerankError("云端精排缺少 DASHSCOPE_API_KEY", receipt)
-        try:
-            endpoint = self._endpoint()
-        except (CloudEmbeddingError, ValueError):
-            raise CloudRerankError("云端精排地址须为无凭据和查询参数的 HTTPS URL", receipt) from None
-        payload = {"model": self.model, "input": {"query": query, "documents": documents},
-                   "parameters": {"top_n": len(documents), "return_documents": False}}
-        for attempt in range(self.max_retries + 1):
-            receipt["attempts"] = attempt + 1
-            delay = .5 * 2 ** attempt
-            try:
-                response = self._request(endpoint, key, payload)
-            except HTTPError as exc:
-                try:
-                    reason = f"云端精排 HTTP {exc.code}"
-                    retry = exc.code == 429 or 500 <= exc.code < 600
-                    delay = _retry_after(exc.headers, delay) if retry else delay
-                finally:
-                    exc.close()
-            except (OSError, URLError) as exc:
-                reason = "云端精排网络请求失败或超时"
-                retry = _transient_network_error(exc)
-            except (ValueError, UnicodeError):
-                raise CloudRerankError("云端精排响应不是有效 JSON", receipt) from None
-            else:
-                return self._parse(response, len(documents), receipt), receipt
-            if not retry or attempt == self.max_retries or delay > 10:
-                raise CloudRerankError(reason, receipt) from None
-            time.sleep(delay)
-
-    @staticmethod
-    def _parse(response, count, receipt):
-        try:
-            receipt["total_tokens"] = _usage_token(response.get("usage"), "total_tokens")
-            rows = response["output"]["results"]
-            scores = {}
-            for row in rows:
-                index, score = row["index"], row["relevance_score"]
-                if (type(index) is not int or index in scores or not 0 <= index < count
-                        or type(score) not in (int, float) or not math.isfinite(score)):
-                    raise ValueError
-                scores[index] = float(score)
-            if len(scores) != count:
-                raise ValueError
-        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
-            raise CloudRerankError("云端精排响应缺少唯一候选序号或有效分数", receipt) from None
-        return [scores[index] for index in range(count)]
 
 
 class CrossEncoderReranker:

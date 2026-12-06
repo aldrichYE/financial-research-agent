@@ -8,9 +8,9 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
 from financial_report_rag.parsing.mineru_source import file_sha256
-from financial_report_rag.retrieval.parent_document import SearchLikeResult, structure_rejection
+from financial_report_rag.retrieval.parent_document import SearchLikeResult
 from financial_report_rag.retrieval.evidence import (
-    _query_statement_scope, count_context_tokens, has_complete_evidence_text, is_native_evidence,
+    count_context_tokens, has_complete_evidence_text, is_native_evidence,
     legacy_evidence_text, resolve_chunk_evidence,
 )
 
@@ -45,10 +45,6 @@ class FormattedContext:
     evidence_ref: dict | None = None
     fact_ids: list[str] = field(default_factory=list)
     doc_id: str = ""
-    effective_statement_scope: str | None = None
-    table_granularity: str | None = None
-    statement_name: str | None = None
-    inherited_from_page: int | None = None
 
 
 @dataclass
@@ -131,11 +127,6 @@ def format_contexts(
             skip({"code": "context_count_limit"})
             continue
         native = is_native_evidence(chunk)
-        structured_table = not native and chunk.get("table_kind") == "data" and bool(chunk.get("effective_statement_scope"))
-        structure_error = structure_rejection(chunk, _query_statement_scope(query), query) if structured_table else None
-        if structure_error:
-            skip({"code": structure_error})
-            continue
         whole = has_complete_evidence_text(chunk)
         evidence_ref = None
         fact_ids = list(chunk.get("fact_ids") or [])
@@ -162,21 +153,6 @@ def format_contexts(
         if key in seen:
             skip({"code": "duplicate_evidence"})
             continue
-        if structured_table:
-            limits = []
-            if config.max_chars_per_context > 0:
-                limits.append(config.max_chars_per_context)
-            if config.max_total_chars > 0:
-                limits.append(config.max_total_chars - total_chars)
-            limit = min(limits, default=len(text))
-            if len(text) > limit:
-                preserved, rows = retain_financial_rows(text, query, limit)
-                if not preserved:
-                    skip({"code": "financial_table_headers_and_row_over_budget"})
-                    continue
-                event["trims"].append({"code": "retained_complete_financial_rows", "before_chars": len(text),
-                                       "after_chars": len(preserved), "retained_line_numbers": rows})
-                text = event["after_text"] = preserved
         if config.max_chars_per_context > 0 and len(text) > config.max_chars_per_context:
             if whole:
                 skip({"code": "whole_evidence_char_budget"})
@@ -222,10 +198,6 @@ def format_contexts(
             evidence_ref=evidence_ref,
             fact_ids=fact_ids,
             doc_id=str(chunk.get("doc_id") or "") if document_sources is not None else "",
-            effective_statement_scope=chunk.get("effective_statement_scope"),
-            table_granularity=chunk.get("table_granularity"),
-            statement_name=chunk.get("statement_name"),
-            inherited_from_page=chunk.get("inherited_from_page"),
         )
         if config.token_budget is not None:
             proposed_tokens = count_context_tokens(render_context_text(contexts + [context]), tokenizer)
@@ -333,69 +305,6 @@ def _context_candidates(results: list[SearchLikeResult], max_contexts: int, *, t
     return [(result, chunk) for result, chunk, _ in combined]
 
 
-_VALUE_CELL = re.compile(r"[（(]?[+-]?(?:[￥¥])?\d[\d,]*(?:\.\d+)?(?:%|千元|万元|亿元|元|人|股)?[）)]?")
-_UNITS_OR_SCOPE = re.compile(r"单位[：:]|以人民币.*为单位|币种[：:]|口径[：:]")
-_SCOPE_LABELS = {"consolidated": "合并", "parent": "母公司", "unspecified": "未注明"}
-_GRANULARITY_LABELS = {"company_summary": "公司级汇总", "entity_detail": "附注实体明细"}
-
-
-def financial_context_header(context):
-    parts = []
-    if context.effective_statement_scope:
-        parts.append(f"scope={_SCOPE_LABELS.get(context.effective_statement_scope, context.effective_statement_scope)}")
-    if context.table_granularity in _GRANULARITY_LABELS:
-        parts.append(f"granularity={_GRANULARITY_LABELS[context.table_granularity]}")
-    if context.statement_name:
-        parts.append(f"statement={context.statement_name}")
-    if context.inherited_from_page is not None:
-        parts.append(f"inherited_from_page={context.inherited_from_page}")
-    return " " + " ".join(parts) if parts else ""
-
-
-def retain_financial_rows(text: str, query: str, limit: int) -> tuple[str, list[int]]:
-    """Choose original full lines with their markdown headers and unit anchors."""
-    lines = text.splitlines()
-    row_ids = [index for index, line in enumerate(lines) if line.lstrip().startswith("|")]
-    if not row_ids:
-        return "", []
-    first_row = row_ids[0]
-    separators = {index for index in row_ids
-                  if re.fullmatch(r"[\s|:\-]+", lines[index]) and "-" in lines[index]}
-    if not separators:
-        return "", []
-    # Multiple grids in one legacy block need their own preamble and column
-    # alignment. Keep them intact or skip the block when their budget is tight.
-    if len(separators) != 1:
-        return "", []
-    divider = next(iter(separators))
-    required = set(range(divider + 1))
-    values = []
-    for index in row_ids:
-        if index <= divider:
-            continue
-        cells = [cell.strip() for cell in lines[index].strip().strip("|").split("|")]
-        if any(_VALUE_CELL.fullmatch(cell) for cell in cells):
-            values.append(index)
-        elif not values:
-            required.add(index)
-    required.update(index for index in range(first_row, len(lines)) if _UNITS_OR_SCOPE.search(lines[index]))
-    if not values:
-        return "", []
-    terms = extract_query_terms(query)
-    hits = {index: sum(term_weight(term) for term in matched_terms(lines[index], terms)) for index in values}
-    relevant = [index for index in values if hits[index] > 0]
-    ranked = sorted(relevant or values, key=lambda index: (-hits[index], index))
-    included = False
-    occupied = sum(len(lines[index]) + 1 for index in required)
-    for index in ranked:
-        if occupied + len(lines[index]) <= limit:
-            occupied += len(lines[index]) + 1
-            required.add(index)
-            included = True
-    kept = sorted(required)
-    return ("\n".join(lines[index] for index in kept), [index + 1 for index in kept]) if included else ("", [])
-
-
 def render_context_text(contexts: list[FormattedContext]) -> str:
     """渲染 LLM 可读的资料块文本。"""
     blocks: list[str] = []
@@ -405,8 +314,7 @@ def render_context_text(contexts: list[FormattedContext]) -> str:
         blocks.append(
             "\n".join(
                 [
-                    f"[资料{context.index}] source={source_name} pages={page_text} score={context.score:.4f}"
-                    + financial_context_header(context),
+                    f"[资料{context.index}] source={source_name} pages={page_text} score={context.score:.4f}",
                     context.text,
                 ]
             )
@@ -423,9 +331,6 @@ def context_reference(context: FormattedContext) -> dict:
         "chunk_id": context.chunk_id,
         "score": context.score,
     }
-    reference.update({key: getattr(context, key) for key in (
-        "effective_statement_scope", "table_granularity", "statement_name", "inherited_from_page")
-        if getattr(context, key) is not None})
     if context.doc_id:
         reference["doc_id"] = context.doc_id
     if context.evidence_ref is not None:
@@ -437,7 +342,7 @@ def context_reference(context: FormattedContext) -> dict:
 
 def build_context_text(chunk: dict, query: str, question_type: str, config: ContextFormatConfig) -> str:
     """把 child 命中片段、相关片段和父页上下文合并成一条证据。"""
-    if has_complete_evidence_text(chunk) or (chunk.get("effective_statement_scope") and chunk.get("table_kind") == "data"):
+    if has_complete_evidence_text(chunk):
         return legacy_evidence_text(chunk)
     parent_text = normalize_text(str(chunk.get("text") or ""))
     if not parent_text:

@@ -253,8 +253,7 @@ class CloudRoutingAndAppTests(unittest.TestCase):
 
     def router(self, mode, index=None):
         return RoutedRetriever(RoutedRetrieverConfig(index_dir=str(index or self.hybrid), retrieval_mode=mode,
-                                                     embedding_backend="ollama", embedding_model="incorrect-fallback",
-                                                     rerank_mode="off"))
+                                                     embedding_backend="ollama", embedding_model="incorrect-fallback"))
 
     def test_modes_no_local_import_or_rerank_and_no_bm25_in_dense(self):
         imports = builtins.__import__
@@ -369,7 +368,6 @@ class CloudRoutingAndAppTests(unittest.TestCase):
             app = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=25).run()
             self.assertFalse(app.exception)
             self.assertEqual(app.selectbox(key="retrieval_mode").value, "auto")
-            app.selectbox(key="rerank_hybrid").set_value("off").run()
             self.assertTrue(any("1024 维" in c.value and CLOUD_MODEL in c.value for c in app.caption))
             self.assertTrue(any("dashscope.aliyuncs.com" in c.value and "v3_clean_search_text.v1" in c.value
                                 for c in app.caption))

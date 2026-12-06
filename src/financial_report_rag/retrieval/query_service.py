@@ -67,10 +67,6 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
             routed = (retrieve(retriever, {"query": query, "question_type": question_type, "question_id": question_id,
                                           **scope})
                       if retrieve else retriever.retrieve(query, question_type=question_type, **scope))
-        except Exception as exc:
-            if getattr(exc, "retrieval_trace", None):
-                observation["failed_retrieval_trace"] = exc.retrieval_trace
-            raise
         finally:
             observation["retrieval_ms"] = (time.perf_counter() - retrieval_started) * 1000
             observation["embedding_usage"] = _embedding_usage(retriever, embedder, request_start)
