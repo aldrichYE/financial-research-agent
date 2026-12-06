@@ -17,7 +17,7 @@ _QUERY_LOCK_INITIALIZATION = threading.Lock()
 
 
 def run_evidence_query(retriever, query: str, question_type: str = "fact", *, index_identity: dict, retrieve=None,
-                       question_id="demo_001", context_config=None) -> dict:
+                       question_id="demo_001", context_config=None, observation=None) -> dict:
     """Use one coverage decision for candidate selection and evidence validation."""
     # Streamlit caches retrievers across sessions. Keep this call's request-list
     # boundary, retrieval and context assembly together; otherwise another query
@@ -30,11 +30,11 @@ def run_evidence_query(retriever, query: str, question_type: str = "fact", *, in
     with lock:
         return _run_evidence_query(retriever, query, question_type,
                                    index_identity=index_identity, retrieve=retrieve,
-                                   question_id=question_id, context_config=context_config)
+                                   question_id=question_id, context_config=context_config, observation=observation)
 
 
 def _run_evidence_query(retriever, query: str, question_type: str, *, index_identity: dict, retrieve=None,
-                       question_id="demo_001", context_config=None) -> dict:
+                       question_id="demo_001", context_config=None, observation=None) -> dict:
     """Build a receipt for one query while holding the retriever lock."""
     if not query.strip():
         raise ValueError("请输入问题")
@@ -45,8 +45,13 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
     question_type = normalize_question_type(question_type)
     mode = getattr(getattr(retriever, "config", None), "retrieval_mode", None)
     # 先用选定索引登记的公司和报告期判断是否需要检索。
+    prepare_started = time.perf_counter()
     coverage = assess_query_coverage(query, getattr(retriever, "metadata", []),
                                      inventory=getattr(retriever, "documents", None))
+    if observation is None:
+        observation = {}
+    observation.update(query=query, mode_requested=mode, coverage=coverage,
+                       prepare_ms=(time.perf_counter() - prepare_started) * 1000)
     company_docs = set(coverage.get("matched_doc_ids", []))
     company_slots = {company: set(ids) for company, ids in coverage.get("matched_company_doc_ids", {}).items()}
     if not coverage["allow_context"]:
@@ -56,13 +61,21 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
         scope = {"allowed_doc_ids": company_docs} if company_docs else {}
         if len(company_slots) >= 2:
             scope["company_doc_ids"] = company_slots
-        routed = (retrieve(retriever, {"query": query, "question_type": question_type, "question_id": question_id,
-                                      **scope})
-                  if retrieve else retriever.retrieve(query, question_type=question_type, **scope))
+        retrieval_started = time.perf_counter()
+        observation["retrieval_calls"] = 1
+        try:
+            routed = (retrieve(retriever, {"query": query, "question_type": question_type, "question_id": question_id,
+                                          **scope})
+                      if retrieve else retriever.retrieve(query, question_type=question_type, **scope))
+        finally:
+            observation["retrieval_ms"] = (time.perf_counter() - retrieval_started) * 1000
+            observation["embedding_usage"] = _embedding_usage(retriever, embedder, request_start)
         native = index_identity.get("fact_chunk_count", 0) > 0
         config = configure_context_for_index(retriever.index_dir, context_config or ContextFormatConfig(
             max_contexts=8, max_chars_per_context=0 if native else 1800,
             max_total_chars=0 if native else 9000, token_budget=4096 if native else None))
+    observation["routed"] = routed
+    boundary_started = time.perf_counter()
     # 分别保存通过范围检查的候选和被拒绝的候选。
     eligible, rejected = [], []
     known_docs = {doc["doc_id"] for doc in coverage.get("documents", [])}
@@ -76,6 +89,8 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
                              "code": code, "reason": "retrieved_candidate_does_not_match_explicit_query_scope"})
         else:
             eligible.append(item)
+    observation.update(boundary_ms=(time.perf_counter() - boundary_started) * 1000, rejections=rejected)
+    truncation_started = time.perf_counter()
     # 把通过检查的候选整理成上下文文本、引用和结构化上下文。
     formatted = format_contexts(eligible, config, query=query, question_type=routed.question_type,
                                 document_sources={doc["doc_id"]: doc["sources"] for doc in coverage["documents"]})
@@ -83,14 +98,12 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
         formatted.skipped.extend(rejected)
         formatted.trace["coverage_rejections"] = rejected
         formatted.trace["skipped"] = list(formatted.skipped)
-    active_embedder = getattr(retriever, "embedder", None)
-    if active_embedder is not embedder:
-        request_start = 0
-    requests = [dict(item) for item in getattr(active_embedder, "requests", [])[request_start:]]
-    tokens = (sum(item["prompt_eval_count"] for item in requests)
-              if requests and all(isinstance(item.get("prompt_eval_count"), int) for item in requests) else None)
-    usage = {"requests": requests, "request_count": len(requests), "prompt_eval_count": tokens,
-             "model_digest": getattr(active_embedder, "model_digest", "")}
+    observation.update(truncation_ms=(time.perf_counter() - truncation_started) * 1000,
+                       custom_formatter=bool(getattr(context_config, "tokenizer", None)
+                                             or getattr(context_config, "evidence_resolver", None)))
+    usage = observation.get("embedding_usage")
+    if usage is None:
+        usage = _embedding_usage(retriever, embedder, request_start)
     retrieval_trace = getattr(routed, "trace", {})
     record = {"schema": "financial.query_evidence_flow.v1", "index_identity": index_identity,
               "query": query, "question_type": routed.question_type, "strategy": routed.strategy,
@@ -110,6 +123,17 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
               "candidate_count_before_eligibility": len(routed.results),
               "final_context_count": len(formatted.contexts), "generation_requests": 0}
     return {"routed": routed, "formatted": formatted, "coverage": coverage, "record": record}
+
+
+def _embedding_usage(retriever, embedder, request_start):
+    active_embedder = getattr(retriever, "embedder", None)
+    if active_embedder is not embedder:
+        request_start = 0
+    requests = [dict(item) for item in getattr(active_embedder, "requests", [])[request_start:]]
+    tokens = (sum(item["prompt_eval_count"] for item in requests)
+              if requests and all(isinstance(item.get("prompt_eval_count"), int) for item in requests) else None)
+    return {"requests": requests, "request_count": len(requests), "prompt_eval_count": tokens,
+             "model_digest": getattr(active_embedder, "model_digest", "")}
 
 
 def persist_query_record(record: dict, directory: str | Path) -> Path:

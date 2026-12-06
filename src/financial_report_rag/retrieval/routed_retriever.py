@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from dataclasses import asdict, dataclass, field, replace
 from itertools import zip_longest
 from pathlib import Path
@@ -292,6 +293,7 @@ class RoutedRetriever:
             return self._retrieve(query, kind, allowed_doc_ids, groups, scope, "bm25_fallback", str(exc))
 
     def _retrieve(self, query, kind, allowed_doc_ids, groups, coverage, actual, fallback_reason=None):
+        route_started = time.perf_counter()
         grouped = len(groups) >= 2
         scopes = list(groups.values()) if grouped else [allowed_doc_ids]
         candidate_top_k = max_candidate_top_k(self.route_config)
@@ -310,6 +312,8 @@ class RoutedRetriever:
         if actual in {"dense", "hybrid"}:
             vector_top_k = (len(metadata) if report_weights and (cloud or actual == "dense") else
                             _candidate_pool(metadata, slot_top_k, scopes))
+        route_ms = (time.perf_counter() - route_started) * 1000
+        retrieval_started = time.perf_counter()
         dense = self.vector_search(query, top_k=vector_top_k) if vector_top_k else []
         if report_weights and (cloud or actual == "dense"):
             dense_slots = [_rank_report_candidates(_scoped_results(dense, len(dense), scope), slot_top_k, report_weights)
@@ -317,8 +321,11 @@ class RoutedRetriever:
         else:
             dense_slots = [_scoped_results(dense, slot_top_k, scope) for scope in scopes]
 
-        bm25_query = (None if actual in {"dense", "skipped"} else
-                      expand_bm25_query(remove_uncovered_years(query, coverage["uncovered_years"])))
+        rewrite_started = time.perf_counter()
+        sanitized_query = (None if actual in {"dense", "skipped"} else
+                           remove_uncovered_years(query, coverage["uncovered_years"]))
+        bm25_query = expand_bm25_query(sanitized_query) if sanitized_query is not None else None
+        rewrite_ms = (time.perf_counter() - rewrite_started) * 1000 if sanitized_query is not None else None
         prose_slots, table_slots, quotas = [], [], []
         if bm25_query is None:
             sparse_slots = [[] for _ in scopes]
@@ -374,7 +381,10 @@ class RoutedRetriever:
                 ranked = _protect_table_prefix(ranked, tables, slot_targets[position], quota)
             fused_slots.append(ranked[:slot_top_k])
         fused = [replace(item, rank=rank) for rank, item in enumerate(_interleave(fused_slots), start=1)]
+        retrieval_ms = (time.perf_counter() - retrieval_started) * 1000 - (rewrite_ms or 0)
         trace = {"schema": "financial.routed_query_trace.v1", "query": query, "question_type": kind,
+                 "sanitized_bm25_query": sanitized_query,
+                 "stage_elapsed_ms": {"route": route_ms, "rewrite": rewrite_ms, "retrieval": retrieval_ms},
                  "config": asdict(self.config), "route_config": asdict(self.route_config),
                  "candidate_top_k": candidate_top_k,
                  "retrieval_mode_requested": self.config.retrieval_mode, "retrieval_mode_actual": actual,
@@ -399,18 +409,24 @@ class RoutedRetriever:
         rerank = []
         rerank_compare = kind == "compare" and actual == "hybrid" and not grouped and not cloud
         if rerank_compare and allowed_doc_ids is None:
+            expanded_started = time.perf_counter()
             fused = self.expand_compare_candidates(query, fused)
+            trace["stage_elapsed_ms"]["retrieval"] += (time.perf_counter() - expanded_started) * 1000
         if rerank_compare and fused:
+            rerank_started = time.perf_counter()
             rerank = self.compare_rerank(query, kind, fused)
+            trace["stage_elapsed_ms"]["rerank"] = (time.perf_counter() - rerank_started) * 1000
         trace.update(hybrid_results=trace_results(fused), rerank_results=trace_results(rerank))
         protected_tables = []
         if dual_channel and (kind == "summary" or rerank_compare):
             table_keys = {result_key(hit.chunk) for tables, quota in zip(table_slots, quotas, strict=True)
                           for hit in tables[:quota]}
             protected_tables = [hit for hit in fused if result_key(hit.chunk) in table_keys]
+        parent_started = time.perf_counter()
         final = route_results(kind, fused, rerank, self.parent_store, self.route_config,
                               trace=trace, compare_without_rerank=not rerank_compare,
                               protected_tables=protected_tables)
+        trace["stage_elapsed_ms"]["retrieval"] += (time.perf_counter() - parent_started) * 1000
         if grouped:
             strategy = f"{actual}_company_slots_parent_window{self.route_config.parent_window_pages}"
         elif actual == "hybrid":
