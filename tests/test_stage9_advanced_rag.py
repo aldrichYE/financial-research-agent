@@ -4,13 +4,19 @@ import builtins
 import io
 import json
 import os
+from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 
+import pymupdf
+
 from financial_report_rag.generation.answer_service import answer_question
+from financial_report_rag.generation.calculator import parse_decimal
+from financial_report_rag.generation.citation_verifier import CitationVerifier
+from financial_report_rag.ingestion.bm25_corpus import _restore_numeric_rows
 from financial_report_rag.generation.context_formatter import ContextFormatConfig, format_contexts
 from financial_report_rag.pipeline_trace import current_trace_stages
 from financial_report_rag.retrieval.bm25_store import BM25Store
@@ -231,6 +237,72 @@ class CloudRerankTests(unittest.TestCase):
             self.assertEqual(budget["rerank_requests"], 0)
             self.assertTrue(budget["final_contexts_match"])
             self.assertTrue(answer["messages_match"])
+
+
+class AccountingEvidenceTests(unittest.TestCase):
+    def test_decimal_supports_accounting_style_without_rounding(self):
+        for text, expected in (("(10,267,547)", "-10267547"), ("（1,234.56）", "-1234.56"),
+                               ("(123456789012345678901234567890123.456)", "-123456789012345678901234567890123.456"),
+                               ("-5", "-5"), ("+5", "5")):
+            with self.subTest(text=text):
+                self.assertEqual(parse_decimal(text), Decimal(expected))
+        for text in ("(-5)", "(+5)", "(10,267 547)", "(1 234)", "(1,234", "((5))"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                parse_decimal(text)
+
+    @staticmethod
+    def verifier(text):
+        return CitationVerifier({1: text}, [{"ref_id": "资料1", "source": "example.pdf", "pages": [150]}])
+
+    def test_bound_values_accept_only_valid_accounting_or_displaced_notation(self):
+        for original, value in (
+            ("| （1,234.56） | 98 |", "-1234.56"),
+            ("| (10,267,547) | 12,817,127 |", "(10,267,547)"),
+            ("| (10 267 547 , , | ) | 12,817,127 |", "-10,267,547"),
+            ("| (10 267 547 , , | ) | 12,817,127 |", "12,817,127"),
+            ("| 10 267 547.25 , , |", "10267547.25"),
+            ("| (9 210.50 , ) |", "-9210.50"),
+        ):
+            with self.subTest(original=original, value=value):
+                self.assertEqual(self.verifier(original).anchor(1, original, value), original)
+
+    def test_anchor_is_strict_about_original_bytes_signs_groups_and_cells(self):
+        cases = [
+            ("| (10 267 547 , , | ) |", "| (10,267,547) |", "-10267547"),
+            ("| (10,267,547) |", "10,267,547", "+10267547"),
+            ("| (10,267,547) |", "| (10,267,547) |", "+10267547"),
+            ("| (10 267 547 , , | ) |", "10 267 547 , ,", "+10267547"),
+            ("| (10 267 547 , , | ) |", "| (10 267 547 , , | ) |", "+10267547"),
+            ("| (10 267 547 , , | ) |", "| (10 267 547 , , | ) |", "-10267548"),
+            ("| 266,890 |", "66,890", "66890"),
+            ("| (10 267 547 , , , | ) |", "| (10 267 547 , , , | ) |", "-10267547"),
+            ("| (10 267 547 , | ) |", "| (10 267 547 , | ) |", "-10267547"),
+            ("| 10 | 267 |", "| 10 | 267 |", "10267"),
+            ("| 10 267 |", "| 10 267 |", "10267"),
+            ("| (10 267 547 , , | 不同值) |", "| (10 267 547 , , | 不同值) |", "+10267547"),
+            ("| (-5) |", "| (-5) |", "-5"),
+            ("| (+5) |", "| (+5) |", "5"),
+        ]
+        for original, quote, value in cases:
+            with self.subTest(original=original, quote=quote, value=value), self.assertRaises(ValueError):
+                self.verifier(original).anchor(1, quote, value)
+
+    def test_glyph_readback_merges_only_an_isolated_closing_bracket(self):
+        row = ["现金流", "(10 267 547 , ,", ")", "12,817,127"]
+        rects = [(0, 0, 40, 20), (40, 0, 120, 20), (120, 0, 135, 20), (135, 0, 200, 20)]
+        union = pymupdf.Rect(40, 0, 135, 20)
+
+        def readback(page, bounds, original):
+            return "(10,267,547)" if pymupdf.Rect(bounds) == union else original
+
+        with patch("financial_report_rag.ingestion.bm25_corpus._read_numeric_cell", side_effect=readback):
+            self.assertEqual(_restore_numeric_rows(object(), [row], [rects]),
+                             [["现金流", "(10,267,547)", "", "12,817,127"]])
+            self.assertEqual(_restore_numeric_rows(object(), [row], [[*rects[:2], None, rects[3]]]), [row])
+            other = ["现金流", "(10 267 547 , ,", ") 9", "12,817,127"]
+            self.assertEqual(_restore_numeric_rows(object(), [other], [rects]), [other])
+        with patch("financial_report_rag.ingestion.bm25_corpus._read_numeric_cell", side_effect=lambda page, rect, value: value):
+            self.assertEqual(_restore_numeric_rows(object(), [row], [rects]), [row])
 
 
 if __name__ == "__main__":
