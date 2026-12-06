@@ -342,6 +342,13 @@ def render_result(result: dict) -> None:
         st.caption(f"灰度分流 · {result['rollout_bucket']}")
     render_pipeline_trace(result.get("pipeline_trace"))
     render_agent_loop(result.get("pipeline_trace"))
+    if result.get("fact_layer") is not None and result.get("formatted") is None:
+        st.caption("回答状态：" + result["status"])
+        st.markdown(result["answer"])
+        render_financial_sources(result["fact_layer"])
+        render_references(result["references"])
+        render_pdf_downloads(result["references"])
+        return
     if result.get("formatted") is None:
         st.error(result["answer"])
         if (detail := (result.get("error") or {}).get("detail")):
@@ -369,6 +376,8 @@ def render_result(result: dict) -> None:
             if result.get("status"):
                 st.caption("回答状态：" + result["status"])
             st.markdown(result["answer"])
+            if result.get("fact_layer") is not None:
+                render_financial_sources(result["fact_layer"])
         with reference_col:
             st.subheader("引用来源")
             render_references(result["references"])
@@ -399,6 +408,19 @@ def render_result(result: dict) -> None:
                 st.caption(f"本次完整证据流已保存：{result['record_path']}")
             st.download_button("下载本次检索记录", data=json.dumps(record, ensure_ascii=False, indent=2),
                                file_name="financial_rag_retrieval_record.json", mime="application/json")
+
+
+def render_financial_sources(layer):
+    rows = [
+        {"公司": row["company"], "科目": row["metric_label_raw"], "口径": row["statement_scope"],
+         "报告期间": row["period_end"], "原值": row["raw_value"], "原单位": row["unit"],
+         "归一化（元）": row["normalized_value_yuan"], "表格": row["table_title"],
+         "列标题": row["col_header"], "物理页": row["physical_page"]}
+        for row in layer["observations_used"]
+    ]
+    if rows:
+        st.subheader("结构化财务来源")
+        st.dataframe(rows, width="stretch", hide_index=True)
 
 
 _FEEDBACK_LABELS = {
@@ -625,6 +647,8 @@ def render_api_result(result, api):
         st.error(result["error"]["message"])
     else:
         st.markdown(result["answer"])
+        if result.get("fact_layer") is not None:
+            render_financial_sources(result["fact_layer"])
         render_references(result["references"] or result.get("context_references", []))
     with st.expander("十阶段 Trace 摘要"):
         st.json(result["pipeline_trace_summary"])
@@ -960,6 +984,8 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
                       missing=result["missing"], answer_engine=result.get("answer_engine"),
                       generation_requests=result["generation_requests"], generation_usage=result["usage"],
                       error=result["error"], trace_scope="retrieval_and_answer")
+    if result.get("fact_layer") is not None:
+        run_record["fact_layer"] = result["fact_layer"]
     record_path = persist_query_record(run_record, os.environ.get(
         "FINANCIAL_RAG_QUERY_LOG_DIR", str(ROOT / "data/processed/query_runs")))
     if ops is not None:

@@ -65,7 +65,8 @@ def replay_truncation(stages, overrides):
         if item.get("restore_input_rank"):
             result._context_input_rank = item["context_input_rank"]
         inputs.append(result)
-    fmt = format_contexts(inputs, config, prepare["query"], stages["classify"]["output"]["question_type_actual"],
+    formatter_query = stages["answer"]["input"]["query"] if stages["answer"]["version"] == "answer.financial_facts.v1" else prepare["query"]
+    fmt = format_contexts(inputs, config, formatter_query, stages["classify"]["output"]["question_type_actual"],
                           document_sources={doc["doc_id"]: doc["sources"] for doc in coverage["documents"] or []})
     ids = [ctx.chunk_id for ctx in fmt.contexts]
     skipped = fmt.skipped + boundary.get("rejections", [])
@@ -84,6 +85,10 @@ def replay_answer(stages, *, live=False, client_factory=None):
     prepare = stages["prepare"]["output"]
     answer = stages["answer"]
     start = answer["output"]
+    layer_answer = answer["version"] == "answer.financial_facts.v1"
+    if layer_answer and not answer["input"].get("document_answer_engine"):
+        return {"status": "skipped", "reason": "结构化事实直接签发，无模型回答输入",
+                "signed_result": start, "generation_requests": 0}
     if stages["truncation"]["status"] not in {"executed", "skipped"} or not start.get("answer_engine"):
         return {"status": "skipped", "reason": "原运行没有可重放的回答输入", "generation_requests": 0}
     truncation = stages["truncation"]["output"]
@@ -104,7 +109,7 @@ def replay_answer(stages, *, live=False, client_factory=None):
                                    "record": {"index_identity": identity}},
                                   client_factory=client_factory or make_client, dry_run=not live,
                                   summary_config=SummaryEvidenceConfig(**summary) if summary else None,
-                                  answer_engine=start["answer_engine"])
+                                  answer_engine=answer["input"].get("document_answer_engine") if layer_answer else start["answer_engine"])
     return {"status": "executed", "messages_match": start["messages"] == result["messages"],
             "generation_requests": result["generation_requests"], "result": result}
 

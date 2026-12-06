@@ -15,6 +15,7 @@ import numpy as np
 import pymupdf
 
 from . import bm25_corpus, hybrid_index
+from ..facts.fact_store import build_fact_store, verify_fact_store
 from ..retrieval.bm25_store import BM25Store, is_table_chunk
 from ..retrieval.deterministic_vectors import DIMENSION, MODEL, DeterministicVectors
 from ..retrieval.embeddings import CLOUD_BACKEND, CLOUD_MODEL, EmbeddingConfig, cloud_embedding_config, prepare_embedding_text
@@ -119,6 +120,8 @@ def _dates_and_links(catalog):
 
 def _manifest_files(directory, spec):
     names = ["bm25.pkl", "catalog.json", "chunks_meta.jsonl"]
+    if (directory / "facts.sqlite").is_file():
+        names.append("facts.sqlite")
     if spec["backend"] == "faiss":
         names.extend((spec["index_file"], "vector_chunk_ids.json"))
     elif spec["backend"] == "qdrant" and spec["storage_mode"] == "local":
@@ -185,13 +188,20 @@ def verify_snapshot_consistency(snapshot_dir, *, relocated_documents=None):
     if expected_links != actual_links or covered != set(active):
         raise KBValidationError("父子或活跃文档存在悬空映射")
 
+    facts = None
+    if identity.get("financial_facts_path"):
+        facts = verify_fact_store(directory / "facts.sqlite", kb_version_id=manifest["kb_version_id"],
+                                 chunks=chunks, catalog=catalog, relocated_documents=relocated_documents)
+        if facts != manifest["financial_facts"]["counts"]:
+            raise KBValidationError("财务事实计数与快照登记不匹配")
     vector = manifest["vector_store"]["backend"]
     if vector != "bm25":
         with closing(open_vector_store(directory, manifest, chunks=chunks)) as store:
             if store.dimension != identity["dimension"]:
                 raise KBValidationError("向量实际维度与快照登记不一致")
             store.verify_integrity(chunk_ids)
-    return {"doc_count": len(covered), "chunk_count": len(chunks), "vector_backend": vector}
+    return {"doc_count": len(covered), "chunk_count": len(chunks), "vector_backend": vector,
+            **({"financial_facts": facts} if facts is not None else {})}
 
 
 class KnowledgeBase:
@@ -477,6 +487,8 @@ class KnowledgeBase:
         save_chunk_metadata(all_chunks, staged / "chunks_meta.jsonl")
         BM25Store(all_chunks, token_rows, tokenizer, include_source).save(staged / "bm25.pkl")
         _write(staged / "catalog.json", catalog)
+        fact_counts = build_fact_store(staged / "facts.sqlite", kb_version_id=job["target_version_id"],
+                                       chunks=all_chunks, catalog=catalog)
         table_count = sum(is_table_chunk(chunk) for chunk in all_chunks)
         manifest = {"schema": HYBRID_INDEX_SCHEMA if embedding else BM25_INDEX_SCHEMA, "status": "complete",
                     "index_mode": "hybrid" if embedding else "bm25", "kb_version_id": job["target_version_id"],
@@ -484,6 +496,7 @@ class KnowledgeBase:
                     "documents": _active_documents(catalog), "vector_store": spec, "tokenizer": tokenizer,
                     "version_metadata": {"documents": _version_rows(catalog)},
                     "deprecated_doc_ids": sorted(key for key, row in catalog.items() if row["status"] == "deprecated"),
+                    "financial_facts": {"schema": "financial.fact_store.v1", "counts": fact_counts},
                     "chunk_count": len(all_chunks), "table_chunk_count": table_count,
                     "prose_chunk_count": len(all_chunks) - table_count}
         if embedding:
