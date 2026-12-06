@@ -437,6 +437,10 @@ def context_reference(context: FormattedContext) -> dict:
 
 def build_context_text(chunk: dict, query: str, question_type: str, config: ContextFormatConfig) -> str:
     """把 child 命中片段、相关片段和父页上下文合并成一条证据。"""
+    if "_agent_display_text" in chunk:
+        # This is the verbatim body from an earlier formatted, source-bound block.
+        # The ordinary context budgets and citation verification still apply.
+        return chunk["_agent_display_text"]
     if has_complete_evidence_text(chunk) or (chunk.get("effective_statement_scope") and chunk.get("table_kind") == "data"):
         return legacy_evidence_text(chunk)
     parent_text = normalize_text(str(chunk.get("text") or ""))

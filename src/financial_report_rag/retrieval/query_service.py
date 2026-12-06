@@ -18,7 +18,7 @@ _QUERY_LOCK_INITIALIZATION = threading.Lock()
 
 def run_evidence_query(retriever, query: str, question_type: str = "fact", *, index_identity: dict, retrieve=None,
                        question_id="demo_001", context_config=None, observation=None,
-                       as_of_date=None, version_registry=None) -> dict:
+                       as_of_date=None, version_registry=None, _fixed_coverage=None) -> dict:
     """Use one coverage decision for candidate selection and evidence validation."""
     # Streamlit caches retrievers across sessions. Keep this call's request-list
     # boundary, retrieval and context assembly together; otherwise another query
@@ -32,12 +32,12 @@ def run_evidence_query(retriever, query: str, question_type: str = "fact", *, in
         return _run_evidence_query(retriever, query, question_type,
                                    index_identity=index_identity, retrieve=retrieve,
                                    question_id=question_id, context_config=context_config, observation=observation,
-                                   as_of_date=as_of_date, version_registry=version_registry)
+                                   as_of_date=as_of_date, version_registry=version_registry, _fixed_coverage=_fixed_coverage)
 
 
 def _run_evidence_query(retriever, query: str, question_type: str, *, index_identity: dict, retrieve=None,
                        question_id="demo_001", context_config=None, observation=None,
-                        as_of_date=None, version_registry=None) -> dict:
+                        as_of_date=None, version_registry=None, _fixed_coverage=None) -> dict:
     """Build a receipt for one query while holding the retriever lock."""
     if not query.strip():
         raise ValueError("请输入问题")
@@ -49,7 +49,8 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
     mode = getattr(getattr(retriever, "config", None), "retrieval_mode", None)
     # 先用选定索引登记的公司和报告期判断是否需要检索。
     prepare_started = time.perf_counter()
-    coverage = assess_query_coverage(query, getattr(retriever, "metadata", []),
+    coverage = _fixed_coverage if _fixed_coverage is not None else assess_query_coverage(
+                                     query, getattr(retriever, "metadata", []),
                                      inventory=getattr(retriever, "documents", None),
                                      as_of_date=as_of_date, version_registry=version_registry,
                                      version_metadata=getattr(retriever, "version_metadata", None))
@@ -67,7 +68,7 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
     else:
         allowed = company_docs if company_docs else active
         scope = {"allowed_doc_ids": allowed} if allowed is not None else {}
-        if governance and not retrieve and isinstance(retriever, RoutedRetriever):
+        if (governance or _fixed_coverage is not None) and not retrieve and isinstance(retriever, RoutedRetriever):
             scope["_coverage"] = coverage
         if len(company_slots) >= 2:
             scope["company_doc_ids"] = company_slots
@@ -138,7 +139,8 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
                                          "backfill_performed": False},
               "candidate_count_before_eligibility": len(routed.results),
               "final_context_count": len(formatted.contexts), "generation_requests": 0}
-    return {"routed": routed, "formatted": formatted, "coverage": coverage, "record": record}
+    return {"routed": routed, "formatted": formatted, "coverage": coverage, "record": record,
+            "format_config": config}
 
 
 def _embedding_usage(retriever, embedder, request_start):

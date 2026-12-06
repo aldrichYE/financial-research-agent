@@ -9,7 +9,7 @@ import time
 from financial_report_rag.pipeline_trace import build_pipeline_trace
 from financial_report_rag.retrieval.evidence import assess_query_coverage
 from financial_report_rag.retrieval.query_service import run_evidence_query
-from financial_report_rag.retrieval.routed_retriever import retrieval_error_detail
+from financial_report_rag.retrieval.routed_retriever import EmbeddingUnavailableError, retrieval_error_detail
 from .calculator import calculate, parse_decimal
 from .citation_verifier import CitationVerifier, literal_text_is_present, reference_number
 from .fact_answer import FACT_PROTOCOL, NUMBER, compact, company_key, metric_text, metric_years, ref_number, validate_facts
@@ -436,25 +436,45 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
 
 def answer_question(retriever_factory, query, question_type="auto", *, index_identity, client_factory,
                     question_id="demo_001", context_config=None, summary_config=None, dry_run=False,
-                    as_of_date=None, version_registry=None):
-    """Run one query. The second return value is its retrieval receipt for UI/CLI auditing."""
+                    as_of_date=None, version_registry=None, agent_mode="off", max_agent_steps=2):
+    """Run one query and optionally supplement a grounded answer within its original scope."""
+    from ..agent.bounded_agent import run_bounded_agent, validate_agent_options
+
+    validate_agent_options(agent_mode, max_agent_steps)
     observation = {}
     requested_type = question_type
     classify_ms = None
 
+    def snapshot(stage_query, result, execution, observed, answer_ms=None):
+        actual_type = execution["record"]["question_type"] if execution else result.get("question_type", question_type)
+        return build_pipeline_trace(query=stage_query, requested_type=requested_type, actual_type=actual_type,
+                                    identity=index_identity, question_id=question_id, dry_run=dry_run,
+                                    summary_config=summary_config, result=result, execution=execution,
+                                    observed=observed, classify_ms=classify_ms, answer_ms=answer_ms)
+
     def finish(result, execution, answer_ms=None):
-        actual_type = execution["record"]["question_type"] if execution else result["question_type"]
-        trace = build_pipeline_trace(query=query, requested_type=requested_type, actual_type=actual_type,
-                                     identity=index_identity, question_id=question_id, dry_run=dry_run,
-                                     summary_config=summary_config, result=result, execution=execution,
-                                     observed=observation, classify_ms=classify_ms, answer_ms=answer_ms)
+        trace = snapshot(query, result, execution, observation, answer_ms)
         result.update(run_id=trace["run_id"], pipeline_trace=trace)
         if execution:
             execution["record"].update(run_id=trace["run_id"], pipeline_trace=trace)
-        return result, execution
+
+        def search(followup, coverage, observed):
+            return run_evidence_query(retriever, followup, question_type, index_identity=index_identity,
+                                      question_id=question_id, context_config=context_config, observation=observed,
+                                      _fixed_coverage=coverage)
+
+        def answer(merged):
+            return answer_from_evidence(query, question_type, merged, client_factory=client_factory,
+                                        summary_config=summary_config, answer_engine=result.get("answer_engine"))
+
+        return run_bounded_agent(result, execution, query=query, agent_mode=agent_mode, max_agent_steps=max_agent_steps,
+                                 dry_run=dry_run, search=search, answer=answer, snapshot=snapshot)
 
     try:
         retriever = retriever_factory()
+        if agent_mode == "auto" and hasattr(retriever, "_is_cloud_index") and (
+                retriever.config.retrieval_mode != "bm25" and not retriever._is_cloud_index()):
+            raise EmbeddingUnavailableError("受控补检只支持 BM25 或已登记的云端混合索引")
         classify_started = time.perf_counter()
         if question_type == "auto":
             coverage = assess_query_coverage(query, getattr(retriever, "metadata", []),

@@ -301,11 +301,28 @@ def render_pipeline_trace(trace: dict) -> None:
                            file_name=f"pipeline-trace-{trace['run_id']}.json", mime="application/json")
 
 
+def render_agent_loop(trace):
+    loop = (trace or {}).get("agent_loop") or {}
+    if not loop.get("triggered"):
+        return
+    with st.expander(f"受控补检过程（Round 1 → Round {len(loop['rounds'])}）"):
+        st.json(loop["gap_triage"], expanded=False)
+        for item in loop["rounds"]:
+            change = " → ".join(status for status in (item["before_status"], item["after_status"]) if status)
+            st.markdown(f"**Round {item['round_index']} · {change or '未签发'}**")
+            if item["followup_queries"]:
+                st.json({"补检查询": item["followup_queries"], "新增证据块": item["added_chunk_ids"],
+                         "采用结果": item.get("accepted", False), "错误": item.get("error")}, expanded=False)
+        st.caption(f"停止原因：{loop['stop_reason']} · 补检 {loop['steps_executed']} 步")
+        st.json(loop["totals"], expanded=False)
+
+
 def render_result(result: dict) -> None:
     """渲染一次问答结果。"""
     if result.get("index_identity"):
         render_index_identity(result["index_identity"])
     render_pipeline_trace(result.get("pipeline_trace"))
+    render_agent_loop(result.get("pipeline_trace"))
     if result.get("formatted") is None:
         st.error(result["answer"])
         if (detail := (result.get("error") or {}).get("detail")):
@@ -456,6 +473,11 @@ def main() -> None:
         rerank_mode = st.selectbox("语义精排", rerank_modes, index=1 if hybrid_index else 0,
                                   key="rerank_hybrid" if hybrid_index else "rerank_bm25",
                                   disabled=not hybrid_index)
+        agent_modes = ["off", "auto"]
+        agent_mode = st.selectbox("受控补检 Agent", agent_modes, index=1 if hybrid_index else 0,
+                                  key="agent_hybrid" if hybrid_index else "agent_bm25")
+        max_agent_steps = st.selectbox("最大补检步数", [1, 2], index=1, key="max_agent_steps",
+                                       disabled=agent_mode == "off")
         dual_filter = hybrid_index and retrieval_mode in {"hybrid", "auto"}
         st.caption("过滤策略：定向 + 通用" if dual_filter else "过滤策略：定向")
         actual_mode = st.empty()
@@ -502,7 +524,8 @@ def main() -> None:
         if (last_result and last_result.get("index_identity", {}).get("identity_id") == identity["identity_id"]
                 and last_result.get("run_record", {}).get("retrieval_mode_requested") == retrieval_mode
                 and last_result.get("run_record", {}).get("rerank_mode_requested") == rerank_mode
-                and last_result.get("governance_options") == (as_of_date, registry_text)):
+                and last_result.get("governance_options") == (as_of_date, registry_text)
+                and last_result.get("agent_options") == (agent_mode, max_agent_steps)):
             show_actual_mode(actual_mode, last_result["run_record"])
             st.caption("以下为当前索引的上一次问答结果。修改问题后，请重新点击“开始问答”刷新。")
             render_result(last_result)
@@ -521,7 +544,8 @@ def main() -> None:
     with st.spinner("正在检索及核对证据..."):
         result, execution = answer_question(lambda: load_retriever(config), query.strip(), question_type,
                                             index_identity=identity, client_factory=client, dry_run=dry_run,
-                                            as_of_date=as_of_date, version_registry=version_registry)
+                                            as_of_date=as_of_date, version_registry=version_registry,
+                                            agent_mode=agent_mode, max_agent_steps=max_agent_steps)
     record = execution["record"] if execution else {
         "index_identity": identity, "query": query.strip(), "retrieval_mode_requested": retrieval_mode,
         "retrieval_mode_actual": None, "fallback_reason": None, "error": result.get("error"),
@@ -539,7 +563,7 @@ def main() -> None:
     result.update(index_identity=identity, formatted=execution["formatted"] if execution else None,
                   coverage=record.get("coverage", {}), candidate_count=record.get("candidate_count_before_eligibility", 0),
                   strategy=record.get("strategy"), run_record=run_record, record_path=str(record_path),
-                  governance_options=(as_of_date, registry_text))
+                  governance_options=(as_of_date, registry_text), agent_options=(agent_mode, max_agent_steps))
     st.session_state["last_demo_result"] = result
     render_result(result)
     render_feedback(result)
