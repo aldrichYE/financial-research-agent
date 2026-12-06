@@ -49,6 +49,9 @@ def render_index_identity(identity: dict) -> None:
     if identity.get("index_mode") == "bm25":
         st.caption(f"索引模式：纯 BM25（零本地模型） · 片段：{identity['chunk_count']} · "
                    f"表格块：{identity['table_chunk_count']}")
+    elif identity.get("index_mode") == "hybrid":
+        st.caption(f"云端 Embedding：{identity['model']} · {identity['dimension']} 维 · {identity['backend']}")
+        st.caption(f"端点：{identity['endpoint_host']} · 文本版本：{identity['text_version']}")
     else:
         st.caption(f"索引登记的 Embedding：{identity['model']}（{identity['backend']}） · "
                    f"片段：{identity['chunk_count']} · 事实块：{identity['fact_chunk_count']}")
@@ -329,8 +332,20 @@ def show_actual_mode(slot, record: dict) -> None:
     mode = record.get("retrieval_mode_actual")
     if mode == "bm25_fallback":
         slot.warning(f"实际检索模式：{mode}。{record['fallback_reason']}")
+    elif not mode and record.get("retrieval_mode_requested") in {"dense", "hybrid"}:
+        error = record.get("error") or {}
+        slot.error(f"检索失败（{record['retrieval_mode_requested']}）：{error.get('detail') or '向量检索不可用'}")
     else:
         slot.caption(f"实际检索模式：{mode or '检索失败'}")
+    if record.get("index_identity", {}).get("index_mode") == "hybrid":
+        usage = record.get("embedding_usage") or {}
+        if "request_count" in usage:
+            tokens = usage.get("prompt_eval_count")
+            if usage["request_count"] == 0:
+                tokens = 0
+            attempts = sum(r.get("attempts", 1) for r in usage.get("requests", []))
+            st.caption(f"本次云端 Embedding 请求：{usage['request_count']} 批 / {attempts} 次尝试 · "
+                       f"输入 Token：{tokens if tokens is not None else '未返回'}")
 
 
 def main() -> None:
@@ -361,7 +376,9 @@ def main() -> None:
         except (OSError, ValueError, TypeError) as exc:
             index_error = str(exc)
             st.error(f"所选索引不可用：{index_error}")
-        retrieval_mode = st.selectbox("检索模式", ["bm25", "auto", "hybrid"], key="retrieval_mode")
+        modes = ["auto", "hybrid", "dense", "bm25"]
+        default_mode = "auto" if identity and identity.get("index_mode") == "hybrid" else "bm25"
+        retrieval_mode = st.selectbox("检索模式", modes, index=modes.index(default_mode), key="retrieval_mode")
         actual_mode = st.empty()
         actual_mode.caption("实际检索模式：待查询")
         dry_run = st.checkbox("只检索证据（不调用生成模型）", value=True, key="retrieval_only")
@@ -420,7 +437,7 @@ def main() -> None:
                                             index_identity=identity, client_factory=client, dry_run=dry_run)
     record = execution["record"] if execution else {
         "index_identity": identity, "query": query.strip(), "retrieval_mode_requested": retrieval_mode,
-        "retrieval_mode_actual": None, "fallback_reason": None,
+        "retrieval_mode_actual": None, "fallback_reason": None, "error": result.get("error"),
     }
     show_actual_mode(actual_mode, record)
     run_record = retrieval_run_record({"query_record": record})

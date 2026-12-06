@@ -104,6 +104,7 @@ def predict(question_id, query, retriever, identity, client_factory, dry_run):
     return {**result, "question_id": question_id, "dry_run": dry_run,
             "retrieval_calls": retriever.retrieval_calls - before, "retrieval_mode_actual": record.get("retrieval_mode_actual"),
             "retrieval_mode_requested": retriever.config.retrieval_mode, "coverage": record.get("coverage", {}),
+            "fallback_reason": record.get("fallback_reason"),
             "embedding_usage": record.get("embedding_usage"), "elapsed_seconds": time.perf_counter() - started,
             "selected_child_results": child_hits, "context_evidence": evidence,
             "context_references": [ref for ref in record.get("references", []) if any(
@@ -118,7 +119,8 @@ def run(args):
     cases = load_cases(dataset)
     identity = read_index_identity(args.index_dir)
     pdf_pages = source_page_counts(identity)
-    retriever = MeasuredRetriever(RoutedRetrieverConfig(index_dir=identity["index_dir"], retrieval_mode=args.retrieval_mode))
+    retriever = MeasuredRetriever(RoutedRetrieverConfig(index_dir=identity["index_dir"], retrieval_mode=args.retrieval_mode,
+                                                                 embedding_backend=args.embedding_backend))
     key_env, endpoint, model = resolve_provider_route(provider=args.provider, key_env=None, base_url="",
                                                        model=default_deepseek_model())
 
@@ -134,6 +136,9 @@ def run(args):
     print(directory, flush=True)
     started = time.perf_counter()
     used = 0
+    embedding_batches, embedding_attempts = 0, 0
+    embedding_tokens = 0
+    actual_modes = {}
     predictions_file = directory / "predictions.jsonl"
     with predictions_file.open("x", encoding="utf-8") as handle:
         for case in cases:
@@ -141,12 +146,22 @@ def run(args):
                 break
             prediction = predict(case["question_id"], case["query"], retriever, identity, client_factory, args.dry_run)
             used += prediction["generation_requests"]
+            actual = prediction.get("retrieval_mode_actual") or "error"
+            actual_modes[actual] = actual_modes.get(actual, 0) + 1
+            requests = (prediction.get("embedding_usage") or {}).get("requests", [])
+            embedding_batches += len(requests)
+            embedding_attempts += sum(request.get("attempts", 1) for request in requests)
+            for request in requests:
+                tokens = request.get("prompt_eval_count")
+                embedding_tokens = (embedding_tokens + tokens
+                                    if embedding_tokens is not None and tokens is not None else None)
             handle.write(json.dumps(prediction, ensure_ascii=False) + "\n")
             handle.flush()
             print(f'{case["question_id"]}  {prediction["status"]}  requests={used}', flush=True)
 
     with predictions_file.open(encoding="utf-8") as handle:
-        results = [score_case(case, json.loads(line), dry_run=args.dry_run, pdf_pages=pdf_pages)
+        results = [score_case(case, json.loads(line), dry_run=args.dry_run, pdf_pages=pdf_pages,
+                              require_zero_embedding=args.retrieval_mode == "bm25")
                    for case, line in zip(cases, handle)]
     evaluation = summarize(results, dry_run=args.dry_run)
     commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True)
@@ -154,12 +169,18 @@ def run(args):
                       git_commit=commit.stdout.strip(), dataset_size=len(cases), complete=len(cases) == len(results),
                       not_run=[c["question_id"] for c in cases[len(results):]], provider=args.provider,
                       model=model, retrieval_mode=args.retrieval_mode, max_requests=args.max_requests,
+                      retrieval_modes_actual=actual_modes,
+                      embedding_usage={"batches": embedding_batches, "attempts": embedding_attempts,
+                                       "prompt_eval_count": embedding_tokens},
                       elapsed_seconds=round(time.perf_counter() - started, 3))
     with (directory / "evaluation.json").open("x", encoding="utf-8") as handle:
         json.dump(evaluation, handle, ensure_ascii=False, indent=2)
         handle.write("\n")
     with (directory / "report.md").open("x", encoding="utf-8") as handle:
         handle.write(render_report(evaluation))
+        handle.write(f"\n实际模式题数：{json.dumps(actual_modes, ensure_ascii=False)}。"
+                     f"Embedding 共 {embedding_batches} 批 / {embedding_attempts} 次尝试，"
+                     f"输入 Token：{embedding_tokens if embedding_tokens is not None else '未返回'}。\n")
     return directory
 
 
@@ -169,7 +190,10 @@ def main():
     parser.add_argument("--index-dir", type=Path, required=True)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--provider", choices=["deepseek"], default="deepseek")
-    parser.add_argument("--retrieval-mode", choices=["bm25", "auto", "hybrid"], default="bm25")
+    parser.add_argument("--retrieval-mode", choices=["bm25", "dense", "auto", "hybrid"], default="bm25")
+    parser.add_argument("--embedding-backend",
+                        choices=["sentence-transformers", "flagembedding", "ollama", "openai-compatible"],
+                        default="sentence-transformers", help="正式混合索引以登记的后端为准")
     parser.add_argument("--max-requests", type=int, default=24, help="达到生成请求上限即结束本轮，余题记入 not_run")
     parser.add_argument("--output-dir", type=Path, help="新建的本次运行目录，已存在时退出")
     run(parser.parse_args())

@@ -13,7 +13,9 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
 from .bm25_store import BM25Store, expand_bm25_query
-from .embeddings import EmbeddingConfig, FlagEmbeddingModel, embedding_config_from_manifest
+from .embeddings import (CloudEmbeddingError, EmbeddingConfig, FlagEmbeddingModel,
+                         cloud_endpoint, embedding_config_from_manifest, is_cloud_embedding)
+from .index_identity import HYBRID_INDEX_SCHEMA, hybrid_embedding_config
 from .evidence import assess_query_coverage, registered_documents, remove_uncovered_years
 from .hybrid_retriever import HybridSearchResult
 from .hybrid_retriever import FusionMethod, fuse_results
@@ -64,7 +66,7 @@ class RoutedRetrieverConfig:
     fusion: FusionMethod = "weighted"
     rrf_k: int = 60
     vector_higher_is_better: bool = True
-    retrieval_mode: Literal["bm25", "auto", "hybrid"] = "bm25"
+    retrieval_mode: Literal["bm25", "dense", "auto", "hybrid"] = "bm25"
 
 
 @dataclass
@@ -111,7 +113,7 @@ class EmbeddingUnavailableError(RuntimeError):
 
 def retrieval_error_detail(exc: BaseException) -> str:
     """Describe known failures without exporting raw exception text or credentials."""
-    if isinstance(exc, EmbeddingUnavailableError):
+    if isinstance(exc, (EmbeddingUnavailableError, CloudEmbeddingError)):
         return str(exc)
     if isinstance(exc, HTTPError):
         return f"HTTP {exc.code}"
@@ -249,8 +251,8 @@ class RoutedRetriever:
     ):
         self.config = config or RoutedRetrieverConfig()
         self.route_config = route_config or RoutedRetrievalConfig()
-        if self.config.retrieval_mode not in {"bm25", "auto", "hybrid"}:
-            raise ValueError("retrieval_mode must be bm25, auto or hybrid")
+        if self.config.retrieval_mode not in {"bm25", "dense", "auto", "hybrid"}:
+            raise ValueError("retrieval_mode must be bm25, dense, auto or hybrid")
         self.base_dir = Path(base_dir) if base_dir else Path.cwd()
         self.index_dir = self._resolve_path(self.config.index_dir)
         self.bm25_path = self._resolve_path(self.config.bm25_path) if self.config.bm25_path else self.index_dir / "bm25.pkl"
@@ -283,9 +285,9 @@ class RoutedRetriever:
         if mode == "bm25" or allowed_doc_ids == set():
             return self._retrieve(query, kind, allowed_doc_ids, groups, scope, "bm25" if mode == "bm25" else "skipped")
         try:
-            return self._retrieve(query, kind, allowed_doc_ids, groups, scope, "hybrid")
+            return self._retrieve(query, kind, allowed_doc_ids, groups, scope, "dense" if mode == "dense" else "hybrid")
         except EmbeddingUnavailableError as exc:
-            if mode == "hybrid":
+            if mode != "auto":
                 raise
             return self._retrieve(query, kind, allowed_doc_ids, groups, scope, "bm25_fallback", str(exc))
 
@@ -300,17 +302,27 @@ class RoutedRetriever:
                         for position in range(len(scopes))]
         metadata = getattr(self, "metadata", [])
         store = getattr(self, "bm25_store", None)
-        dual_channel = store is not None and self.route_config.table_channel_top_k > 0
-        vector_top_k = (_candidate_pool(metadata, slot_top_k, scopes)
-                        if actual == "hybrid" else 0)
-        dense = self.vector_search(query, top_k=vector_top_k) if vector_top_k else []
-        dense_slots = [_scoped_results(dense, slot_top_k, scope) for scope in scopes]
-
-        bm25_query = expand_bm25_query(remove_uncovered_years(query, coverage["uncovered_years"]))
+        cloud = self._is_cloud_index()
+        dual_channel = actual not in {"dense", "skipped"} and store is not None and self.route_config.table_channel_top_k > 0
         report_weights = coverage["report_year_weights"]
         statement_scope = coverage["query_statement_scope"]
+        vector_top_k = 0
+        if actual in {"dense", "hybrid"}:
+            vector_top_k = (len(metadata) if report_weights and (cloud or actual == "dense") else
+                            _candidate_pool(metadata, slot_top_k, scopes))
+        dense = self.vector_search(query, top_k=vector_top_k) if vector_top_k else []
+        if report_weights and (cloud or actual == "dense"):
+            dense_slots = [_rank_report_candidates(_scoped_results(dense, len(dense), scope), slot_top_k, report_weights)
+                           for scope in scopes]
+        else:
+            dense_slots = [_scoped_results(dense, slot_top_k, scope) for scope in scopes]
+
+        bm25_query = (None if actual in {"dense", "skipped"} else
+                      expand_bm25_query(remove_uncovered_years(query, coverage["uncovered_years"])))
         prose_slots, table_slots, quotas = [], [], []
-        if dual_channel:
+        if bm25_query is None:
+            sparse_slots = [[] for _ in scopes]
+        elif dual_channel:
             sparse_slots = []
             for scope, target in zip(scopes, slot_targets, strict=True):
                 prose_pool = len(store.chunks) if report_weights else slot_top_k
@@ -339,6 +351,11 @@ class RoutedRetriever:
 
         fused_slots = []
         for position, (vector, bm25) in enumerate(zip(dense_slots, sparse_slots, strict=True)):
+            if actual == "dense":
+                fused_slots.append([HybridSearchResult(hit.score, hit.rank, hit.chunk,
+                                                       vector_score=hit.score, vector_rank=hit.rank)
+                                    for hit in vector])
+                continue
             if actual != "hybrid":
                 fused_slots.append([
                     HybridSearchResult(hit.score, hit.rank, hit.chunk, bm25_score=hit.score, bm25_rank=hit.rank)
@@ -380,7 +397,7 @@ class RoutedRetriever:
                  "table_candidates": trace_results(_interleave(table_slots)),
                  "fused_before_compare": trace_results(fused)}
         rerank = []
-        rerank_compare = kind == "compare" and actual == "hybrid" and not grouped
+        rerank_compare = kind == "compare" and actual == "hybrid" and not grouped and not cloud
         if rerank_compare and allowed_doc_ids is None:
             fused = self.expand_compare_candidates(query, fused)
         if rerank_compare and fused:
@@ -402,25 +419,46 @@ class RoutedRetriever:
             strategy = strategy_name(kind, self.route_config, mode=actual)
         return RoutedRetrievalOutput(query, kind, strategy, final, fused, rerank, trace)
 
+    def _is_cloud_index(self) -> bool:
+        manifest = getattr(self, "manifest", {})
+        embedding = manifest.get("embedding") or {}
+        return (manifest.get("schema") == HYBRID_INDEX_SCHEMA or is_cloud_embedding(
+            embedding.get("backend") if isinstance(embedding, dict) and "backend" in embedding
+            else manifest.get("backend")))
+
     def vector_search(self, query: str, top_k: int) -> list[SearchResult]:
         """Load dense resources only after a query passes scope checks."""
         vector_path = self.index_dir / f"faiss_{self.config.index_type}.index"
-        if self.manifest.get("index_mode") == "bm25" or not vector_path.is_file():
+        if self.manifest.get("index_mode") == "bm25":
+            raise EmbeddingUnavailableError("BM25-only index has no dense vectors")
+        if not vector_path.is_file():
+            if self._is_cloud_index():
+                raise EmbeddingUnavailableError("云端混合索引缺少登记的 FAISS 文件")
             raise EmbeddingUnavailableError("BM25-only index has no dense vectors")
         try:
+            cloud = self._is_cloud_index()
+            if cloud:
+                config = self._embedding_config()
+                if self.index is None:
+                    self.index = load_faiss_index(vector_path)
+                if self.index.d != config.dimension or self.index.ntotal != len(self.metadata):
+                    raise CloudEmbeddingError("FAISS 维度或行数与云端索引登记不一致")
             if self.embedder is None:
                 self.embedder = self._load_embedder()
             query_vector = self.embedder.encode_queries([query])
+            if cloud and query_vector.shape != (1, config.dimension):
+                raise CloudEmbeddingError("查询向量维度与云端索引登记不一致")
+            if self.index is None:
+                self.index = load_faiss_index(vector_path)
+            return search_index(self.index, self.metadata, query_vector, top_k=top_k)
         except (Exception, SystemExit) as exc:
-            # Backend exceptions may include the complete request URL.
             raise EmbeddingUnavailableError(f"{self._embedding_backend_label()}: {retrieval_error_detail(exc)}") from None
-        if self.index is None:
-            self.index = load_faiss_index(vector_path)
-        return search_index(self.index, self.metadata, query_vector, top_k=top_k)
 
     def _embedding_backend_label(self) -> str:
         try:
             config = self._embedding_config()
+            if is_cloud_embedding(config.backend):
+                return f"云端 Embedding {urlsplit(cloud_endpoint(config)).hostname}"
             if config.backend != "ollama":
                 return "Local embedding backend"
             url = urlsplit(config.endpoint)
@@ -498,6 +536,8 @@ class RoutedRetriever:
     @property
     def reranker(self) -> CrossEncoderReranker:
         """懒加载 reranker，避免 fact/summary 查询无谓加载大模型。"""
+        if self._is_cloud_index():
+            raise EmbeddingUnavailableError("云端混合索引不启用本地重排")
         if self._reranker is None:
             self._reranker = CrossEncoderReranker(
                 RerankConfig(
@@ -516,10 +556,15 @@ class RoutedRetriever:
     def _load_embedder(self) -> FlagEmbeddingModel:
         """根据索引 manifest 优先恢复 embedding 配置。"""
         config = self._embedding_config()
-        config.model_name = self._resolve_model_name(str(config.model_name))
+        if not is_cloud_embedding(config.backend):
+            config.model_name = self._resolve_model_name(str(config.model_name))
         return FlagEmbeddingModel(config)
 
     def _embedding_config(self) -> EmbeddingConfig:
+        if self._is_cloud_index():
+            return hybrid_embedding_config(self.manifest)
+        if is_cloud_embedding(self.config.embedding_backend):
+            raise CloudEmbeddingError("云端后端须使用明确登记的混合索引")
         return embedding_config_from_manifest(self.manifest, EmbeddingConfig(
             model_name=self.config.embedding_model,
             backend=self.config.embedding_backend,

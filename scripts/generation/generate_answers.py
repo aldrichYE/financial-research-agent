@@ -62,10 +62,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--index-dir", help="覆盖环境变量或默认发现的索引目录。")
     parser.add_argument("--index-type", choices=["flat", "ivf", "hnsw"], default="flat")
     parser.add_argument("--bm25-path", default="")
-    parser.add_argument("--retrieval-mode", choices=["bm25", "auto", "hybrid"], default="bm25",
-                        help="BM25、向量服务失败时降级，或严格混合检索。")
+    parser.add_argument("--retrieval-mode", choices=["bm25", "dense", "auto", "hybrid"], default="bm25",
+                        help="BM25、严格向量、自动降级或严格混合检索。")
     parser.add_argument("--embedding-model", default="models/bge-large-zh-v1.5")
-    parser.add_argument("--embedding-backend", choices=["sentence-transformers", "flagembedding", "ollama"], default="sentence-transformers")
+    parser.add_argument("--embedding-backend", choices=["sentence-transformers", "flagembedding", "ollama", "openai-compatible"], default="sentence-transformers")
     parser.add_argument("--embedding-batch-size", type=int, default=16)
     parser.add_argument("--embedding-max-length", type=int, default=512)
     parser.add_argument("--reranker-model", default="models/bge-reranker-v2-m3")
@@ -288,6 +288,12 @@ def main() -> None:
         failed |= row["status"] == "error"
         write_jsonl(output_path, [row])
         print(f"[{index}/{len(questions)}] wrote {question['question_id']} -> {display_path(output_path)}")
+        actual = row.get("retrieval_mode_actual")
+        if actual:
+            message = f"实际检索模式：{actual}"
+            if actual == "bm25_fallback":
+                message += f"。{row['fallback_reason']}"
+            print(message)
         if row["answer"]:
             print(row["answer"])
         error = row.get("error") or {}
