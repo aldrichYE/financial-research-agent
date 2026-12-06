@@ -1,16 +1,69 @@
-"""Validate and describe the index explicitly selected by an application.
-
-This module does not search for alternative indexes or load model/native
-libraries. A failed selection stays a failed selection.
-"""
+"""Discover the default index and verify the identity of each explicit selection."""
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 
 BM25_INDEX_SCHEMA = "financial.bm25_index.v1"
+
+
+_PROCESSED = Path("data/processed")
+_PREFERRED = _PROCESSED / "bm25_auto_2023_2025_stage5a_v3/index"
+_LEGACY = _PROCESSED / "indexes/bge_large_zh_v15"
+
+
+def _shared_checkout(root: Path) -> Path | None:
+    """Locate the primary checkout from a standard Git linked worktree."""
+    try:
+        marker = root / ".git"
+        if not marker.is_file():
+            return None
+        prefix, separator, admin = marker.read_text(encoding="utf-8").strip().partition(":")
+        if prefix != "gitdir" or not separator or not admin.strip():
+            return None
+        gitdir = (root / admin.strip()).resolve()
+        common = (gitdir / (gitdir / "commondir").read_text(encoding="utf-8").strip()).resolve()
+    except (OSError, UnicodeError):
+        return None
+    return common.parent if common.name == ".git" and common.is_dir() else None
+
+
+def _complete_bm25(directory: Path) -> bool:
+    try:
+        manifest = json.loads((directory / "index_manifest.json").read_text(encoding="utf-8"))
+        return (isinstance(manifest, dict)
+                and manifest.get("schema") == BM25_INDEX_SCHEMA
+                and manifest.get("index_mode") == "bm25" and manifest.get("status") == "complete"
+                and all((directory / name).is_file() for name in ("bm25.pkl", "chunks_meta.jsonl")))
+    except (OSError, ValueError):
+        return False
+
+
+def default_index_dir(base_dir: str | Path) -> Path:
+    """Pick a portable default; leave explicit choices for normal validation."""
+    root = Path(base_dir).expanduser().resolve()
+    configured = os.getenv("FINANCIAL_RAG_INDEX_DIR")
+    if configured and configured.strip():
+        return root / Path(configured).expanduser()
+
+    shared = _shared_checkout(root)
+    roots = (root, shared) if shared and shared != root else (root,)
+    for base in roots:
+        candidate = base / _PREFERRED
+        if _complete_bm25(candidate):
+            return candidate
+
+    candidates = (child for base in roots for child in (base / _PROCESSED).glob("bm25_*/index")
+                  if _complete_bm25(child))
+    newest = max(candidates, default=None, key=lambda p: ((p / "index_manifest.json").stat().st_mtime_ns, str(p)))
+    if newest is not None:
+        return newest
+
+    return next((base / _LEGACY for base in roots if (base / _LEGACY / "index_manifest.json").is_file()),
+                root / _PREFERRED)
 
 
 def _file_hash(path: Path) -> str:
