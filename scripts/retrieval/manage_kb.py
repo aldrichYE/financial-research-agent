@@ -1,14 +1,47 @@
 #!/usr/bin/env python3
 """Manage a local financial report knowledge base and its immutable snapshots."""
 import argparse
+from contextlib import redirect_stdout
 import json
+import os
 from pathlib import Path
+import sqlite3
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 from financial_report_rag.ingestion.kb_lifecycle import KnowledgeBase  # noqa: E402
+from financial_report_rag.ingestion.kb_maintenance import backup_kb, gc_snapshots, restore_kb  # noqa: E402
+from financial_report_rag.evaluation.feedback_loop import FeedbackStore  # noqa: E402
+from financial_report_rag.governance.quality_gate import GateStore  # noqa: E402
+
+
+def _ops_paths(root, inputs):
+    def choose(key, variable, relative, default):
+        return inputs.get(key) or os.getenv(variable) or (root / relative if (root / relative).exists() else default)
+
+    ops = Path(choose("ops_db", "FINANCIAL_RAG_OPS_DB", "ops/ops.sqlite", ROOT / "work/governance/ops.sqlite"))
+    sessions = Path(choose("sessions_db", "FINANCIAL_RAG_SESSION_DB", "ops/sessions.sqlite", ROOT / "work/service/sessions.sqlite"))
+    return {"ops_db": ops, "sessions_db": sessions,
+            "feedback_dir": choose("feedback_dir", "FINANCIAL_RAG_FEEDBACK_DIR", "ops/feedback", ROOT / "work/feedback"),
+            "gates_dir": choose("gates_dir", "FINANCIAL_RAG_GATES_DIR", "ops/gates", ops.parent / "gates"),
+            "sample_pool": choose("sample_pool", "FINANCIAL_RAG_SAMPLE_POOL", "ops/sample_pool.jsonl",
+                                  ops.parent / "sample_pool.jsonl"),
+            "trace_dir": choose("trace_dir", "FINANCIAL_RAG_TRACE_DIR", "ops/traces", sessions.parent / "traces")}
+
+
+def run_command(kb, action, args):
+    if action == "gc":
+        paths = _ops_paths(kb.root, args)
+        return gc_snapshots(kb.root, retain_recent=args["retain_recent"], dry_run=args["dry_run"],
+                            gate_store=GateStore(paths["gates_dir"]), feedback_store=FeedbackStore(paths["feedback_dir"]),
+                            sample_pool=paths["sample_pool"])
+    if action == "backup":
+        return backup_kb(kb.root, args["backup_dir"], include_ops=_ops_paths(kb.root, args) if args["include_ops"] else False)
+    if action == "restore":
+        return restore_kb(args["backup_dir"], kb.root)
+    return getattr(kb, action)(**args)
 
 
 def main():
@@ -45,13 +78,27 @@ def main():
     command("rollback").add_argument("kb_version_id")
     command("status")
     command("versions")
+    gc = command("gc")
+    gc.add_argument("--dry-run", action="store_true")
+    gc.add_argument("--retain-recent", type=int, default=3)
+    backup = command("backup")
+    backup.add_argument("backup_dir", type=Path)
+    backup.add_argument("--include-ops", action="store_true")
+    for child in (gc, backup):
+        for option in ("ops-db", "feedback-dir", "gates-dir", "sample-pool"):
+            child.add_argument(f"--{option}", type=Path)
+    backup.add_argument("--sessions-db", type=Path)
+    backup.add_argument("--trace-dir", type=Path)
+    command("restore").add_argument("backup_dir", type=Path)
     args = vars(parser.parse_args())
     kb = KnowledgeBase(args.pop("kb_root"))
     compact = args.pop("json")
     action = args.pop("command")
     try:
-        result = getattr(kb, action)(**args)
-    except (ValueError, OSError) as exc:
+        # Some PDF parser dependencies emit diagnostics on stdout.
+        with redirect_stdout(sys.stderr):
+            result = run_command(kb, action, args)
+    except (ValueError, OSError, sqlite3.Error) as exc:
         result = {"status": "error", "error": str(exc)}
     print(json.dumps(result, ensure_ascii=False, indent=None if compact else 2))
     if isinstance(result, dict) and result.get("status") in {"error", "failed"}:
