@@ -9,7 +9,7 @@ from uuid import uuid4
 from ..ingestion.kb_lifecycle import _fsync_dir, _read, _write
 
 _JOB_ID = re.compile(r"[0-9a-f]{32}")
-_TERMINAL = {"published", "noop_duplicate", "failed"}
+_TERMINAL = {"published", "noop_duplicate", "failed", "prepared"}
 
 
 class UploadError(ValueError):
@@ -131,7 +131,7 @@ class JobRunner:
             row = _read(receipt)
             active = job_id in self._active
         engine = self._engine_job(job_id) if row["status"] != "queued" else None
-        if engine is not None and (active or engine["status"] in {"published", "noop_duplicate"}):
+        if engine is not None and (active or engine["status"] in {"published", "noop_duplicate", "prepared"}):
             row = {**row, **engine}
         elif not active and row["status"] not in _TERMINAL:
             row["status"] = "failed"

@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import os
 import sys
+import sqlite3
+import time
 from dataclasses import dataclass
 from hashlib import sha256
 from ipaddress import ip_address
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 
@@ -24,6 +27,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from financial_report_rag.evaluation.feedback_loop import TRIAGE_CATEGORIES, FeedbackStore  # noqa: E402
+from financial_report_rag.governance.runtime import OpsRuntime  # noqa: E402
 from financial_report_rag.generation.answer_service import FLASH_BASE_URL, answer_question, default_deepseek_model  # noqa: E402
 from financial_report_rag.generation.llm_client import DEFAULT_MAX_TOKENS, OpenAIChatClient, OpenAIChatConfig  # noqa: E402
 from financial_report_rag.ingestion.kb_lifecycle import KnowledgeBase  # noqa: E402
@@ -334,6 +338,8 @@ def render_result(result: dict) -> None:
     """渲染一次问答结果。"""
     if result.get("index_identity"):
         render_index_identity(result["index_identity"])
+    if result.get("rollout_bucket") in {"stable", "canary", "pinned"}:
+        st.caption(f"灰度分流 · {result['rollout_bucket']}")
     render_pipeline_trace(result.get("pipeline_trace"))
     render_agent_loop(result.get("pipeline_trace"))
     if result.get("formatted") is None:
@@ -463,7 +469,7 @@ def _kb_action(action, *args, **kwargs):
     st.rerun()
 
 
-def _submit_kb_pdf(kb, upload, version, filing_date, previous):
+def _submit_kb_pdf(kb, upload, version, filing_date, previous, candidate_only=False):
     if upload is None:
         st.warning("请先上传财报 PDF。")
         return
@@ -473,9 +479,9 @@ def _submit_kb_pdf(kb, upload, version, filing_date, previous):
             path.write_bytes(upload.getbuffer())
             if previous:
                 _kb_action(kb.correct, path, supersedes_doc_id=previous,
-                           filing_date=filing_date, report_version=version)
+                           filing_date=filing_date, report_version=version, candidate_only=candidate_only)
             else:
-                _kb_action(kb.add, path, filing_date=filing_date)
+                _kb_action(kb.add, path, filing_date=filing_date, candidate_only=candidate_only)
     except OSError as exc:
         st.error(str(exc))
 
@@ -488,6 +494,8 @@ def render_kb_management(kb):
             st.error(f"入库任务失败。{receipt.get('error')} · {receipt['job_id']}")
         elif status == "noop_duplicate":
             st.info(f"noop_duplicate · 已登记 {receipt['doc_id']} · 当前版本 {receipt['kb_version_id']}")
+        elif status == "prepared":
+            st.success(f"已准备候选 {receipt['kb_version_id']}")
         else:
             st.success(f"当前生效版本 {receipt['kb_version_id']}")
     catalog = kb.status()
@@ -513,17 +521,19 @@ def render_kb_management(kb):
         if operation == "更正 / 重述" and active:
             prior = st.selectbox("被更正报告", list(active), format_func=lambda doc_id: active[doc_id], key="kb_supersedes")
             version = st.selectbox("报告版本", ["restated", "revised", "corrected"], key="kb_report_version")
+        prepare_only = st.checkbox("仅准备候选快照", key="kb_candidate_only")
         if st.form_submit_button("提交入库", disabled=operation != "新增" and prior is None):
-            _submit_kb_pdf(kb, upload, version, date, prior)
+            _submit_kb_pdf(kb, upload, version, date, prior, prepare_only)
     if active:
         with st.form("kb_deprecate"):
             document = st.selectbox("停用文档", list(active), format_func=lambda doc_id: active[doc_id], key="kb_deprecate_doc")
             reason = st.text_input("停用原因")
-            if st.form_submit_button("停用并发布"):
-                _kb_action(kb.deprecate, document, reason=reason)
+            candidate_only = st.checkbox("仅准备停用候选", key="kb_deprecate_candidate")
+            if st.form_submit_button("提交停用"):
+                _kb_action(kb.deprecate, document, reason=reason, candidate_only=candidate_only)
     st.subheader("版本历史")
     st.dataframe(versions, hide_index=True)
-    historical = [row["kb_version_id"] for row in versions if not row["current"]]
+    historical = [row["kb_version_id"] for row in versions if not row["current"] and not row.get("candidate_only")]
     if historical:
         selected = st.selectbox("回滚到历史快照", historical, key="kb_rollback_version")
         if st.button("回滚并生效", key="kb_rollback"):
@@ -531,7 +541,7 @@ def render_kb_management(kb):
     st.subheader("入库任务")
     st.dataframe([{key: row.get(key) for key in ("job_id", "operation", "status", "failed_phase",
                                                "updated_at", "error")} for row in catalog["jobs"]], hide_index=True)
-    pending = [row["job_id"] for row in catalog["jobs"] if row["status"] not in {"published", "noop_duplicate"}]
+    pending = [row["job_id"] for row in catalog["jobs"] if row["status"] not in {"published", "noop_duplicate", "prepared"}]
     if pending:
         job_id = st.selectbox("待恢复任务", pending, key="kb_resume_job")
         if st.button("恢复入库", key="kb_resume"):
@@ -554,7 +564,8 @@ def _api_client(service_url, token, timeout):
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         with httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False) as client:
             response = client.request(method, service_url.rstrip("/") + path, headers=headers, json=body or None)
-            response.raise_for_status()
+            if not response.is_success:
+                raise ValueError("API 请求未成功")
             return response.json() if response.content else None
 
     return request
@@ -608,6 +619,8 @@ def render_api_result(result, api):
     show_session_rewrite(result.get("session_rewrite"))
     if result.get("kb_version_id"):
         st.caption(f"钉死版本：{result['kb_version_id']} · 向量后端：{result['vector_backend']}")
+    if result.get("rollout_bucket") in {"stable", "canary", "pinned"}:
+        st.caption(f"灰度分流 · {result['rollout_bucket']}")
     if result.get("error"):
         st.error(result["error"]["message"])
     else:
@@ -616,6 +629,98 @@ def render_api_result(result, api):
     with st.expander("十阶段 Trace 摘要"):
         st.json(result["pipeline_trace_summary"])
     render_feedback(result, api=api)
+
+
+def render_ops(ops, api=None, kb=None):
+    window = st.selectbox("遥测窗口（小时）", [1, 6, 24, 168], index=2, key="ops_window")
+
+    def call(method, path, action, **kwargs):
+        try:
+            if api is not None:
+                return api(method, f"/v1/ops/{path}", **kwargs)
+            return action(**kwargs)
+        except (ValueError, OSError, sqlite3.Error, httpx.HTTPError):
+            st.warning("该治理操作未完成，请核对权限和当前状态。")
+            return None
+
+    if api is not None:
+        summary = call("GET", f"summary?window_hours={window}", None)
+    elif ops is not None:
+        summary = call("GET", "summary", ops.summary, window_hours=window)
+    else:
+        return
+    if summary is None:
+        return
+    columns = st.columns(5)
+    columns[0].metric("请求数", summary["requests"])
+    for column, key in zip(columns[1:4], ("p50", "p95", "p99")):
+        value = summary["latency_ms"][key]
+        column.metric(key, "—" if value is None else f"{value:g} ms")
+    columns[4].metric("估算成本", f"¥{summary['estimated_cost_cny']:.6f}")
+    slo = summary["slo"]
+    if slo["status"] == "breach":
+        st.error("SLO 违约")
+    elif slo["status"] == "warning":
+        st.warning("SLO 待观察")
+    else:
+        st.caption("SLO 达标")
+    if slo["alerts"]:
+        st.dataframe(slo["alerts"], hide_index=True)
+    versions = summary["by_kb_version"]
+    st.dataframe([{"kb_version_id": key, "请求数": values["requests"], "p95 ms": values["latency_ms"]["p95"],
+                   "错误率": values["error_rate"], "降级率": values["fallback_rate"],
+                   "告警": values["slo"]["status"]} for key, values in versions.items()], hide_index=True)
+
+    st.subheader("回归待审样本")
+    samples = (call("GET", f"samples?window_hours={window}", None) if api else
+               call("GET", "samples", ops.samples, window_hours=window))
+    st.dataframe(samples or [], hide_index=True)
+    if st.button("导出待审样本", key="ops_export"):
+        exported = (call("POST", "samples/export", None, window_hours=window) if api else
+                    call("POST", "samples/export", ops.samples, export=True, window_hours=window))
+        if exported is not None:
+            st.caption(f"已入池 {exported['exported']} 条")
+
+    st.subheader("发布门禁与灰度")
+    gates = call("GET", "gates", ops.gates.list if ops else None) or []
+    st.dataframe([{key: gate.get(key) for key in ("gate_id", "candidate_version_id", "decision", "created_at")}
+                  for gate in gates], hide_index=True)
+    state = call("GET", "rollout", ops.rollout.status if ops else None) or {}
+    st.caption(f"灰度状态 · {state.get('status', '—')} · {state.get('canary_percent', 0)}%")
+    if state.get("status") == "active":
+        st.caption(f"稳定版 {state['stable_version_id']} · 灰度版 {state['canary_version_id']}")
+        auto = st.checkbox("SLO 违约时自动回滚", key="ops_auto_rollback")
+        if st.button("评估灰度", key="ops_evaluate"):
+            review = call("POST", "rollout/evaluate", ops.rollout.evaluate_canary_health if ops else None,
+                          auto_rollback=auto, window_hours=window)
+            if review:
+                st.json(review)
+        reason = st.text_input("晋升或回滚原因", key="ops_reason")
+        left, right = st.columns(2)
+        if left.button("晋升灰度", key="ops_promote", disabled=not reason.strip()):
+            call("POST", "rollout/promote", ops.rollout.promote_canary if ops else None, reason=reason)
+        if right.button("回滚灰度", key="ops_rollback", disabled=not reason.strip()):
+            call("POST", "rollout/rollback", ops.rollout.rollback_canary if ops else None, reason=reason)
+    elif state.get("current_version_id"):
+        candidates = api("GET", "/v1/kb/versions") if api else kb.versions()
+        choices = [row["kb_version_id"] for row in candidates if not row["current"]]
+        if not choices:
+            return
+        selected = st.selectbox("候选快照", choices, key="ops_candidate")
+        if st.button("运行离线门禁", key="ops_gate"):
+            gate = call("POST", "gates/evaluate", ops.gate if ops else None, candidate_version_id=selected)
+            if gate:
+                st.json(gate)
+        passing = [gate["gate_id"] for gate in gates if gate["decision"] == "pass"
+                   and gate["candidate_version_id"] == selected
+                   and gate["baseline_version_id"] == state["current_version_id"]]
+        gate_id = st.selectbox("已通过的门禁", passing, key="ops_gate_id") if passing else None
+        percent = st.number_input("灰度流量百分比", min_value=1, max_value=100, value=50, key="ops_percent")
+        if st.button("启动 Canary", key="ops_start", disabled=gate_id is None):
+            started = call("POST", "rollout/start", ops.rollout.start_canary if ops else None,
+                           candidate_version_id=selected, canary_percent=percent, gate_id=gate_id)
+            if started:
+                st.rerun()
 
 
 def main() -> None:
@@ -699,7 +804,18 @@ def main() -> None:
         timeout = st.number_input("超时秒数", min_value=10, max_value=300, value=90, step=10)
         st.caption(f"DeepSeek 模型：{model}")
 
-    qa, management = st.tabs(["财报问答", "知识库管理"])
+    ops = None
+    if not api_requested and kb is not None and identity is not None:
+        try:
+            ops = OpsRuntime(kb.root)
+        except (OSError, ValueError, sqlite3.Error):
+            pass
+    qa, management, governance = st.tabs(["财报问答", "知识库管理", "运行治理"])
+    with governance:
+        try:
+            render_ops(ops, api, kb)
+        except (OSError, ValueError, sqlite3.Error, httpx.HTTPError):
+            st.warning("运行治理暂不可用。")
     with management:
         try:
             if kb is not None:
@@ -726,12 +842,12 @@ def main() -> None:
                 return
         render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, registry_text,
                   version_registry, dry_run, agent_mode, max_agent_steps, model, timeout,
-                  store=store, session=session, api=api, pinned_version=pinned_version, api_key=api_key)
+                  store=store, session=session, api=api, pinned_version=pinned_version, api_key=api_key, ops=ops)
 
 
 def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, registry_text,
               version_registry, dry_run, agent_mode, max_agent_steps, model, timeout, *,
-              store=None, session=None, api=None, pinned_version=None, api_key=""):
+              store=None, session=None, api=None, pinned_version=None, api_key="", ops=None):
     session_id = session["session_id"] if session else None
     samples = sample_questions()
     st.subheader("示例问题")
@@ -782,12 +898,22 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
         actual_mode.caption(f"实际检索模式：{result.get('retrieval_mode_actual') or '未执行'}")
         render_api_result(result, api)
         return
+    base_index_id = identity["identity_id"]
+    request_id = uuid4().hex
+    bucket, rollout_id = "default", None
+    if run and ops is not None and identity.get("kb_root"):
+        turns = session["turns"] if session else []
+        previous = turns[-1].get("kb_version_id") if turns else None
+        version, bucket, rollout_id = ops.rollout.route(session_id or request_id, pinned_version,
+                                                        previous_version=previous)
+        if version and version != identity.get("kb_version_id"):
+            identity = read_index_identity(identity["kb_root"], kb_version=version)
     config = DemoConfig(index_dir=identity["index_dir"], bm25_path=identity["bm25_path"],
                         index_identity=identity["identity_id"], retrieval_mode=retrieval_mode, rerank_mode=rerank_mode)
 
     if not run:
         last_result = st.session_state.get("last_demo_result")
-        if (last_result and last_result.get("index_identity", {}).get("identity_id") == identity["identity_id"]
+        if (last_result and last_result.get("base_index_id") == base_index_id
                 and last_result.get("run_record", {}).get("retrieval_mode_requested") == retrieval_mode
                 and last_result.get("run_record", {}).get("rerank_mode_requested") == rerank_mode
                 and last_result.get("governance_options") == (as_of_date, registry_text)
@@ -808,12 +934,14 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
     def client():
         return build_client(os.getenv("DEEPSEEK_API_KEY", ""), FLASH_BASE_URL, model, float(timeout), DEFAULT_MAX_TOKENS)
 
-    rewrite, options = None, {}
+    started = time.perf_counter()
+    rewrite, options = None, {"rollout_bucket": bucket}
     effective_query = query.strip()
     if session:
         retriever = load_retriever(config)
-        rewrite = contextualize_query(effective_query, session["turns"], documents=getattr(retriever, "documents", None))
-        options = {"session_id": session_id, "session_rewrite": rewrite, "answer_engine": "grounded"}
+        same_version = [turn for turn in session["turns"] if turn.get("kb_version_id") == identity.get("kb_version_id")]
+        rewrite = contextualize_query(effective_query, same_version, documents=getattr(retriever, "documents", None))
+        options.update(session_id=session_id, session_rewrite=rewrite, answer_engine="grounded")
         effective_query = rewrite["standalone_query"]
     with st.spinner("正在检索及核对证据..."):
         result, execution = answer_question(lambda: load_retriever(config), effective_query, question_type,
@@ -834,13 +962,19 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
                       error=result["error"], trace_scope="retrieval_and_answer")
     record_path = persist_query_record(run_record, os.environ.get(
         "FINANCIAL_RAG_QUERY_LOG_DIR", str(ROOT / "data/processed/query_runs")))
+    if ops is not None:
+        try:
+            ops.telemetry.record_run(result, elapsed_ms=(time.perf_counter() - started) * 1000, entrypoint="ui",
+                                     request_id=request_id, trace_path=record_path, rollout_id=rollout_id)
+        except (ValueError, OSError, sqlite3.Error):
+            pass
     if session:
         try:
             persist_session_turn(store, session, rewrite, result, as_of_date=as_of_date, trace_path=record_path)
         except (SessionConflict, KeyError):
             st.warning("会话已更新，本次未写入会话历史。")
         show_session_rewrite(rewrite)
-    result.update(index_identity=identity, formatted=execution["formatted"] if execution else None,
+    result.update(base_index_id=base_index_id, index_identity=identity, formatted=execution["formatted"] if execution else None,
                   coverage=record.get("coverage", {}), candidate_count=record.get("candidate_count_before_eligibility", 0),
                   strategy=record.get("strategy"), run_record=run_record, record_path=str(record_path),
                   governance_options=(as_of_date, registry_text), agent_options=(agent_mode, max_agent_steps))

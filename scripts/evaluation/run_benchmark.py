@@ -15,26 +15,17 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
-import pymupdf
-
-from financial_report_rag.evaluation.benchmark import VerifiedSourcePages, _gold_evidence, render_report, score_case, summarize
-from financial_report_rag.generation.answer_service import answer_question, default_deepseek_model
+from financial_report_rag.evaluation.benchmark import _gold_evidence, render_report, score_case, summarize
+from financial_report_rag.evaluation.benchmark_runtime import MeasuredRetriever, load_cases, predict, source_page_counts
+from financial_report_rag.generation.answer_service import default_deepseek_model
 from financial_report_rag.pipeline_trace import (
-    PIPELINE_STAGES, attach_judge_stage, current_trace_stages, evidence_for_scoring,
+    PIPELINE_STAGES, attach_judge_stage, current_trace_stages,
 )
 from financial_report_rag.generation.llm_client import OpenAIChatClient, OpenAIChatConfig
 from financial_report_rag.generation.provider import resolve_provider_route
 from financial_report_rag.parsing.mineru_source import file_sha256
 from financial_report_rag.retrieval.index_identity import read_index_identity
-from financial_report_rag.retrieval.routed_retriever import RoutedRetriever, RoutedRetrieverConfig
-
-
-class MeasuredRetriever(RoutedRetriever):
-    retrieval_calls = 0
-
-    def retrieve(self, *args, **kwargs):
-        self.retrieval_calls += 1
-        return super().retrieve(*args, **kwargs)
+from financial_report_rag.retrieval.routed_retriever import RoutedRetrieverConfig
 
 
 def create_run_directory(output_dir, run_name, *, root=None):
@@ -45,58 +36,6 @@ def create_run_directory(output_dir, run_name, *, root=None):
     path = Path(output_dir).expanduser().resolve()
     path.mkdir(parents=True, exist_ok=False)
     return path
-
-
-def load_cases(path):
-    with path.open(encoding="utf-8") as handle:
-        cases = [json.loads(line) for line in handle if line.strip()]
-    ids = [case["question_id"] for case in cases]
-    if not cases or len(ids) != len(set(ids)):
-        raise ValueError("题集须非空且 question_id 唯一")
-    required = {"question_id", "category", "query", "expected_status", "expected_retrieval_tokens",
-                "expected_values", "forbidden_values", "expected_sources", "expect_zero_retrieval", "verification_note"}
-    for case in cases:
-        missing = required.difference(case)
-        if missing:
-            raise ValueError(f'{case["question_id"]} 缺少评测字段 {sorted(missing)}')
-        if not case["query"].strip() or case.get("question_type", "auto") != "auto":
-            raise ValueError(f'{case["question_id"]} 需要有效问句和 auto 路由')
-    return cases
-
-
-def source_page_counts(identity):
-    documents = json.loads(Path(identity["manifest_path"]).read_text(encoding="utf-8"))["documents"]
-    counts = VerifiedSourcePages()
-    for doc in documents:
-        source = Path(doc["source"]).resolve(strict=True)
-        if file_sha256(source) != doc["source_sha256"]:
-            raise ValueError(f"原件哈希与索引不符 {source}")
-        with pymupdf.open(source) as pdf:
-            counts[str(source)] = len(pdf)
-        if identity.get("is_managed_kb") and doc.get("source_filename"):
-            counts.filenames[str(source)] = doc["source_filename"]
-    return counts
-
-
-def predict(question_id, query, retriever, identity, client_factory, dry_run, *, as_of_date=None,
-            version_registry=None, agent_mode="off", max_agent_steps=2):
-    before = retriever.retrieval_calls
-    started = time.perf_counter()
-    result, execution = answer_question(
-        lambda: retriever, query, "auto", question_id=question_id, index_identity=identity,
-        client_factory=client_factory, dry_run=dry_run, as_of_date=as_of_date, version_registry=version_registry,
-        agent_mode=agent_mode, max_agent_steps=max_agent_steps,
-    )
-    record = execution["record"] if execution else {}
-    stages = current_trace_stages(result["pipeline_trace"])
-    observed = stages["retrieval"]["output"]
-    return {**result, "question_id": question_id, "dry_run": dry_run,
-            "retrieval_calls": retriever.retrieval_calls - before, "retrieval_mode_actual": record.get("retrieval_mode_actual"),
-            "retrieval_mode_requested": retriever.config.retrieval_mode, "coverage": record.get("coverage", {}),
-            "fallback_reason": record.get("fallback_reason"),
-            "embedding_usage": record.get("embedding_usage", observed["embedding_usage"]), "elapsed_seconds": time.perf_counter() - started,
-            "rerank_usage": stages["rerank"]["output"],
-            **evidence_for_scoring(result, execution)}
 
 
 def stage_hint_for_case(case, score, pipeline_trace, pdf_pages):
