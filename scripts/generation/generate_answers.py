@@ -60,6 +60,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--sleep-seconds", type=float, default=0.0)
 
+    parser.add_argument("--as-of-date", help="只使用该日期已披露的有效报告，格式 YYYY-MM-DD。")
+    parser.add_argument("--version-registry", type=Path, help="可选的报告版本登记表 JSON。")
     parser.add_argument("--index-dir", help="覆盖环境变量或默认发现的索引目录。")
     parser.add_argument("--index-type", choices=["flat", "ivf", "hnsw"], default="flat")
     parser.add_argument("--bm25-path", default="")
@@ -226,7 +228,8 @@ def generate_one(question, retriever_factory, client_factory, identity, args):
     result, execution = answer_question(
         retriever_factory, question["query"], question["question_type"], index_identity=identity,
         client_factory=client_factory, question_id=question["question_id"], context_config=context_config,
-        dry_run=args.dry_run, summary_config=summary)
+        dry_run=args.dry_run, summary_config=summary, as_of_date=getattr(args, "as_of_date", None),
+        version_registry=getattr(args, "version_registry", None))
     record = execution["record"] if execution else {}
     return {**result, "question_id": question["question_id"], "strategy": record.get("strategy"),
             "dry_run": args.dry_run, "generated_at": datetime.now().isoformat(timespec="seconds"),

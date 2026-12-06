@@ -23,6 +23,7 @@ from .hybrid_retriever import FusionMethod, fuse_results
 from .hybrid_retriever import result_key
 from .parent_document import ParentDocumentStore, SearchLikeResult, expand_results_to_parents, structure_rejection
 from .query_rewrite import plan_query
+from .report_governance import ReportGovernanceError, index_version_metadata
 from .reranker import CloudRerankError, CloudReranker, CrossEncoderReranker, RerankConfig, RerankResult
 from .vector_store import SearchResult, load_chunk_metadata, load_faiss_index, search_index
 
@@ -116,7 +117,7 @@ class EmbeddingUnavailableError(RuntimeError):
 
 def retrieval_error_detail(exc: BaseException) -> str:
     """Describe known failures without exporting raw exception text or credentials."""
-    if isinstance(exc, (EmbeddingUnavailableError, CloudEmbeddingError, CloudRerankError)):
+    if isinstance(exc, (EmbeddingUnavailableError, CloudEmbeddingError, CloudRerankError, ReportGovernanceError)):
         return str(exc)
     if isinstance(exc, HTTPError):
         return f"HTTP {exc.code}"
@@ -316,6 +317,7 @@ class RoutedRetriever:
         self.index_dir = self._resolve_path(self.config.index_dir)
         self.bm25_path = self._resolve_path(self.config.bm25_path) if self.config.bm25_path else self.index_dir / "bm25.pkl"
         self.manifest = load_index_manifest(self.index_dir)
+        self.version_metadata = index_version_metadata(self.manifest)
         if self.config.rerank_mode is None:
             self.config = replace(self.config, rerank_mode="auto" if self._is_cloud_index() else "off")
         self.metadata = load_chunk_metadata(self.index_dir / "chunks_meta.jsonl")
@@ -328,12 +330,21 @@ class RoutedRetriever:
 
     def retrieve(self, query: str, question_type: str = "fact", *,
                  allowed_doc_ids: set[str] | None = None,
-                 company_doc_ids: dict[str, set[str]] | None = None) -> RoutedRetrievalOutput:
+                 company_doc_ids: dict[str, set[str]] | None = None,
+                 as_of_date=None, version_registry=None, _coverage=None) -> RoutedRetrievalOutput:
         kind = normalize_question_type(question_type)
-        scope = assess_query_coverage(query, getattr(self, "metadata", []),
-                                      inventory=getattr(self, "documents", None))
+        scope = _coverage if _coverage is not None else assess_query_coverage(
+            query, getattr(self, "metadata", []), inventory=getattr(self, "documents", None),
+            as_of_date=as_of_date, version_registry=version_registry,
+            version_metadata=getattr(self, "version_metadata", None))
         if not scope["allow_context"]:
             return RoutedRetrievalOutput.skipped_for_coverage(query, kind, self.config.retrieval_mode, scope)
+        if governance := scope.get("governance"):
+            active = set(governance["active_doc_ids"])
+            allowed_doc_ids = active if allowed_doc_ids is None else allowed_doc_ids & active
+            if not allowed_doc_ids:
+                return RoutedRetrievalOutput.skipped_for_coverage(query, kind, self.config.retrieval_mode,
+                                                                 {**scope, "code": "no_effective_report_version"})
         matched = scope.get("matched_doc_ids")
         if matched is not None:
             allowed_doc_ids = set(matched) if allowed_doc_ids is None else allowed_doc_ids & set(matched)

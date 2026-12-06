@@ -116,7 +116,7 @@ class DailyAppTests(unittest.TestCase):
              patch("financial_report_rag.retrieval.routed_retriever.RoutedRetriever", KnownScope):
             app = self.app(index).run()
             app.text_area[0].set_value("示例2026 Q1 营收多少")
-            app.button[-1].click().run()
+            app.button(key="run_answer").click().run()
             self.assertEqual(len(app.exception), 0)
             record = app.session_state["last_demo_result"]["run_record"]
             self.assertEqual(record["context"], "")
@@ -136,7 +136,7 @@ class DailyAppTests(unittest.TestCase):
             self.assertEqual(app.selectbox(key="retrieval_mode").value, "bm25")
             self.assertEqual(app.radio[0].value, "auto")
             self.assertTrue(any("DeepSeek 模型：deepseek-chat" in caption.value for caption in app.caption))
-            app.button[-1].click().run()
+            app.button(key="run_answer").click().run()
             self.assertTrue(any("实际检索模式：bm25" in caption.value for caption in app.caption))
             self.assertEqual(len(app.exception), 0)
             self.assertEqual(len(app.success), 1)
@@ -156,14 +156,14 @@ class DailyAppTests(unittest.TestCase):
         with patch.dict(os.environ, {"FINANCIAL_RAG_INDEX_DIR": str(first)}), \
              patch("financial_report_rag.retrieval.routed_retriever.RoutedRetriever", FakeRoutedRetriever):
             app = self.app(first).run()
-            app.button[-1].click().run()
+            app.button(key="run_answer").click().run()
             self.assertEqual(len(app.success), 1)
             app.text_input(key="index_directory").set_value(str(second)).run()
             self.assertEqual(len(app.exception), 0)
             self.assertEqual(len(app.success), 0)
             app.text_input(key="index_directory").set_value(str(second / "missing")).run()
             self.assertEqual(len(app.error), 1)
-            self.assertTrue(app.button[-1].disabled)
+            self.assertTrue(app.button(key="run_answer").disabled)
             self.assertEqual(len(app.success), 0)
 
     def test_each_cached_query_records_only_its_own_embedding_usage(self):
@@ -172,7 +172,7 @@ class DailyAppTests(unittest.TestCase):
             app = self.app(index).run()
             records = []
             for _ in range(2):
-                app.button[-1].click().run()
+                app.button(key="run_answer").click().run()
                 self.assertEqual(len(app.exception), 0)
                 records.append(app.session_state["last_demo_result"]["run_record"])
             for record in records:
@@ -196,7 +196,7 @@ class DailyAppTests(unittest.TestCase):
             start = len(FakeRoutedRetriever.calls)
             for kind in ("fact", "compare", "summary"):
                 app.radio[0].set_value(kind).run()
-                app.button[-1].click().run()
+                app.button(key="run_answer").click().run()
                 self.assertEqual(len(app.exception), 0)
                 self.assertEqual(FakeRoutedRetriever.queries[-1][1], kind)
             self.assertEqual(len(FakeRoutedRetriever.calls) - start, 1)
@@ -212,7 +212,7 @@ class DailyAppTests(unittest.TestCase):
              patch("financial_report_rag.retrieval.routed_retriever.RoutedRetriever", KnownCompanies):
             app = self.app(index).run()
             app.text_area[0].set_value("比亚迪 vs 上汽 2024年研发人员数量")
-            app.button[-1].click().run()
+            app.button(key="run_answer").click().run()
             self.assertFalse(app.exception)
             self.assertEqual(FakeRoutedRetriever.queries[-1][1], "compare")
             record = app.session_state["last_demo_result"]["run_record"]
@@ -232,7 +232,7 @@ class DailyAppTests(unittest.TestCase):
              patch("financial_report_rag.retrieval.routed_retriever.RoutedRetriever", FakeRoutedRetriever), \
              patch("financial_report_rag.retrieval.query_service.configure_context_for_index", configure):
             app = self.app(index).run()
-            app.button[-1].click().run()
+            app.button(key="run_answer").click().run()
             self.assertEqual(len(app.exception), 0)
             self.assertEqual(len(app.success), 1)
             self.assertEqual((seen[-1].token_budget, seen[-1].max_chars_per_context, seen[-1].max_total_chars), (4096, 0, 0))

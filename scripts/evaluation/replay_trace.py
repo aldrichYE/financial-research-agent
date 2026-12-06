@@ -109,8 +109,9 @@ def replay_answer(stages, *, live=False, client_factory=None):
             "generation_requests": result["generation_requests"], "result": result}
 
 
-def replay_judge(trace, stages, dataset):
-    case = next((case for case in load_cases(dataset) if case["question_id"] == trace["question_id"]), None)
+def replay_judge(trace, stages, dataset=None, *, case=None):
+    if case is None:
+        case = next((case for case in load_cases(dataset) if case["question_id"] == trace["question_id"]), None)
     if not case or case["query"].strip() != stages["prepare"]["output"]["query"]:
         raise ValueError("题集与 Trace 的题号或问句不匹配")
     node = stages["judge"]
@@ -127,15 +128,15 @@ def replay_judge(trace, stages, dataset):
             **node["output"]}
 
 
-def replay(trace, from_stage, *, dataset=None, live=False, overrides=None, client_factory=None):
+def replay(trace, from_stage, *, dataset=None, live=False, overrides=None, client_factory=None, case=None):
     stages = current_trace_stages(trace)
     started = time.perf_counter()
     if from_stage == "truncation":
         result = replay_truncation(stages, overrides or {})
     elif from_stage == "answer":
         result = replay_answer(stages, live=live, client_factory=client_factory)
-    elif from_stage == "judge" and dataset:
-        result = replay_judge(trace, stages, dataset)
+    elif from_stage == "judge" and (dataset or case is not None):
+        result = replay_judge(trace, stages, dataset, case=case)
     else:
         raise ValueError("judge 重放需要 --eval")
     return {"parent_run_id": trace["run_id"], "question_id": trace["question_id"], "from_stage": from_stage,

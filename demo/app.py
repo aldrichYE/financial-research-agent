@@ -17,6 +17,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from financial_report_rag.evaluation.feedback_loop import TRIAGE_CATEGORIES, FeedbackStore  # noqa: E402
 from financial_report_rag.generation.answer_service import FLASH_BASE_URL, answer_question, default_deepseek_model  # noqa: E402
 from financial_report_rag.generation.llm_client import DEFAULT_MAX_TOKENS, OpenAIChatClient, OpenAIChatConfig  # noqa: E402
 from financial_report_rag.retrieval.index_identity import default_index_dir, read_index_identity  # noqa: E402
@@ -278,6 +279,9 @@ def render_pipeline_trace(trace: dict) -> None:
                   for node in trace["stages"]])
         stages = {node["stage"]: node for node in trace["stages"]}
         route = stages["route"]["output"]
+        if governance := stages["prepare"]["output"].get("governance"):
+            st.markdown("**财报版本与披露时点**")
+            st.json(governance, expanded=False)
         st.markdown("**内容分流 · 检索算法 · 过滤策略**")
         st.json({key: route[key] for key in ("content_channels", "algorithms", "filter_policy")}, expanded=False)
         if route["filter_policy"]["general"]["enabled"]:
@@ -361,6 +365,35 @@ def render_result(result: dict) -> None:
                                file_name="financial_rag_retrieval_record.json", mime="application/json")
 
 
+_FEEDBACK_LABELS = {
+    "knowledge_gap": "知识缺口", "wrong_answer": "错答", "data_error": "数据错误", "analysis_bias": "分析偏差",
+    "product_request": "产品建议", "bug": "功能故障", "ux_issue": "体验问题", "invalid": "无效反馈",
+}
+
+
+def render_feedback(result):
+    if not result.get("record_path") or not result.get("run_id"):
+        return
+    run_id = result["run_id"]
+    with st.expander("反馈与闭环登记"):
+        with st.form(key=f"feedback_{run_id}", clear_on_submit=True):
+            rating = st.radio("本次回答", ["positive", "negative"],
+                              format_func=lambda value: "👍 有帮助" if value == "positive" else "👎 有问题",
+                              horizontal=True)
+            category = st.selectbox("分诊类别", TRIAGE_CATEGORIES, format_func=_FEEDBACK_LABELS.__getitem__)
+            comment = st.text_area("备注（可选）")
+            submitted = st.form_submit_button("提交反馈")
+        if submitted:
+            store = FeedbackStore(os.environ.get("FINANCIAL_RAG_FEEDBACK_DIR", str(ROOT / "work/feedback")))
+            try:
+                item = store.submit(trace_path=result["record_path"], run_id=run_id,
+                                    rating=rating, category=category, comment=comment)
+            except (OSError, ValueError, KeyError, TypeError):
+                st.error("反馈登记失败，请检查运行记录与反馈目录。")
+            else:
+                st.success(f"反馈已登记 {item['feedback_id']}，关联 Run ID {run_id}。")
+
+
 def show_actual_mode(slot, record: dict) -> None:
     mode = record.get("retrieval_mode_actual")
     if mode == "bm25_fallback":
@@ -427,6 +460,10 @@ def main() -> None:
         st.caption("过滤策略：定向 + 通用" if dual_filter else "过滤策略：定向")
         actual_mode = st.empty()
         actual_mode.caption("实际检索模式：待查询")
+        as_of_date = st.text_input("截止时点（可选，YYYY-MM-DD）", key="as_of_date",
+                                   help="只使用截止日已披露且可核验的财报。").strip() or None
+        registry_text = st.text_input("版本登记表路径（可选）", key="version_registry").strip()
+        version_registry = (ROOT / Path(registry_text).expanduser()) if registry_text else None
         dry_run = st.checkbox("只检索证据（不调用生成模型）", value=True, key="retrieval_only")
         model = default_deepseek_model()
         timeout = st.number_input("超时秒数", min_value=10, max_value=300, value=90, step=10)
@@ -453,7 +490,7 @@ def main() -> None:
         value=st.session_state.get("query", samples["单项事实"][1]),
         height=90,
     )
-    run = st.button("开始问答", type="primary", width="stretch", disabled=identity is None)
+    run = st.button("开始问答", key="run_answer", type="primary", width="stretch", disabled=identity is None)
     if identity is None:
         st.info("请在左侧明确选择可用索引。当前未加载其他索引。")
         return
@@ -464,10 +501,12 @@ def main() -> None:
         last_result = st.session_state.get("last_demo_result")
         if (last_result and last_result.get("index_identity", {}).get("identity_id") == identity["identity_id"]
                 and last_result.get("run_record", {}).get("retrieval_mode_requested") == retrieval_mode
-                and last_result.get("run_record", {}).get("rerank_mode_requested") == rerank_mode):
+                and last_result.get("run_record", {}).get("rerank_mode_requested") == rerank_mode
+                and last_result.get("governance_options") == (as_of_date, registry_text)):
             show_actual_mode(actual_mode, last_result["run_record"])
             st.caption("以下为当前索引的上一次问答结果。修改问题后，请重新点击“开始问答”刷新。")
             render_result(last_result)
+            render_feedback(last_result)
         else:
             st.info("可以先点一个示例问题，也可以直接输入自己的问题。")
         return
@@ -481,7 +520,8 @@ def main() -> None:
 
     with st.spinner("正在检索及核对证据..."):
         result, execution = answer_question(lambda: load_retriever(config), query.strip(), question_type,
-                                            index_identity=identity, client_factory=client, dry_run=dry_run)
+                                            index_identity=identity, client_factory=client, dry_run=dry_run,
+                                            as_of_date=as_of_date, version_registry=version_registry)
     record = execution["record"] if execution else {
         "index_identity": identity, "query": query.strip(), "retrieval_mode_requested": retrieval_mode,
         "retrieval_mode_actual": None, "fallback_reason": None, "error": result.get("error"),
@@ -498,9 +538,11 @@ def main() -> None:
         "FINANCIAL_RAG_QUERY_LOG_DIR", str(ROOT / "data/processed/query_runs")))
     result.update(index_identity=identity, formatted=execution["formatted"] if execution else None,
                   coverage=record.get("coverage", {}), candidate_count=record.get("candidate_count_before_eligibility", 0),
-                  strategy=record.get("strategy"), run_record=run_record, record_path=str(record_path))
+                  strategy=record.get("strategy"), run_record=run_record, record_path=str(record_path),
+                  governance_options=(as_of_date, registry_text))
     st.session_state["last_demo_result"] = result
     render_result(result)
+    render_feedback(result)
 
 
 if __name__ == "__main__":

@@ -123,7 +123,9 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
     record = execution["record"] if execution else {}
     routed = observed.get("routed")
     raw = record.get("retrieval_trace") or observed.get("failed_retrieval_trace") or getattr(routed, "trace", {})
-    coverage = _only(record.get("coverage") or observed.get("coverage") or {}, _COVERAGE_FIELDS)
+    full_coverage = record.get("coverage") or observed.get("coverage") or {}
+    coverage = _only(full_coverage, _COVERAGE_FIELDS)
+    governance = {"governance": full_coverage["governance"]} if "governance" in full_coverage else {}
     fmt = execution["formatted"] if execution else None
     ctx = fmt.trace if fmt else {}
     requested = raw.get("retrieval_mode_requested", observed.get("mode_requested"))
@@ -231,7 +233,7 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
     stages = [
         _node("prepare", "executed" if "coverage" in observed else "error", "prepare.coverage.v1",
               ms=observed.get("prepare_ms"), inputs={"query": query},
-              output={"query": normalized, "index_identity": identity, "coverage": coverage,
+              output={"query": normalized, "index_identity": identity, "coverage": coverage, **governance,
                       "embedding": {"model": identity.get("model"), "dimension": identity.get("dimension"),
                                     "text_version": identity.get("text_version")}}),
         _node("rewrite", "executed" if expanded is not None else "skipped", "rewrite.structured_financial.v2" if plan else "rewrite.bm25_synonym.v1",
@@ -270,7 +272,7 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
               inputs={"before_ids": rerank_input}, output=rerank_receipt, delta=rerank_delta),
         _node("boundary", "executed" if coverage_skip or routed else "skipped", "boundary.registered_scope.v1",
               ms=observed.get("boundary_ms"), inputs={"candidate_ids": parent_ids},
-              output={"allow_context": coverage["allow_context"], "code": coverage["code"],
+              output={"allow_context": coverage["allow_context"], "code": coverage["code"], **governance,
                       "query_statement_scope": coverage["query_statement_scope"],
                       "rejections": observed.get("rejections", []),
                       "structural_rejections": raw.get("structural_rejections", []), "eligible_candidates": eligible},

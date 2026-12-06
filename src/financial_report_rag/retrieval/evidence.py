@@ -253,6 +253,11 @@ def registered_documents(chunks: list[dict]) -> list[dict]:
         company = chunk.get("company") or meta.get("company")
         doc = documents.setdefault(str(doc_id), {"doc_id": str(doc_id), "companies": set(),
                                                  "periods": set(), "aliases": set(), "sources": set()})
+        if version := chunk.get("version_metadata"):
+            if not isinstance(version, dict) or ("version_metadata" in doc and doc["version_metadata"] != version):
+                from .report_governance import ReportGovernanceError
+                raise ReportGovernanceError("同一文档的索引版本元数据不一致")
+            doc["version_metadata"] = version
         if company:
             doc["companies"].add(str(company))
             doc["aliases"].update((str(company), re.sub(r"(?:股份)?有限公司$", "", str(company))))
@@ -345,7 +350,51 @@ def _report_routing(groups, inventory, years, forward):
     return kept, sorted(excluded), weights
 
 
-def assess_query_coverage(query: str, chunks: list[dict], *, inventory: list[dict] | None = None) -> dict:
+def assess_query_coverage(query: str, chunks: list[dict], *, inventory: list[dict] | None = None,
+                          as_of_date=None, version_registry=None, version_metadata=None) -> dict:
+    """Apply registered-report coverage and, when configured, a publication cutoff."""
+    from .report_governance import resolve_document_versions
+
+    inventory = registered_documents(chunks) if inventory is None else inventory
+    initial = _assess_coverage(query, inventory)
+    if as_of_date is None and version_registry is None and not version_metadata and not any(
+            doc.get("version_metadata") for doc in inventory):
+        return initial
+    governance = resolve_document_versions(inventory, as_of_date=as_of_date,
+                                           version_registry=version_registry, version_metadata=version_metadata)
+    if not governance["enabled"]:
+        return initial
+    active = set(governance["active_doc_ids"])
+    available = [doc for doc in inventory if doc["doc_id"] in active]
+    current = _assess_coverage(query, available)
+    current["governance"] = governance
+
+    # Resolve the requested issuer against the complete inventory. An excluded
+    # issuer must not become an unscoped query against other issuers.
+    matched = initial["matched_companies"]
+    excluded = set()
+    years = set(initial["covered_years"])
+    for company in matched:
+        documents = [doc for doc in inventory if company in doc["companies"]]
+        requested_period = [doc for doc in documents
+                            if any(int(end[:4]) in years for _, end in doc["periods"])]
+        relevant = requested_period or documents
+        if relevant and not any(doc["doc_id"] in active for doc in relevant):
+            excluded.update(doc["doc_id"] for doc in relevant)
+    if not active and inventory:
+        excluded.update(doc["doc_id"] for doc in inventory)
+    if excluded:
+        cutoff = governance["as_of_date"]
+        when = f"截至 {cutoff}" if cutoff else "按当前版本登记"
+        current.update(allow_context=False, code="no_effective_report_version",
+                       matched_companies=matched, requested_period=initial["requested_period"],
+                       message=f"{when}无可用于所问公司或期间的有效财报。已排除版本：{'、'.join(sorted(excluded))}。")
+    elif not initial["allow_context"]:
+        current.update(allow_context=False, code=initial["code"], message=initial["message"])
+    return current
+
+
+def _assess_coverage(query: str, inventory: list[dict]) -> dict:
     """Identify a provable *registered-report* coverage gap, not non-disclosure.
 
     Only explicit periods beyond all matched issuers’ known report ends are gated.
@@ -354,7 +403,6 @@ def assess_query_coverage(query: str, chunks: list[dict], *, inventory: list[dic
     absence of a quarterly document alone does not reject those questions.
     Unknown/conflicting inventory remains unknown rather than becoming absent.
     """
-    inventory = registered_documents(chunks) if inventory is None else inventory
     result = {"code": "coverage_not_assessed", "allow_context": True,
               "scope": "registered_report_periods_not_full_metric_validation", "documents": inventory,
               "requested_period": None, "matched_companies": [], "message": ""}
