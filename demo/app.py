@@ -32,6 +32,7 @@ class DemoConfig:
     bm25_path: str = ""
     index_identity: str = ""
     retrieval_mode: str = "bm25"
+    rerank_mode: str = "off"
 
 
 @st.cache_resource(show_spinner=False)
@@ -39,7 +40,8 @@ def load_retriever(config: DemoConfig):
     from financial_report_rag.retrieval.routed_retriever import RoutedRetriever, RoutedRetrieverConfig
 
     settings = RoutedRetrieverConfig(index_dir=config.index_dir, index_type=config.index_type,
-                                     bm25_path=config.bm25_path, retrieval_mode=config.retrieval_mode)
+                                     bm25_path=config.bm25_path, retrieval_mode=config.retrieval_mode,
+                                     rerank_mode=config.rerank_mode)
     return RoutedRetriever(settings, base_dir=ROOT)
 
 
@@ -274,9 +276,22 @@ def render_pipeline_trace(trace: dict) -> None:
                    "毫秒": node["elapsed_ms"], "候选变化":
                        f"{node['candidate_delta']['before_count']} → {node['candidate_delta']['after_count']}"}
                   for node in trace["stages"]])
-        route = next(node["output"] for node in trace["stages"] if node["stage"] == "route")
+        stages = {node["stage"]: node for node in trace["stages"]}
+        route = stages["route"]["output"]
         st.markdown("**内容分流 · 检索算法 · 过滤策略**")
         st.json({key: route[key] for key in ("content_channels", "algorithms", "filter_policy")}, expanded=False)
+        if route["filter_policy"]["general"]["enabled"]:
+            st.markdown("**主改写 · 子查询 · 同义扩展**")
+            st.json(stages["rewrite"]["output"], expanded=False)
+            st.markdown("**定向与通用召回**")
+            st.json({key: stages["retrieval"]["output"][key] for key in ("by_filter", "filter_delta")}, expanded=False)
+            st.markdown("**财务证据保全**")
+            diagnostics = stages["truncation"]["output"]
+            st.json({"保全": diagnostics["trims"], "跳过": diagnostics["skipped"],
+                     "结构守卫": stages["boundary"]["output"]["structural_rejections"]}, expanded=False)
+        if stages["rerank"]["version"] == "rerank.dashscope.v2":
+            st.markdown("**云端精排与用量**")
+            st.json({**stages["rerank"]["output"], "candidate_delta": stages["rerank"]["candidate_delta"]}, expanded=False)
         st.json(trace, expanded=False)
         st.download_button("下载十阶段 Trace", data=json.dumps(trace, ensure_ascii=False, indent=2),
                            file_name=f"pipeline-trace-{trace['run_id']}.json", mime="application/json")
@@ -355,6 +370,12 @@ def show_actual_mode(slot, record: dict) -> None:
         slot.error(f"检索失败（{record['retrieval_mode_requested']}）：{error.get('detail') or '向量检索不可用'}")
     else:
         slot.caption(f"实际检索模式：{mode or '检索失败'}")
+    rerank = (record.get("retrieval_trace") or {}).get("cloud_rerank", {})
+    if rerank.get("status") == "fallback":
+        slot.warning(f"实际检索模式：{mode}。语义精排已降级：{rerank['reason']}")
+    elif rerank.get("status") == "completed":
+        tokens = rerank.get("total_tokens")
+        st.caption(f"语义精排：{rerank['model']} · Token：{tokens if tokens is not None else '未返回'}")
     if record.get("index_identity", {}).get("index_mode") == "hybrid":
         usage = record.get("embedding_usage") or {}
         if "request_count" in usage:
@@ -397,6 +418,13 @@ def main() -> None:
         modes = ["auto", "hybrid", "dense", "bm25"]
         default_mode = "auto" if identity and identity.get("index_mode") == "hybrid" else "bm25"
         retrieval_mode = st.selectbox("检索模式", modes, index=modes.index(default_mode), key="retrieval_mode")
+        rerank_modes = ["off", "auto", "cloud"]
+        hybrid_index = bool(identity and identity.get("index_mode") == "hybrid")
+        rerank_mode = st.selectbox("语义精排", rerank_modes, index=1 if hybrid_index else 0,
+                                  key="rerank_hybrid" if hybrid_index else "rerank_bm25",
+                                  disabled=not hybrid_index)
+        dual_filter = hybrid_index and retrieval_mode in {"hybrid", "auto"}
+        st.caption("过滤策略：定向 + 通用" if dual_filter else "过滤策略：定向")
         actual_mode = st.empty()
         actual_mode.caption("实际检索模式：待查询")
         dry_run = st.checkbox("只检索证据（不调用生成模型）", value=True, key="retrieval_only")
@@ -430,12 +458,13 @@ def main() -> None:
         st.info("请在左侧明确选择可用索引。当前未加载其他索引。")
         return
     config = DemoConfig(index_dir=identity["index_dir"], bm25_path=identity["bm25_path"],
-                        index_identity=identity["identity_id"], retrieval_mode=retrieval_mode)
+                        index_identity=identity["identity_id"], retrieval_mode=retrieval_mode, rerank_mode=rerank_mode)
 
     if not run:
         last_result = st.session_state.get("last_demo_result")
         if (last_result and last_result.get("index_identity", {}).get("identity_id") == identity["identity_id"]
-                and last_result.get("run_record", {}).get("retrieval_mode_requested") == retrieval_mode):
+                and last_result.get("run_record", {}).get("retrieval_mode_requested") == retrieval_mode
+                and last_result.get("run_record", {}).get("rerank_mode_requested") == rerank_mode):
             show_actual_mode(actual_mode, last_result["run_record"])
             st.caption("以下为当前索引的上一次问答结果。修改问题后，请重新点击“开始问答”刷新。")
             render_result(last_result)
@@ -459,7 +488,7 @@ def main() -> None:
     }
     show_actual_mode(actual_mode, record)
     run_record = retrieval_run_record({"query_record": record})
-    run_record.update(run_id=result["run_id"], pipeline_trace=result["pipeline_trace"],
+    run_record.update(run_id=result["run_id"], pipeline_trace=result["pipeline_trace"], rerank_mode_requested=rerank_mode,
                       answer_status=result["status"], answer=result["answer"], answer_references=result["references"],
                       facts=result["facts"], calculations=result["calculations"], analysis=result["analysis"],
                       missing=result["missing"], answer_engine=result.get("answer_engine"),

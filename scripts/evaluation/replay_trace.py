@@ -69,11 +69,15 @@ def replay_truncation(stages, overrides):
                           document_sources={doc["doc_id"]: doc["sources"] for doc in coverage["documents"] or []})
     ids = [ctx.chunk_id for ctx in fmt.contexts]
     skipped = fmt.skipped + boundary.get("rejections", [])
+    new_contexts = [asdict(c) for c in fmt.contexts]
+    optional_fields = {"effective_statement_scope", "table_granularity", "statement_name", "inherited_from_page"}
+    def compatible(context):
+        return {key: value for key, value in context.items() if key not in optional_fields or value is not None}
     return {"status": "executed", "old_selected_ids": old["selected_ids"], "selected_ids": ids,
             "selected_ids_match": old["selected_ids"] == ids, "selected_delta": candidate_delta(old["selected_ids"], ids),
             "old_skipped": old["skipped"], "skipped": skipped, "skipped_match": old["skipped"] == skipped,
-            "final_contexts_match": old["final_contexts"] == [asdict(c) for c in fmt.contexts],
-            "final_contexts": [asdict(c) for c in fmt.contexts], "tokens": fmt.token_count}
+            "final_contexts_match": [compatible(c) for c in old["final_contexts"]] == [compatible(c) for c in new_contexts],
+            "final_contexts": new_contexts, "tokens": fmt.token_count}
 
 
 def replay_answer(stages, *, live=False, client_factory=None):
@@ -135,7 +139,7 @@ def replay(trace, from_stage, *, dataset=None, live=False, overrides=None, clien
     else:
         raise ValueError("judge 重放需要 --eval")
     return {"parent_run_id": trace["run_id"], "question_id": trace["question_id"], "from_stage": from_stage,
-            "retrieval_calls": 0, "embedding_requests": 0, "generation_requests": 0,
+            "retrieval_calls": 0, "embedding_requests": 0, "rerank_requests": 0, "generation_requests": 0,
             "elapsed_ms": round((time.perf_counter() - started) * 1000, 3), **result}
 
 
