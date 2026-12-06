@@ -18,6 +18,7 @@ from financial_report_rag.generation.calculator import parse_decimal
 from financial_report_rag.generation.citation_verifier import CitationVerifier
 from financial_report_rag.ingestion.bm25_corpus import _restore_numeric_rows
 from financial_report_rag.generation.context_formatter import ContextFormatConfig, format_contexts
+from financial_report_rag.generation.prompt_builder import GROUNDED_SYSTEM_PROMPT
 from financial_report_rag.pipeline_trace import current_trace_stages
 from financial_report_rag.retrieval.bm25_store import BM25Store
 from financial_report_rag.retrieval.embeddings import FlagEmbeddingModel
@@ -303,6 +304,21 @@ class AccountingEvidenceTests(unittest.TestCase):
             self.assertEqual(_restore_numeric_rows(object(), [other], [rects]), [other])
         with patch("financial_report_rag.ingestion.bm25_corpus._read_numeric_cell", side_effect=lambda page, rect, value: value):
             self.assertEqual(_restore_numeric_rows(object(), [row], [rects]), [row])
+
+
+class InferenceBoundaryPromptTests(unittest.TestCase):
+    def test_inference_limits_are_complete_and_blank_child_remains_partial(self):
+        self.assertIn(
+            '若问题询问“能否据此断言/推出某结论”，在 analysis 中明确说明不能据此断言及推断边界即属回答完整，'
+            '应返回 answered 且 missing 留空，不要把推断边界重复写入 missing。',
+            GROUNDED_SYSTEM_PROMPT,
+        )
+        self.assertIn(
+            '所问表格行项或“其中：...”子行金额格为空白时，facts 不提交空 value，也不输出未问的父行或相邻行金额。'
+            '仅在 analysis 用 source_fact 逐字引用所问空白行并说明留空，在 missing 单列该子行缺口。',
+            GROUNDED_SYSTEM_PROMPT,
+        )
+        self.assertIn('已引用原文确认金额格留空时，用 partial 并保留上述分析和缺口。', GROUNDED_SYSTEM_PROMPT)
 
 
 if __name__ == "__main__":
