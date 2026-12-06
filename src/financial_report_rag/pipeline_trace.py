@@ -121,8 +121,10 @@ def evidence_for_scoring(result, execution):
 
 
 def build_pipeline_trace(*, query, requested_type, actual_type, identity, question_id, dry_run, summary_config,
-                         result, execution, observed, classify_ms, answer_ms, session_id=None, session_rewrite=None):
+                         result, execution, observed, classify_ms, answer_ms, session_id=None, session_rewrite=None, rollout_bucket=None):
     pin = snapshot_trace_fields(identity)
+    if rollout_bucket is not None:
+        pin["rollout_bucket"] = rollout_bucket
     session = ({"session_id": session_id, "session_rewrite": session_rewrite}
                if session_id is not None or session_rewrite is not None else {})
     record = execution["record"] if execution else {}

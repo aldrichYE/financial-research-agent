@@ -32,7 +32,7 @@ class KBValidationError(ValueError):
 
 
 _PHASES = ("pending", "validating", "parsing", "embedding", "indexing", "verifying")
-_FINAL = {"published", "noop_duplicate"}
+_FINAL = {"published", "noop_duplicate", "prepared"}
 _PARSE_SIGNATURE = "bm25-corpus-v1-prose800-table1200"
 _GOVERNANCE_FIELDS = ("report_version", "version_rank", "filing_date", "status", "supersedes_doc_id",
                       "deprecated_at", "deprecation_reason", "restatement_note")
@@ -74,6 +74,21 @@ def _name(value):
 def _managed_pointer(root):
     path = root / "current.json"
     return _read(path) if path.is_file() else None
+
+
+def append_kb_history(root, event):
+    """Append one durable KB audit event while holding the KB writer lock."""
+    if event["event_id"] in {row["event_id"] for row in read_kb_history(root)}:
+        return
+    with (root / "history.jsonl").open("a+b") as output:
+        output.seek(0)
+        data = output.read()
+        if data and not data.endswith(b"\n"):
+            output.truncate(data.rfind(b"\n") + 1)
+        output.write((json.dumps(event, ensure_ascii=False) + "\n").encode())
+        output.flush()
+        os.fsync(output.fileno())
+    _fsync_dir(root)
 
 
 def _source_row(document):
@@ -208,6 +223,14 @@ class KnowledgeBase:
         job.update(updates, status=phase, updated_at=_now())
         _write(self._job_path(job["job_id"]), job)
 
+    def _protect_active_rollout(self):
+        path = self.root / "rollout.json"
+        if path.is_file():
+            state = _read(path)
+            current = _managed_pointer(self.root)
+            if state.get("status") == "active" and current and current["kb_version_id"] == state["stable_version_id"]:
+                raise KBValidationError("灰度期间仅允许准备候选，请先结束当前灰度再切换生效版本")
+
     def _submit(self, kind, *, job_id=None, **options):
         with self._writer():
             pointer = _managed_pointer(self.root)
@@ -239,20 +262,20 @@ class KnowledgeBase:
         return self._submit("init", from_index=str(source) if source else None, vector_backend=vector_backend,
                             embedding=embedding, qdrant_url=qdrant_url)
 
-    def add(self, pdf, *, filing_date=None, report_version="original", version_rank=None, job_id=None):
+    def add(self, pdf, *, filing_date=None, report_version="original", version_rank=None, job_id=None, candidate_only=False):
         return self._submit("add", job_id=job_id, pdf=str(Path(pdf).expanduser().resolve()), filing_date=filing_date,
-                            report_version=report_version, version_rank=version_rank)
+                            report_version=report_version, version_rank=version_rank, candidate_only=candidate_only)
 
-    def correct(self, pdf, *, supersedes_doc_id, filing_date, report_version="restated", version_rank=None, job_id=None):
+    def correct(self, pdf, *, supersedes_doc_id, filing_date, report_version="restated", version_rank=None, job_id=None, candidate_only=False):
         if report_version not in {"restated", "corrected", "revised"} or not filing_date:
             raise KBValidationError("更正需登记 restated/revised/corrected 和披露日期")
         return self._submit("correct", job_id=job_id, pdf=str(Path(pdf).expanduser().resolve()), supersedes_doc_id=supersedes_doc_id,
-                            filing_date=filing_date, report_version=report_version, version_rank=version_rank)
+                            filing_date=filing_date, report_version=report_version, version_rank=version_rank, candidate_only=candidate_only)
 
-    def deprecate(self, doc_id, *, reason, job_id=None):
+    def deprecate(self, doc_id, *, reason, job_id=None, candidate_only=False):
         if not reason.strip():
             raise KBValidationError("须填写停用原因")
-        return self._submit("deprecate", job_id=job_id, doc_id=doc_id, reason=reason.strip())
+        return self._submit("deprecate", job_id=job_id, doc_id=doc_id, reason=reason.strip(), candidate_only=candidate_only)
 
     def resume(self, job_id):
         with self._writer():
@@ -279,8 +302,12 @@ class KnowledgeBase:
         current = pointer["kb_version_id"] if pointer else None
         # An orphaned final directory is not a published version until the
         # pointer or history names it.
-        ids = {row["kb_version_id"] for row in read_kb_history(self.root)} | ({current} if current else set())
+        history = read_kb_history(self.root)
+        published = {row["kb_version_id"] for row in history if row.get("event") in {"publish", "rollback", "canary_promote"}}
+        published |= {current} if current else set()
+        ids = published | {row["kb_version_id"] for row in history if row.get("event") == "candidate_prepared"}
         return [{"kb_version_id": version, "current": current == version,
+                 "candidate_only": version not in published,
                  **{field: manifest.get(field) for field in ("parent_version_id", "published_at", "chunk_count")},
                  "doc_count": len(manifest["documents"]), "vector_backend": manifest["vector_store"]["backend"]}
                 for version in sorted(ids, reverse=True)
@@ -290,7 +317,8 @@ class KnowledgeBase:
         with self._writer():
             pointer = _managed_pointer(self.root)
             self._recover_publication(pointer)
-            if kb_version_id not in {row["kb_version_id"] for row in self.versions()}:
+            self._protect_active_rollout()
+            if kb_version_id not in {row["kb_version_id"] for row in self.versions() if not row["candidate_only"]}:
                 raise KBValidationError("只能回滚到已发布的历史快照")
             target, _, _ = resolve_snapshot(self.root, kb_version_id)
             counts = verify_snapshot_consistency(target)
@@ -310,17 +338,7 @@ class KnowledgeBase:
         projection = self.root / "catalog.json"
         if not projection.is_file() or _read(projection) != catalog:
             _write(projection, catalog)
-        if pointer["event_id"] not in {row["event_id"] for row in read_kb_history(self.root)}:
-            event = {k: v for k, v in pointer.items() if k != "index_identity"}
-            with (self.root / "history.jsonl").open("a+b") as output:
-                output.seek(0)
-                data = output.read()
-                if data and not data.endswith(b"\n"):
-                    output.truncate(data.rfind(b"\n") + 1)
-                output.write((json.dumps(event, ensure_ascii=False) + "\n").encode())
-                output.flush()
-                os.fsync(output.fileno())
-            _fsync_dir(self.root)
+        append_kb_history(self.root, {key: value for key, value in pointer.items() if key != "index_identity"})
         if job_id := pointer.get("job_id"):
             job = _read(self._job_path(job_id))
             if job["status"] != "published":
@@ -346,6 +364,9 @@ class KnowledgeBase:
         target = self.root / "snapshots" / job["target_version_id"]
         self._persist(job, "validating", attempts=attempt, error=None)
         try:
+            candidate_only = job["options"].get("candidate_only", False)
+            if not candidate_only:
+                self._protect_active_rollout()
             if not target.exists():
                 staged = job_dir / f"attempt-{attempt}"
                 staged.mkdir()
@@ -363,7 +384,14 @@ class KnowledgeBase:
             else:
                 self._persist(job, "verifying")
                 counts = verify_snapshot_consistency(target)
-            self._publish(target, counts, event="publish", previous=prior, event_id=job["job_id"], job_id=job["job_id"])
+            if candidate_only:
+                append_kb_history(self.root, {**counts, "event": "candidate_prepared", "event_id": job["job_id"],
+                                              "kb_version_id": target.name, "parent_version_id": job["base_version_id"],
+                                              "published_at": _now()})
+                self._persist(job, "prepared", kb_version_id=target.name,
+                              completed_phases=list(dict.fromkeys([*job["completed_phases"], "verifying"])))
+            else:
+                self._publish(target, counts, event="publish", previous=prior, event_id=job["job_id"], job_id=job["job_id"])
         except _Duplicate as duplicate:
             self._persist(job, "noop_duplicate", doc_id=duplicate.doc_id, kb_version_id=job["base_version_id"],
                           stats={"parse_calls": 0, "embedded_chunks": 0, "request_count": 0})

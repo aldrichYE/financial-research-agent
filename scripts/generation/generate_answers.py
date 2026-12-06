@@ -7,6 +7,7 @@ import argparse
 import json
 from functools import lru_cache
 import os
+import sqlite3
 import sys
 import time
 from dataclasses import fields
@@ -64,6 +65,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-agent-steps", type=int, choices=range(3), default=2, help="最多补检 0 至 2 步。")
     parser.add_argument("--as-of-date", help="只使用该日期已披露的有效报告，格式 YYYY-MM-DD。")
     parser.add_argument("--version-registry", type=Path, help="可选的报告版本登记表 JSON。")
+    parser.add_argument("--ops-db", type=Path, help="运行遥测 SQLite 路径。")
     parser.add_argument("--kb-version", help="固定受管 KB 的历史快照版本。")
     parser.add_argument("--index-dir", help="覆盖环境变量或默认发现的索引目录。")
     parser.add_argument("--index-type", choices=["flat", "ivf", "hnsw"], default="flat")
@@ -304,6 +306,13 @@ def main() -> None:
             raise SystemExit("--trace-output 须与 --output 不同")
         trace_path.parent.mkdir(parents=True, exist_ok=True)
         trace_path.touch(exist_ok=False)
+    from financial_report_rag.governance.telemetry import OpsTelemetryStore
+
+    try:
+        telemetry = OpsTelemetryStore(getattr(args, "ops_db", None) or os.getenv("FINANCIAL_RAG_OPS_DB")
+                                      or ROOT / "work/governance/ops.sqlite")
+    except (ValueError, OSError, sqlite3.Error):
+        telemetry = None
     failed = False
     used = 0
     for index, question in enumerate(questions, start=1):
@@ -313,12 +322,19 @@ def main() -> None:
         remaining = args.max_requests - used if not args.dry_run and args.max_requests is not None else None
         if index > 1 and not getattr(args, "kb_version", None) and (directory / "current.json").is_file():
             identity, index_problem = pin_index()
+        started = time.perf_counter()
         row = generate_one(question, retriever, client, identity, args, remaining_requests=remaining)
         used += row["generation_requests"]
         failed |= row["status"] == "error"
         write_jsonl(output_path, [row])
         if trace_path:
             write_jsonl(trace_path, [row["pipeline_trace"]])
+        if telemetry is not None:
+            try:
+                telemetry.record_run(row, elapsed_ms=(time.perf_counter() - started) * 1000,
+                                     entrypoint="cli", trace_path=trace_path or output_path)
+            except (ValueError, OSError, RuntimeError, KeyError, sqlite3.Error):
+                print("运行遥测写入失败。", file=sys.stderr)
         print(f"[{index}/{len(questions)}] wrote {question['question_id']} -> {display_path(output_path)}")
         actual = row.get("retrieval_mode_actual")
         if actual:

@@ -438,7 +438,7 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
                     index_dir=None, kb_version=None,
                     question_id="demo_001", context_config=None, summary_config=None, dry_run=False,
                     as_of_date=None, version_registry=None, agent_mode="off", max_agent_steps=2,
-                    session_id=None, session_rewrite=None, progress=None, answer_engine=None):
+                    session_id=None, session_rewrite=None, progress=None, answer_engine=None, rollout_bucket=None):
     """Run one query and optionally supplement a grounded answer within its original scope."""
     from ..agent.bounded_agent import run_bounded_agent, validate_agent_options
     from ..retrieval.index_identity import read_index_identity, snapshot_trace_fields
@@ -462,7 +462,7 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
                                     identity=index_identity, question_id=question_id, dry_run=dry_run,
                                     summary_config=summary_config, result=result, execution=execution,
                                     observed=observed, classify_ms=classify_ms, answer_ms=answer_ms,
-                                    session_id=session_id, session_rewrite=session_rewrite)
+                                    session_id=session_id, session_rewrite=session_rewrite, rollout_bucket=rollout_bucket)
 
     def finish(result, execution, answer_ms=None):
         trace = snapshot(query, result, execution, observation, answer_ms)
@@ -485,6 +485,8 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
             result, execution, query=query, agent_mode=agent_mode, max_agent_steps=max_agent_steps,
             dry_run=dry_run, search=search, answer=answer, snapshot=snapshot)
         result.update(snapshot_trace_fields(index_identity))
+        if rollout_bucket is not None:
+            result["rollout_bucket"] = rollout_bucket
         if session_id is not None or session_rewrite is not None:
             result.update(session_id=session_id, session_rewrite=session_rewrite)
         return result, execution

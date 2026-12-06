@@ -26,6 +26,7 @@ def main():
     parser.add_argument("--index-dir", type=Path)
     parser.add_argument("--session-db", type=Path)
     parser.add_argument("--feedback-dir", type=Path)
+    parser.add_argument("--ops-db", type=Path)
     parser.add_argument("--rate-limit-per-minute", type=int, default=120)
     args = parser.parse_args()
     token = os.getenv("FINANCIAL_RAG_API_TOKEN", "").strip()
@@ -36,7 +37,8 @@ def main():
     from financial_report_rag.service.api import create_app
 
     app = create_app(index_dir=args.index_dir, session_db=args.session_db,
-                     feedback_dir=args.feedback_dir, api_token=token, rate_limit_per_minute=args.rate_limit_per_minute)
+                     feedback_dir=args.feedback_dir, api_token=token, rate_limit_per_minute=args.rate_limit_per_minute,
+                     ops_db=args.ops_db)
     uvicorn.run(app, host=args.host, port=args.port, proxy_headers=False, workers=1)
 
 

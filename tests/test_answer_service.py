@@ -530,8 +530,8 @@ class AnswerServiceTests(unittest.TestCase):
                    return_value=receipt(payload)) as provider:
             page = AppTest.from_file(str(ROOT / "demo/app.py")).run()
             page.text_area[0].set_value(query)
-            page.checkbox[0].uncheck()
-            page.button[-1].click().run()
+            page.checkbox(key="retrieval_only").uncheck()
+            page.button(key="run_answer").click().run()
             self.assertFalse(page.exception)
             ui = page.session_state["last_demo_result"]
             from scripts.generation import generate_answers as cli

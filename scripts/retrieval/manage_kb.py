@@ -34,11 +34,13 @@ def main():
         child.add_argument("--report-version", choices=("original", "restated", "revised", "corrected"),
                            default="restated" if name == "correct" else "original")
         child.add_argument("--version-rank", type=int)
+        child.add_argument("--candidate-only", action="store_true")
         if name == "correct":
             child.add_argument("--supersedes-doc-id", required=True)
     deprecate = command("deprecate")
     deprecate.add_argument("doc_id")
     deprecate.add_argument("--reason", required=True)
+    deprecate.add_argument("--candidate-only", action="store_true")
     command("resume").add_argument("job_id")
     command("rollback").add_argument("kb_version_id")
     command("status")

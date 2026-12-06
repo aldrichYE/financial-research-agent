@@ -168,6 +168,34 @@ curl -fsS "http://127.0.0.1:8000/v1/kb/jobs/$JOB_ID"
 - 默认监听回环。本机配置 `FINANCIAL_RAG_API_TOKEN` 后，所有 `/v1/*` 请求携带 `Authorization: Bearer <token>`。绑定非回环地址必须设置 Token；携带 Token 的远端 UI 请求使用 HTTPS。`--rate-limit-per-minute` 配置滑动窗口，超限返回 429 和 `Retry-After`。
 - API 以单进程托管 KB 写队列，使用 SQLite 会话库。持有同一服务 Token 的客户端共享该服务的会话与管理权限。
 
+## v3.0 运行治理与发布
+
+问答继续走同一套财报原文检索、N1a 与 Decimal 核验。API、Streamlit 本机直调和生成 CLI 会把运行指标写入 SQLite WAL，地址由 `FINANCIAL_RAG_OPS_DB` 或 `--ops-db` 指定，默认 `work/governance/ops.sqlite`。Streamlit「运行治理」页可查看分位延迟、窗口告警、版本对比、待审样本和灰度状态。远端页面通过鉴权后的 `/v1/ops/*` 访问同一账本。
+
+```bash
+export FINANCIAL_RAG_OPS_DB="$PWD/work/governance/ops.sqlite"
+python scripts/governance/manage_ops.py --kb-root "$KB" summary --json
+python scripts/governance/manage_ops.py --kb-root "$KB" alerts --window-hours 6 --json
+python scripts/governance/manage_ops.py --kb-root "$KB" sample --export --json
+```
+
+`FINANCIAL_RAG_OPS_RATE_CARD` 接受 JSON 对象，键为 `embedding_tokens`、`rerank_tokens`、`llm_prompt_tokens`、`llm_completion_tokens`，值为每百万 Token 的人民币单价。成本标记 `estimated_rate_card`，缺单价或供应商计量会标记估算不完整。告警阈值通过 `FINANCIAL_RAG_SLO_THRESHOLDS` 配置，例如 `{"min_samples":20,"max_error_rate":0.02,"max_p95_latency_ms":10000}`。低于最小样本量处于观察期。负反馈率按已评级的运行计算。采样优先选负反馈、运行异常及边界案例；导出的 `sample_pool.jsonl` 可按 Feedback ID 继续分诊、确认与晋升回归集。
+
+```bash
+python scripts/retrieval/manage_kb.py --kb-root "$KB" add new-report.pdf --candidate-only --json
+python scripts/governance/manage_ops.py --kb-root "$KB" gate "$CANDIDATE" --json
+python scripts/governance/manage_ops.py --kb-root "$KB" rollout-start "$CANDIDATE" \
+  --gate-id "$GATE_ID" --canary-percent 50 --json
+python scripts/governance/manage_ops.py --kb-root "$KB" rollout-evaluate --auto-rollback --json
+python scripts/governance/manage_ops.py --kb-root "$KB" rollout-promote --reason '离线门禁和灰度 SLO 已通过' --json
+# 需要人工回退时，从活跃灰度回到现行稳定快照
+python scripts/governance/manage_ops.py --kb-root "$KB" rollout-rollback --reason '发现线上异常' --json
+```
+
+- `--candidate-only` 将完整快照登记为候选，保留稳定指针。默认门禁用冻结 24+8 题执行 BM25 dry-run，支持 CLI 重复传 `--eval` 或在服务端用 `FINANCIAL_RAG_OPS_EVAL_FILES` 配置本地回归集。签名门禁单绑定基线、候选及清单哈希。
+- 活跃灰度中按会话粘性分流，显式 `kb_version` 优先；无会话时使用请求 ID。回滚停止灰度，晋升原子更新正式指针。发生版本切换的后续追问只继承当前版本的历史槽位。晋升要求当次灰度的真实运行样本达到 SLO，dry-run 单列记账。
+- 自动回滚由 `rollout-evaluate --auto-rollback` 或同名受鉴权 API 评估触发。HTTP 治理端点需要配置 `FINANCIAL_RAG_API_TOKEN`，并沿用现有服务限流和请求 ID。
+
 ## 冻结评测
 
 以下命令使用同一套正式问答服务和确定性评分。每轮将原始预测、评分 JSON 与 Markdown 报告写入新时间戳目录 `work/eval_runs/`。去掉 `--dry-run` 会调用 DeepSeek，`--max-requests` 可限制请求数。由于两套金标的来源页绑定到指定原件，复测须使用收录这 9 份年报的 v3 索引。
