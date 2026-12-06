@@ -146,6 +146,33 @@ def _policy_prose_rows(rows):
     return sorted(marked)
 
 
+_ROW_NUMBER = re.compile(r"^(?:(?:[一二三四五六七八九十百0-9]+[、.]|\([一二三四五六七八九十0-9]+\))\s*)+")
+_CHANGE_COLUMN = re.compile(r"(?:变动|变化|增减|差异)(?:原因|说明)")
+_CAUSAL_QUESTION = re.compile(r"为何|为什么|原因|何以|缘由|归因|所致|哪.*(?:增加|减少)")
+
+
+def _printed_row_labels(chunk):
+    """Index printed first-column captions independently of mentions in notes or other columns."""
+    labels = set()
+    explanation = False
+    for line in chunk.get("text", "").splitlines():
+        if not line.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in line.strip("|").split("|") if cell.strip()]
+        if not cells:
+            continue
+        explanation |= any(len(cell) <= 12 and _CHANGE_COLUMN.search(cell) is not None for cell in cells)
+        if len(cells) > 1 and not any(_NUMERIC_CELL.fullmatch(cell) for cell in cells[1:]):
+            continue
+        # Printed units and accounting sign conventions are annotations to the row caption.
+        label = unicodedata.normalize("NFKC", cells[0]).replace(" ", "")
+        label = _ROW_NUMBER.sub("", label).removeprefix("其中:").removeprefix("加:").removeprefix("减:")
+        label = re.sub(r"\([^()]*\)$", "", label)
+        if re.fullmatch(r"[\u3400-\u9fff]{3,32}", label):
+            labels.add(label)
+    return labels, explanation
+
+
 class _ChannelBM25(BM25Okapi):
     def _calc_idf(self, document_frequencies):
         # Positive BM25 IDF keeps matching terms in a small lane meaningful,
@@ -176,6 +203,7 @@ class BM25Store:
         self.tokenizer = tokenizer
         self.include_source = include_source
         self.bm25 = BM25Okapi(tokenized_corpus)
+        self._table_rows = []
         self._policy_rows: list[int] = []
         self._channels: dict[bool, tuple[list[dict], BM25Okapi] | None] = {}
 
@@ -261,7 +289,9 @@ class BM25Store:
             selected = [(chunk, terms) for chunk, terms in zip(self.chunks, self.tokenized_corpus, strict=True)
                         if is_table_chunk(chunk) == table]
             rows = [chunk for chunk, _ in selected]
-            if not table:
+            if table:
+                self._table_rows = [_printed_row_labels(chunk) for chunk in rows]
+            else:
                 self._policy_rows = _policy_prose_rows(rows)
             corpus = [terms for _, terms in selected]
             self._channels[table] = (rows, _ChannelBM25(corpus)) if any(corpus) else None
@@ -270,7 +300,15 @@ class BM25Store:
             return []
         rows, bm25 = channel
         scores = np.asarray(bm25.get_scores(tokens), dtype="float32")
-        if not table and not _POLICY_QUERY.search(query):
+        if table:
+            # A caption that matches the question points to a row of the printed
+            # schedule. The same term in a column header or the narrative preamble does not.
+            focus = re.sub(r"[（(]不含[^（）()]*[）)]", "", query).replace(" ", "")
+            asks_cause = bool(_CAUSAL_QUESTION.search(query))
+            for i, (labels, explanation) in enumerate(self._table_rows):
+                if any(label in focus for label in labels):
+                    scores[i] *= 2.0 if asks_cause and explanation else 1.5
+        elif not _POLICY_QUERY.search(query):
             scores[self._policy_rows] *= 0.55
         results, seen = [], set()
         for idx in np.argsort(scores)[::-1]:

@@ -251,3 +251,19 @@ class Stage5aPrintedSectionsTests(unittest.TestCase):
             ("母公司年度经营现金流是多少", "parent_explicit"),
         ]:
             self.assertEqual(assess_query_coverage(query, [])["query_statement_scope"], scope)
+
+
+class FinancialRowRankingTests(unittest.TestCase):
+    def test_same_term_in_a_numeric_row_outranks_a_header_or_preamble(self):
+        def rows(label, amount):
+            return f"| 项目 | 本年度 |\n| --- | --- |\n| {label} | {amount} |"
+        caption = rows("预计负债", "1,200")
+        mention = "预计负债\n" + rows("负债率", "18%")
+        data = [{"chunk_id": str(i), "text": text, "chunk_type": "table", "table_kind": "data"}
+                for i, text in enumerate((caption, mention))]
+        store = BM25Store.from_chunks(data, tokenizer="jieba")
+        q = "预计负债"
+        hits = {r.chunk["chunk_id"]: r.score for r in store.search_tables(q)}
+        raw = store._channels[True][1].get_scores(list(dict.fromkeys(tokenize_for_search(q))))
+        self.assertAlmostEqual(hits["0"], raw[0] * 1.5, places=5)
+        self.assertAlmostEqual(hits["1"], raw[1], places=5)
