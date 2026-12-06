@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from .bm25_store import BM25Store, expand_bm25_query
 from .embeddings import (CloudEmbeddingError, EmbeddingConfig, FlagEmbeddingModel,
                          cloud_endpoint, embedding_config_from_manifest, is_cloud_embedding)
-from .index_identity import HYBRID_INDEX_SCHEMA, hybrid_embedding_config
+from .index_identity import HYBRID_INDEX_SCHEMA, hybrid_embedding_config, resolve_snapshot
 from .evidence import assess_query_coverage, registered_documents, remove_uncovered_years
 from .hybrid_retriever import HybridSearchResult
 from .hybrid_retriever import FusionMethod, fuse_results
@@ -25,7 +25,8 @@ from .parent_document import ParentDocumentStore, SearchLikeResult, expand_resul
 from .query_rewrite import plan_query
 from .report_governance import ReportGovernanceError, index_version_metadata
 from .reranker import CloudRerankError, CloudReranker, CrossEncoderReranker, RerankConfig, RerankResult
-from .vector_store import SearchResult, load_chunk_metadata, load_faiss_index, search_index
+from .vector_backends import VectorStoreUnavailableError, open_vector_store
+from .vector_store import SearchResult, load_chunk_metadata
 
 
 @dataclass
@@ -50,6 +51,7 @@ class RoutedRetrieverConfig:
 
     index_dir: str = "data/processed/indexes/bge_large_zh_v15"
     index_type: str = "flat"
+    kb_version: str | None = None
     bm25_path: str = ""
     embedding_model: str = "models/bge-large-zh-v1.5"
     embedding_backend: str = "sentence-transformers"
@@ -117,7 +119,8 @@ class EmbeddingUnavailableError(RuntimeError):
 
 def retrieval_error_detail(exc: BaseException) -> str:
     """Describe known failures without exporting raw exception text or credentials."""
-    if isinstance(exc, (EmbeddingUnavailableError, CloudEmbeddingError, CloudRerankError, ReportGovernanceError)):
+    if isinstance(exc, (EmbeddingUnavailableError, CloudEmbeddingError, CloudRerankError, ReportGovernanceError,
+                        VectorStoreUnavailableError)):
         return str(exc)
     if isinstance(exc, HTTPError):
         return f"HTTP {exc.code}"
@@ -314,18 +317,23 @@ class RoutedRetriever:
         if self.config.rerank_mode not in {None, "off", "auto", "cloud"}:
             raise ValueError("rerank_mode must be off, auto or cloud")
         self.base_dir = Path(base_dir) if base_dir else Path.cwd()
-        self.index_dir = self._resolve_path(self.config.index_dir)
+        self.index_dir, self.kb_root, self.kb_version_id = resolve_snapshot(
+            self._resolve_path(self.config.index_dir), self.config.kb_version)
         self.bm25_path = self._resolve_path(self.config.bm25_path) if self.config.bm25_path else self.index_dir / "bm25.pkl"
+        if self.kb_version_id and self.bm25_path != self.index_dir / "bm25.pkl":
+            raise ValueError("受管 KB 必须使用同一快照中的 BM25")
         self.manifest = load_index_manifest(self.index_dir)
+        self.vector_backend = (self.manifest.get("vector_store") or {}).get(
+            "backend", "bm25" if self.manifest.get("index_mode") == "bm25" else "faiss")
         self.version_metadata = index_version_metadata(self.manifest)
         if self.config.rerank_mode is None:
             self.config = replace(self.config, rerank_mode="auto" if self._is_cloud_index() else "off")
         self.metadata = load_chunk_metadata(self.index_dir / "chunks_meta.jsonl")
         self.documents = registered_documents(self.metadata)
         self.embedder = None
-        self.index = None
+        self.vector_store = None
         self.bm25_store = BM25Store.load(self.bm25_path)
-        self.parent_store = ParentDocumentStore(self.metadata, structured=self._is_cloud_index())
+        self.parent_store = ParentDocumentStore(self.metadata, structured=self._is_cloud_index() or bool(self.kb_version_id))
         self._reranker: CrossEncoderReranker | None = None
 
     def retrieve(self, query: str, question_type: str = "fact", *,
@@ -395,7 +403,10 @@ class RoutedRetriever:
         retrieval_started = time.perf_counter()
         # Do not issue a second embedding for subqueries. They add independent
         # lexical candidates without changing the dense model's original input.
-        dense = self.vector_search(plan.main_rewrite if plan else query, top_k=vector_top_k) if vector_top_k else []
+        native_scope = ({"filters": {"doc_id": allowed_doc_ids}}
+                        if getattr(self, "vector_backend", None) == "qdrant" and allowed_doc_ids is not None else {})
+        dense = (self.vector_search(plan.main_rewrite if plan else query, top_k=vector_top_k, **native_scope)
+                 if vector_top_k else [])
         if cloud:
             dense = _annotate_hits(dense, self.parent_store)
         blocked = {}
@@ -602,37 +613,47 @@ class RoutedRetriever:
     def _is_cloud_index(self) -> bool:
         manifest = getattr(self, "manifest", {})
         embedding = manifest.get("embedding") or {}
+        if embedding.get("backend") == "deterministic":
+            return False
         return (manifest.get("schema") == HYBRID_INDEX_SCHEMA or is_cloud_embedding(
             embedding.get("backend") if isinstance(embedding, dict) and "backend" in embedding
             else manifest.get("backend")))
 
-    def vector_search(self, query: str, top_k: int) -> list[SearchResult]:
-        """Load dense resources only after a query passes scope checks."""
-        vector_path = self.index_dir / f"faiss_{self.config.index_type}.index"
+    def vector_search(self, query: str, top_k: int, filters=None) -> list[SearchResult]:
+        """Load only the declared backend after a query passes scope checks."""
         if self.manifest.get("index_mode") == "bm25":
-            raise EmbeddingUnavailableError("BM25-only index has no dense vectors")
-        if not vector_path.is_file():
-            if self._is_cloud_index():
-                raise EmbeddingUnavailableError("云端混合索引缺少登记的 FAISS 文件")
             raise EmbeddingUnavailableError("BM25-only index has no dense vectors")
         try:
             cloud = self._is_cloud_index()
-            if cloud:
-                config = self._embedding_config()
-                if self.index is None:
-                    self.index = load_faiss_index(vector_path)
-                if self.index.d != config.dimension or self.index.ntotal != len(self.metadata):
-                    raise CloudEmbeddingError("FAISS 维度或行数与云端索引登记不一致")
+            offline = self.manifest.get("embedding", {}).get("backend") == "deterministic"
+            dimension = (self._embedding_config().dimension if cloud else
+                         self.manifest["embedding"]["dimension"] if offline else None)
+            if dimension is not None:
+                self._open_vector_store(dimension)
             if self.embedder is None:
                 self.embedder = self._load_embedder()
             query_vector = self.embedder.encode_queries([query])
-            if cloud and query_vector.shape != (1, config.dimension):
-                raise CloudEmbeddingError("查询向量维度与云端索引登记不一致")
-            if self.index is None:
-                self.index = load_faiss_index(vector_path)
-            return search_index(self.index, self.metadata, query_vector, top_k=top_k)
+            if dimension is not None and query_vector.shape != (1, dimension):
+                raise CloudEmbeddingError("查询向量维度与索引登记不一致")
+            self._open_vector_store(dimension)
+            return self.vector_store.search(query_vector, top_k, filters)
+        except VectorStoreUnavailableError:
+            raise
         except (Exception, SystemExit) as exc:
             raise EmbeddingUnavailableError(f"{self._embedding_backend_label()}: {retrieval_error_detail(exc)}") from None
+
+    def _open_vector_store(self, dimension):
+        if self.vector_store is None:
+            self.vector_store = open_vector_store(self.index_dir, self.manifest, chunks=self.metadata,
+                                                  index_type=self.config.index_type)
+        if dimension is not None and (self.vector_store.dimension != dimension
+                                      or self.vector_store.count() != len(self.metadata)):
+            raise CloudEmbeddingError(f"{self.vector_backend.upper()} 维度或行数与索引登记不一致")
+
+    def close(self):
+        if self.vector_store is not None:
+            self.vector_store.close()
+            self.vector_store = None
 
     def _embedding_backend_label(self) -> str:
         try:
@@ -733,11 +754,15 @@ class RoutedRetriever:
             )
         return self._reranker
 
-    def _load_embedder(self) -> FlagEmbeddingModel:
+    def _load_embedder(self):
         """根据索引 manifest 优先恢复 embedding 配置。"""
         config = self._embedding_config()
         if not is_cloud_embedding(config.backend):
             config.model_name = self._resolve_model_name(str(config.model_name))
+        if self.manifest.get("embedding", {}).get("backend") == "deterministic":
+            from .deterministic_vectors import DeterministicVectors
+
+            return DeterministicVectors(self.manifest["embedding"]["dimension"])
         return FlagEmbeddingModel(config)
 
     def _embedding_config(self) -> EmbeddingConfig:

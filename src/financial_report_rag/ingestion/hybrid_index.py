@@ -55,7 +55,7 @@ def _cached_vector(db, key, dimension):
     return None
 
 
-def _fill_vectors(db, jobs, config, report):
+def _fill_vectors(db, jobs, config, report, *, model_factory=None):
     vectors = {}
     missing = []
     for key in jobs:
@@ -68,7 +68,7 @@ def _fill_vectors(db, jobs, config, report):
     if not missing:
         return vectors
 
-    model = FlagEmbeddingModel(config)
+    model = (model_factory or FlagEmbeddingModel)(config)
     try:
         for start in range(0, len(missing), config.batch_size):
             keys = missing[start:start + config.batch_size]

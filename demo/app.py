@@ -7,6 +7,7 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import streamlit as st
 from streamlit import runtime
@@ -20,6 +21,7 @@ if str(SRC) not in sys.path:
 from financial_report_rag.evaluation.feedback_loop import TRIAGE_CATEGORIES, FeedbackStore  # noqa: E402
 from financial_report_rag.generation.answer_service import FLASH_BASE_URL, answer_question, default_deepseek_model  # noqa: E402
 from financial_report_rag.generation.llm_client import DEFAULT_MAX_TOKENS, OpenAIChatClient, OpenAIChatConfig  # noqa: E402
+from financial_report_rag.ingestion.kb_lifecycle import KnowledgeBase  # noqa: E402
 from financial_report_rag.retrieval.index_identity import default_index_dir, read_index_identity  # noqa: E402
 from financial_report_rag.retrieval.query_service import persist_query_record  # noqa: E402
 
@@ -49,9 +51,13 @@ def load_retriever(config: DemoConfig):
 def render_index_identity(identity: dict) -> None:
     st.caption(f"所用索引：{identity['index_dir']}")
     st.caption(f"索引身份：{identity['identity_id']}")
+    if identity.get("is_managed_kb"):
+        st.caption(f"钉死版本：{identity['kb_version_id']} · 向量后端：{identity['vector_backend']}")
     if identity.get("index_mode") == "bm25":
         st.caption(f"索引模式：纯 BM25（零本地模型） · 片段：{identity['chunk_count']} · "
                    f"表格块：{identity['table_chunk_count']}")
+    elif identity.get("backend") == "deterministic":
+        st.caption(f"离线词项向量：{identity['model']} · {identity['dimension']} 维")
     elif identity.get("index_mode") == "hybrid":
         st.caption(f"云端 Embedding：{identity['model']} · {identity['dimension']} 维 · {identity['backend']}")
         st.caption(f"端点：{identity['endpoint_host']} · 文本版本：{identity['text_version']}")
@@ -437,6 +443,91 @@ def show_actual_mode(slot, record: dict) -> None:
                        f"输入 Token：{tokens if tokens is not None else '未返回'}")
 
 
+def _kb_action(action, *args, **kwargs):
+    try:
+        result = action(*args, **kwargs)
+    except (OSError, ValueError) as exc:
+        st.error(str(exc))
+        return
+    st.session_state["kb_action_result"] = result
+    st.rerun()
+
+
+def _submit_kb_pdf(kb, upload, version, filing_date, previous):
+    if upload is None:
+        st.warning("请先上传财报 PDF。")
+        return
+    try:
+        with TemporaryDirectory(prefix="financial-kb-upload-") as directory:
+            path = Path(directory) / Path(upload.name).name
+            path.write_bytes(upload.getbuffer())
+            if previous:
+                _kb_action(kb.correct, path, supersedes_doc_id=previous,
+                           filing_date=filing_date, report_version=version)
+            else:
+                _kb_action(kb.add, path, filing_date=filing_date)
+    except OSError as exc:
+        st.error(str(exc))
+
+
+def render_kb_management(kb):
+    receipt = st.session_state.pop("kb_action_result", None)
+    if receipt:
+        status = receipt.get("status")
+        if status == "failed":
+            st.error(f"入库任务失败。{receipt.get('error')} · {receipt['job_id']}")
+        elif status == "noop_duplicate":
+            st.info(f"noop_duplicate · 已登记 {receipt['doc_id']} · 当前版本 {receipt['kb_version_id']}")
+        else:
+            st.success(f"当前生效版本 {receipt['kb_version_id']}")
+    catalog = kb.status()
+    current = catalog["current"]
+    if current is None:
+        st.info("在侧边栏填写受管 KB 根目录。可用 manage_kb.py init 初始化或导入现有索引。")
+        return
+    st.caption(f"生效版本 {current['kb_version_id']} · {current['vector_backend']}")
+    versions = kb.versions()
+    documents = catalog["documents"]
+    active = {doc["doc_id"]: doc["document_title"] or doc["doc_id"]
+              for doc in documents if doc["status"] == "active"}
+    st.subheader("文档台账")
+    st.dataframe([{key: doc.get(key) for key in ("doc_id", "company", "report_year", "report_version",
+                                                "filing_date", "status", "deprecation_reason")} for doc in documents],
+                 hide_index=True)
+    st.subheader("上传报告")
+    operation = st.radio("报告操作", ["新增", "更正 / 重述"], key="kb_upload_operation", horizontal=True)
+    with st.form("kb_add_report"):
+        upload = st.file_uploader("上传 PDF", type=["pdf"], key="kb_upload")
+        date = st.text_input("披露日期（YYYY-MM-DD）", key="kb_filing_date").strip() or None
+        prior, version = None, "original"
+        if operation == "更正 / 重述" and active:
+            prior = st.selectbox("被更正报告", list(active), format_func=lambda doc_id: active[doc_id], key="kb_supersedes")
+            version = st.selectbox("报告版本", ["restated", "revised", "corrected"], key="kb_report_version")
+        if st.form_submit_button("提交入库", disabled=operation != "新增" and prior is None):
+            _submit_kb_pdf(kb, upload, version, date, prior)
+    if active:
+        with st.form("kb_deprecate"):
+            document = st.selectbox("停用文档", list(active), format_func=lambda doc_id: active[doc_id], key="kb_deprecate_doc")
+            reason = st.text_input("停用原因")
+            if st.form_submit_button("停用并发布"):
+                _kb_action(kb.deprecate, document, reason=reason)
+    st.subheader("版本历史")
+    st.dataframe(versions, hide_index=True)
+    historical = [row["kb_version_id"] for row in versions if not row["current"]]
+    if historical:
+        selected = st.selectbox("回滚到历史快照", historical, key="kb_rollback_version")
+        if st.button("回滚并生效", key="kb_rollback"):
+            _kb_action(kb.rollback, selected)
+    st.subheader("入库任务")
+    st.dataframe([{key: row.get(key) for key in ("job_id", "operation", "status", "failed_phase",
+                                               "updated_at", "error")} for row in catalog["jobs"]], hide_index=True)
+    pending = [row["job_id"] for row in catalog["jobs"] if row["status"] not in {"published", "noop_duplicate"}]
+    if pending:
+        job_id = st.selectbox("待恢复任务", pending, key="kb_resume_job")
+        if st.button("恢复入库", key="kb_resume"):
+            _kb_action(kb.resume, job_id)
+
+
 def main() -> None:
     """启动 Streamlit 页面。"""
     st.set_page_config(page_title="金融研报 RAG Demo", layout="wide")
@@ -452,13 +543,20 @@ def main() -> None:
         st.header("运行配置")
         selected_directory = st.text_input(
             "索引目录", value=str(default_index_dir(ROOT)), key="index_directory",
-            help="默认发现正式索引。此处可以改为其他已建好的索引目录。",
+            help="可选择既有索引目录或受管知识库根目录。",
         )
+        selected_path = (ROOT / Path(selected_directory).expanduser()).resolve()
+        kb = KnowledgeBase(selected_path)
         try:
-            selected_path = Path(selected_directory).expanduser()
-            if not selected_path.is_absolute():
-                selected_path = ROOT / selected_path
-            identity = read_index_identity(selected_path)
+            pinned_version = None
+            if (selected_path / "current.json").is_file():
+                versions = kb.versions()
+                pinned_version = st.selectbox("知识库版本", [None, *[row["kb_version_id"] for row in versions]],
+                                              format_func=lambda value: value or "当前生效版本",
+                                              key="kb_version")
+            identity = read_index_identity(selected_path, kb_version=pinned_version)
+            if identity.get("kb_root"):
+                kb = KnowledgeBase(identity["kb_root"])
             render_index_identity(identity)
             if identity["fact_chunk_count"]:
                 st.caption("完整证据上下文预算：4096 tokens（包含引用头；超预算整块跳过）。")
@@ -491,6 +589,19 @@ def main() -> None:
         timeout = st.number_input("超时秒数", min_value=10, max_value=300, value=90, step=10)
         st.caption(f"DeepSeek 模型：{model}")
 
+    qa, management = st.tabs(["财报问答", "知识库管理"])
+    with management:
+        try:
+            render_kb_management(kb)
+        except (ValueError, OSError) as exc:
+            st.error(str(exc))
+    with qa:
+        render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, registry_text,
+                  version_registry, dry_run, agent_mode, max_agent_steps, model, timeout)
+
+
+def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, registry_text,
+              version_registry, dry_run, agent_mode, max_agent_steps, model, timeout):
     samples = sample_questions()
     st.subheader("示例问题")
     cols = st.columns(len(samples))

@@ -9,6 +9,7 @@ import threading
 import uuid
 
 from financial_report_rag.generation.context_formatter import ContextFormatConfig, format_contexts
+from .index_identity import read_index_identity, snapshot_trace_fields
 from .evidence import assess_query_coverage, configure_context_for_index
 from .routed_retriever import RoutedRetrievalOutput, RoutedRetriever, normalize_question_type
 
@@ -16,13 +17,20 @@ from .routed_retriever import RoutedRetrievalOutput, RoutedRetriever, normalize_
 _QUERY_LOCK_INITIALIZATION = threading.Lock()
 
 
-def run_evidence_query(retriever, query: str, question_type: str = "fact", *, index_identity: dict, retrieve=None,
+def run_evidence_query(retriever, query: str, question_type: str = "fact", *, index_identity: dict | None = None, retrieve=None,
                        question_id="demo_001", context_config=None, observation=None,
                        as_of_date=None, version_registry=None, _fixed_coverage=None) -> dict:
     """Use one coverage decision for candidate selection and evidence validation."""
     # Streamlit caches retrievers across sessions. Keep this call's request-list
     # boundary, retrieval and context assembly together; otherwise another query
     # can append receipts between the start offset and the final usage snapshot.
+    version = getattr(retriever, "kb_version_id", None)
+    if index_identity is None:
+        index_identity = read_index_identity(retriever.index_dir) if version else {}
+    if index_identity.get("kb_version_id") != version:
+        raise ValueError("问答索引身份与检索器的 KB 版本不一致")
+    if version and index_identity.get("snapshot_dir") != str(retriever.index_dir):
+        raise ValueError("问答引用与检索器须来自同一 KB 快照")
     with _QUERY_LOCK_INITIALIZATION:
         lock = getattr(retriever, "_evidence_query_lock", None)
         if lock is None:
@@ -122,7 +130,9 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
     if usage is None:
         usage = _embedding_usage(retriever, embedder, request_start)
     retrieval_trace = getattr(routed, "trace", {})
-    record = {"schema": "financial.query_evidence_flow.v1", "index_identity": index_identity,
+    record = {
+        **snapshot_trace_fields(index_identity),
+        "schema": "financial.query_evidence_flow.v1", "index_identity": index_identity,
               "query": query, "question_type": routed.question_type, "strategy": routed.strategy,
               "context": formatted.text, "references": formatted.references, "token_count": formatted.token_count,
               "skipped": formatted.skipped, "embedding_usage": usage,

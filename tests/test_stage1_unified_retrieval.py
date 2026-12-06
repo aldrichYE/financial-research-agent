@@ -46,7 +46,7 @@ class Stage1RetrievalTests(unittest.TestCase):
             return RoutedRetriever(RoutedRetrieverConfig(**settings), RoutedRetrievalConfig(fact_top_k=fact_top_k))
 
     def test_default_bm25_does_not_initialize_dense_resources(self):
-        with patch(f"{ROUTED}.FlagEmbeddingModel") as embed, patch(f"{ROUTED}.load_faiss_index") as faiss:
+        with patch(f"{ROUTED}.FlagEmbeddingModel") as embed, patch(f"{ROUTED}.open_vector_store") as faiss:
             output = self.retriever().retrieve("revenue")
         embed.assert_not_called()
         faiss.assert_not_called()
@@ -54,7 +54,7 @@ class Stage1RetrievalTests(unittest.TestCase):
 
     def test_auto_falls_back_if_ollama_is_unreachable(self):
         with patch(f"{ROUTED}.FlagEmbeddingModel", side_effect=URLError(ConnectionRefusedError(61, "Connection refused"))), \
-             patch(f"{ROUTED}.load_faiss_index") as faiss:
+             patch(f"{ROUTED}.open_vector_store") as faiss:
             retriever = self.retriever("auto")
             output = run_evidence_query(retriever, "revenue", index_identity={})
         faiss.assert_not_called()

@@ -196,13 +196,11 @@ class BM25Store:
         """初始化 BM25 索引对象。"""
         if len(chunks) != len(tokenized_corpus):
             raise ValueError("chunks 和 tokenized_corpus 数量必须一致")
-        if not chunks:
-            raise ValueError("BM25 语料不能为空")
         self.chunks = chunks
         self.tokenized_corpus = tokenized_corpus
         self.tokenizer = tokenizer
         self.include_source = include_source
-        self.bm25 = BM25Okapi(tokenized_corpus)
+        self.bm25 = BM25Okapi(tokenized_corpus) if chunks else None
         self._table_rows = []
         self._policy_rows: list[int] = []
         self._channels: dict[bool, tuple[list[dict], BM25Okapi] | None] = {}
@@ -259,6 +257,8 @@ class BM25Store:
 
     def search(self, query: str, top_k: int = 5) -> list[SearchResult]:
         """执行 BM25 检索并返回排序后的 chunk。"""
+        if not self.chunks:
+            return []
         query_tokens = tokenize_for_search(query, tokenizer=self.tokenizer)
         if not query_tokens:
             return []

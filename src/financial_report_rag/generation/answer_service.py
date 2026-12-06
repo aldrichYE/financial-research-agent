@@ -434,13 +434,23 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
     return result
 
 
-def answer_question(retriever_factory, query, question_type="auto", *, index_identity, client_factory,
+def answer_question(retriever_factory, query, question_type="auto", *, index_identity=None, client_factory,
+                    index_dir=None, kb_version=None,
                     question_id="demo_001", context_config=None, summary_config=None, dry_run=False,
                     as_of_date=None, version_registry=None, agent_mode="off", max_agent_steps=2):
     """Run one query and optionally supplement a grounded answer within its original scope."""
     from ..agent.bounded_agent import run_bounded_agent, validate_agent_options
+    from ..retrieval.index_identity import read_index_identity, snapshot_trace_fields
+    from ..retrieval.routed_retriever import RoutedRetriever, RoutedRetrieverConfig
 
     validate_agent_options(agent_mode, max_agent_steps)
+    index_identity = index_identity or {}
+    if index_dir is not None:
+        if index_identity:
+            raise ValueError("请提供索引目录或已钉死的索引身份，其一即可")
+        index_identity = read_index_identity(index_dir, kb_version=kb_version)
+    elif kb_version is not None:
+        raise ValueError("kb_version 需要 KB 根目录")
     observation = {}
     requested_type = question_type
     classify_ms = None
@@ -467,13 +477,21 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
             return answer_from_evidence(query, question_type, merged, client_factory=client_factory,
                                         summary_config=summary_config, answer_engine=result.get("answer_engine"))
 
-        return run_bounded_agent(result, execution, query=query, agent_mode=agent_mode, max_agent_steps=max_agent_steps,
-                                 dry_run=dry_run, search=search, answer=answer, snapshot=snapshot)
+        result, execution = run_bounded_agent(
+            result, execution, query=query, agent_mode=agent_mode, max_agent_steps=max_agent_steps,
+            dry_run=dry_run, search=search, answer=answer, snapshot=snapshot)
+        result.update(snapshot_trace_fields(index_identity))
+        return result, execution
 
     try:
-        retriever = retriever_factory()
+        if index_dir is not None:
+            kwargs = RoutedRetrieverConfig(index_dir=index_identity["index_dir"])
+            retriever = retriever_factory(kwargs) if retriever_factory else RoutedRetriever(kwargs)
+        else:
+            retriever = retriever_factory()
         if agent_mode == "auto" and hasattr(retriever, "_is_cloud_index") and (
-                retriever.config.retrieval_mode != "bm25" and not retriever._is_cloud_index()):
+                retriever.config.retrieval_mode != "bm25" and not retriever._is_cloud_index()
+                and not getattr(retriever, "kb_version_id", None)):
             raise EmbeddingUnavailableError("受控补检只支持 BM25 或已登记的云端混合索引")
         classify_started = time.perf_counter()
         if question_type == "auto":

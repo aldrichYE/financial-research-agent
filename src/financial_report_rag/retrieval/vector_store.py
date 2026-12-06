@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, List
+from typing import Iterable, List, Protocol
 
 import numpy as np
 
@@ -16,6 +17,18 @@ class SearchResult:
     score: float
     rank: int
     chunk: dict
+
+
+class VectorStore(Protocol):
+    """Read-only dense search over one ordered chunk inventory."""
+
+    backend_name: str
+    dimension: int
+
+    def count(self) -> int: ...
+    def search(self, query_vector, top_k: int, filters: Mapping | None = None) -> list[SearchResult]: ...
+    def verify_integrity(self, expected_chunk_ids: Sequence[str]) -> None: ...
+    def close(self) -> None: ...
 
 
 @dataclass

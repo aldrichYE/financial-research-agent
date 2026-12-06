@@ -51,6 +51,25 @@ def _contains(text, token):
     return _text(token) in _text(text)
 
 
+class VerifiedSourcePages(dict):
+    """Physical PDF page counts and original filenames, keyed by verified source path."""
+
+    def __init__(self):
+        super().__init__()
+        self.filenames = {}
+
+
+def _source_filename(block):
+    return block.get("registered_source_filename") or Path(block.get("source", "")).name
+
+
+def _named_block(block, pdf_pages):
+    filename = getattr(pdf_pages, "filenames", {}).get(block.get("source"))
+    if filename:
+        return {**block, "registered_source_filename": filename}
+    return {k: v for k, v in block.items() if k != "registered_source_filename"}
+
+
 def _valid_reference(ref, pdf_pages):
     if not isinstance(ref, dict):
         return False
@@ -90,7 +109,7 @@ def _source_evidence(source, blocks):
     eligible = []
     matched = False
     for variant in (source, *source.get("alternatives", [])):
-        texts = [b["text"] for b in blocks if Path(b.get("source", "")).name == source["filename"]
+        texts = [b["text"] for b in blocks if _source_filename(b) == source["filename"]
                  and set(b.get("pages", [])).intersection(variant["pages"])]
         eligible.extend(texts)
         tokens = [*variant.get("tokens", [])]
@@ -107,7 +126,7 @@ def _gold_evidence(case, pred, pdf_pages):
     sources = case.get("expected_sources", [])
     if not tokens and not sources:
         return None, [], []
-    blocks = [b for b in pred.get("context_evidence", []) if _valid_reference(b, pdf_pages)]
+    blocks = [_named_block(b, pdf_pages) for b in pred.get("context_evidence", []) if _valid_reference(b, pdf_pages)]
     missing_sources, eligible_texts = [], []
     covered = set()
     for source in sources:
@@ -314,15 +333,16 @@ def _analysis_ok(case, pred, blocks):
     return all(_contains(points, token) for token in case.get("expected_analysis_tokens", []))
 
 
-def _wrong_retrieval_scope(case, pred):
+def _wrong_retrieval_scope(case, pred, pdf_pages):
     """Use positive evidence of a conflicting scope/year, not merely a missed page."""
     expected = {s["filename"] for s in case.get("expected_sources", [])}
     valid_scopes = {_scope(v.get("scope")) for v in case.get("expected_values", [])} - {""}
     meaningful = [str(t) for t in case.get("expected_retrieval_tokens", [])
                   if len(str(t)) >= 4 and re.search(r"[\u4e00-\u9fff]", str(t))]
     meaningful.extend(label for value in case.get("expected_values", []) for label in value.get("labels", []))
-    for block in pred.get("context_evidence", []):
-        filename = Path(block.get("source", "")).name
+    blocks = [_named_block(b, pdf_pages) for b in pred.get("context_evidence", [])]
+    for block in blocks:
+        filename = _source_filename(block)
         actual_scope = _scope(block.get("statement_scope"))
         if (filename in expected and actual_scope and valid_scopes and actual_scope not in valid_scopes
                 and (any(_contains(block.get("text", ""), term) for term in meaningful)
@@ -336,8 +356,8 @@ def _wrong_retrieval_scope(case, pred):
         if year and filename not in expected:
             prefix = filename[:year.start()]
             if prefix and any(s.startswith(prefix) for s in expected) and not any(
-                    Path(b.get("source", "")).name in expected and Path(b.get("source", "")).name.startswith(prefix)
-                    for b in pred.get("context_evidence", [])):
+                    _source_filename(b) in expected and _source_filename(b).startswith(prefix)
+                    for b in blocks):
                 return True
     return False
 
@@ -351,7 +371,7 @@ def score_case(case, prediction, *, dry_run, pdf_pages, require_zero_embedding=T
         top5 = pred["selected_child_results"][:5]
         top5_hit, _, _ = _gold_evidence(case, {"context_evidence": top5,
                                               "context_text": "\n".join(b.get("text", "") for b in top5)}, pdf_pages)
-    blocks = {_ref_key(b.get("ref_id")): b for b in pred.get("context_evidence", [])}
+    blocks = {_ref_key(b.get("ref_id")): _named_block(b, pdf_pages) for b in pred.get("context_evidence", [])}
     zero = case.get("expect_zero_retrieval", False)
     zero_ok = (pred.get("retrieval_calls") == 0 and pred.get("generation_requests") == 0
                and status == "not_found" and not pred.get("context_references")) if zero else None
@@ -392,7 +412,7 @@ def score_case(case, prediction, *, dry_run, pdf_pages, require_zero_embedding=T
             cause = "negative_guard_violation"
         elif zero_embedding is False:
             cause = "citation_or_protocol_error"
-        elif wrong_binding or (hit is False and _wrong_retrieval_scope(case, pred)):
+        elif wrong_binding or (hit is False and _wrong_retrieval_scope(case, pred, pdf_pages)):
             cause = "scope_or_period_mismatch"
         elif hit is False:
             cause = "retrieval_miss_synonym_or_lexical"

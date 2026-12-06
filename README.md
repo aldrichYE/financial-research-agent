@@ -89,6 +89,37 @@ python scripts/generation/generate_answers.py --index-dir "$HYBRID_INDEX" \
 - `--dry-run` 跳过 DeepSeek 生成。云端模式仍会编码查询；BM25 dry-run 可完全离线。
 - 真实对照使用同一题集分别运行 `--index-dir "$BM25_INDEX" --retrieval-mode bm25` 和 `--index-dir "$HYBRID_INDEX" --retrieval-mode hybrid`，检查报告中的实际模式和 Top5／最终证据命中。
 
+## 受管知识库与版本快照
+
+既有索引可直接查询。需要添加报告、更正重述或停用文档时，在新目录初始化受管 KB。以下命令将现有混合索引的向量直接导入本机 Qdrant 并复制原 PDF，初始化无 Embedding 请求。
+
+```bash
+KB="$PWD/work/kb_auto"
+INDEX="$PWD/data/processed/hybrid_auto_2023_2025_v3_bailian_v4_1024/index"
+python scripts/retrieval/manage_kb.py --kb-root "$KB" init --from-index "$INDEX" --vector-backend qdrant
+python scripts/retrieval/manage_kb.py --kb-root "$KB" status --json
+FINANCIAL_RAG_INDEX_DIR="$KB" streamlit run demo/app.py
+```
+
+知识库管理标签页可登记新报告或更正版、停用、恢复失败任务和回滚。问答侧栏显示钉死的版本与向量后端，也可选历史快照。当前版本由 `current.json` 原子切换，问答及 Agent 补检沿用开始时的快照。每轮基准评测使用同一版本。
+
+```bash
+python scripts/retrieval/manage_kb.py --kb-root "$KB" add new-report.pdf --filing-date 2026-04-01
+python scripts/retrieval/manage_kb.py --kb-root "$KB" correct restated-report.pdf   --supersedes-doc-id "$DOC_ID" --filing-date 2026-08-15 --report-version restated
+python scripts/retrieval/manage_kb.py --kb-root "$KB" deprecate "$DOC_ID" --reason '发行人公告撤回'
+python scripts/retrieval/manage_kb.py --kb-root "$KB" resume "$JOB_ID"
+python scripts/retrieval/manage_kb.py --kb-root "$KB" versions
+python scripts/retrieval/manage_kb.py --kb-root "$KB" rollback "$KB_VERSION"
+python scripts/generation/generate_answers.py --index-dir "$KB" --kb-version "$KB_VERSION"   --as-of-date 2025-05-01 --retrieval-mode bm25 --dry-run   --query '比亚迪2024年末总资产是多少？' --output /tmp/kb-answer.jsonl
+python scripts/evaluation/run_benchmark.py --index-dir "$KB" --kb-version "$KB_VERSION" --dry-run
+```
+
+`--kb-version` 选择整个历史知识库版本，`--as-of-date` 在该版本中按披露日筛选财报。导入时沿用原索引登记的披露日期。若旧索引未登记披露日，指定截止时点时会保守排除这些文档。重复上传活跃 PDF 返回 `noop_duplicate`，停用将文档从新快照的检索、父子证据及引用清单中移除，历史快照与受管原件保留供回溯。
+
+- `bm25` 支持纯离线入库与查询。`faiss` 或本机 `qdrant` 可使用已登记云端向量。Qdrant 本机模式存储于快照的 `qdrant/`，无需 Docker 或守护进程。每个本机读句柄使用私有的磁盘副本以适配嵌入式客户端的独占锁。
+- 远端 Qdrant 通过 `init --vector-backend qdrant --qdrant-url https://your-qdrant.example` 配置，密钥从 `QDRANT_API_KEY` 读取，版本使用独立集合。应为应用分配独立的受管库目录与访问凭据。
+- 空向量库可用 `--embedding deterministic` 运行零付费验收。该模式使用词项哈希。百炼索引新增或更正时，仅向量化缓存未命中的输入。若从纯 BM25 索引启用向量，请显式选择 `--embedding cloud` 或 `--embedding deterministic`。
+
 ## 历史时点与反馈回归
 
 页面侧栏的「截止时点」只使用当日或此前已经登记披露的有效报告。选择截止日时，缺少可核验披露日的报告会被排除。版本登记表按索引中的 `doc_id` 填写，可用 `documents` 包装。单个条目可填写 `report_version`、`version_rank`、`filing_date`、`status`、`supersedes_doc_id` 和 `restatement_note`。省略截止日及额外登记表时，既有无版本元数据的索引沿用原检索行为。
