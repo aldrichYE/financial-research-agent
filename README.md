@@ -7,9 +7,9 @@
 **1. 安装依赖，配置生成凭据。** 在项目根目录运行。只检索时可跳过 `.env`。
 
 ```bash
-python3 -m venv .venv
+python3.12 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt
+python -m pip install -r requirements-runtime.txt
 ```
 
 如需生成，在本机忽略的 `.env` 中设置：
@@ -34,6 +34,8 @@ export FINANCIAL_RAG_INDEX_DIR="$PWD/data/processed/bm25_my_reports/index"
 ```
 
 索引按 `FINANCIAL_RAG_INDEX_DIR`、已完成的百炼混合索引、v3 纯 BM25、最近完成的纯 BM25、旧索引的顺序发现。Git 工作树也会查主检出的数据目录。CLI `--index-dir` 和页面侧栏可覆盖默认选择。
+
+启动前可用 `python -B scripts/ci/check_runtime.py --index-dir "$FINANCIAL_RAG_INDEX_DIR"` 核对 Python、依赖及索引身份。受管 KB 可追加 `--kb-version` 验证历史快照。预检仅报告凭据是否配置。
 
 **3. 打开页面或运行 CLI。** 页面默认只检索，可点击事实、计算、对比、原因解释和越期示例。查看证据后取消“只检索证据”即可调用 DeepSeek。
 
@@ -195,6 +197,48 @@ python scripts/governance/manage_ops.py --kb-root "$KB" rollout-rollback --reaso
 - `--candidate-only` 将完整快照登记为候选，保留稳定指针。默认门禁用冻结 24+8 题执行 BM25 dry-run，支持 CLI 重复传 `--eval` 或在服务端用 `FINANCIAL_RAG_OPS_EVAL_FILES` 配置本地回归集。签名门禁单绑定基线、候选及清单哈希。
 - 活跃灰度中按会话粘性分流，显式 `kb_version` 优先；无会话时使用请求 ID。回滚停止灰度，晋升原子更新正式指针。发生版本切换的后续追问只继承当前版本的历史槽位。晋升要求当次灰度的真实运行样本达到 SLO，dry-run 单列记账。
 - 自动回滚由 `rollout-evaluate --auto-rollback` 或同名受鉴权 API 评估触发。HTTP 治理端点需要配置 `FINANCIAL_RAG_API_TOKEN`，并沿用现有服务限流和请求 ID。
+
+## 发布检查与容量测试
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -B scripts/ci/run_release_checks.py --mode offline
+python -B scripts/evaluation/benchmark_capacity.py --index-dir "$HYBRID_INDEX" --output-dir "$NEW_RUN_DIR"
+```
+
+GitHub CI 在 push 和 pull request 运行同一离线门禁。离线模式阻断 Python 出站网络，运行正式测试、源码检查和 Trace 复放。找到冻结 BM25 索引后会执行 24+8 题 dry-run。复验零漂移需同时传入 v3.0 的 `--baseline-benchmark-dir` 和 `--baseline-holdout-dir`。独立的 `--mode live-smoke` 要求显式运行及两种云端密钥，最多各发送一次最小探针。
+
+容量脚本以 6,460 块 Hybrid 索引导入独立的 Qdrant Local 与 FAISS 受管 KB，启动 FastAPI 回环进程，记录并发 1、4、8、16 和后台入库时的分位延迟、吞吐量、RSS、租约命中与操作计时。默认使用可复现的离线生成与查询向量，输出 `capacity-baseline.json` 和 `CAPACITY_REPORT.md`。将测得的容量用作相同硬件、线程及负载下的基线。
+
+## 快照回收、备份与恢复
+
+```bash
+python scripts/retrieval/manage_kb.py --kb-root "$KB" gc --dry-run --retain-recent 3 --json
+python scripts/retrieval/manage_kb.py --kb-root "$KB" gc --retain-recent 3 --json
+python scripts/retrieval/manage_kb.py --kb-root "$KB" backup "$NEW_BACKUP" --include-ops --json
+python scripts/retrieval/manage_kb.py --kb-root "$NEW_KB" restore "$NEW_BACKUP" --json
+python -B scripts/ci/check_runtime.py --index-dir "$NEW_KB"
+```
+
+- 先预览拟退役的版本、暂存任务及预计字节数。GC 保护当前与活跃灰度版本、在途租约、近期发布版、有效门禁及未完结反馈或采样引用版。可恢复入库任务和依赖的快照一并保留。退役审计与目录骨架留在 `.gc_retired/`，回收的是清单内的文件。命令与 FastAPI 同机使用时，它们须指向同一套治理数据。可通过 `--ops-db`、`--feedback-dir`、`--gates-dir`、`--sample-pool` 指明位置。
+- API 提供 `GET /v1/ops/gc/preview?retain_recent=3` 与 `POST /v1/ops/gc`，执行端点接受 `{"retain_recent":3}`。两者均沿用治理端点的 Bearer 鉴权、限流和请求 ID。
+- 备份包含保留快照、原件、可恢复任务与缓存。 `--include-ops` 归档可用的会话、遥测、反馈、Trace 和发布门禁。SQLite 通过热备 API 单库快照读取。恢复核对备份文件哈希、重定位原件与快照路径、核对全部快照后发布全新 KB 目录。只恢复可信备份，BM25 是本机 pickle 格式。远端 Qdrant 的集合须由其运维工具单独备份。
+- 以恢复出的运行账本启动 API 时，分别将 `FINANCIAL_RAG_SESSION_DB`、`FINANCIAL_RAG_OPS_DB` 与 `FINANCIAL_RAG_FEEDBACK_DIR` 指向新 KB 的 `ops/sessions.sqlite`、`ops/ops.sqlite` 与 `ops/feedback`。恢复出的未完成任务可通过 `manage_kb.py --kb-root "$NEW_KB" resume "$JOB_ID"` 续跑。
+
+## v4.0-M1 可追溯财务事实
+
+受管 KB 的新快照登记 `facts.sqlite`，支持营业收入、营业成本、净利润、归母净利润、资产总计、负债合计、经营现金流净额和研发费用。原科目、报表口径、年度列、币种单位、物理页和原文行随每个观测保存。空白格和列期不明确的金额不参与计算。比较列和重述保留供查询时仲裁，历史时点查询需要已登记的披露日。
+
+```bash
+python scripts/retrieval/manage_kb.py --kb-root "$NEW_KB" init \
+  --from-index "$HYBRID_INDEX" --vector-backend qdrant --json
+python scripts/generation/generate_answers.py --index-dir "$NEW_KB" \
+  --retrieval-mode bm25 --dry-run \
+  --query '上汽集团2024年合并经营活动产生的现金流量净额是多少？' \
+  --output "$NEW_ANSWER_JSONL"
+```
+
+计划只允许登记的公司、期间、科目和计算，数字通过参数化只读查询与 Python `Decimal` 计算签发。解释类问题用同一个快照和 `as_of_date` 检索已选公司，分别展示可追溯数字、已核验原文与缺口。Streamlit、CLI JSONL 和 FastAPI（含 SSE 最终负载）使用同一 `fact_layer` 结果。设置 `--dry-run` 和 BM25 可以取结构化结果并预览解释证据。未识别的问法或旧快照仍走文档问答。
 
 ## 冻结评测
 

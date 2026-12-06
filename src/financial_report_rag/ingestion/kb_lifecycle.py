@@ -15,6 +15,7 @@ import numpy as np
 import pymupdf
 
 from . import bm25_corpus, hybrid_index
+from ..facts.fact_store import build_fact_store, verify_fact_store
 from ..retrieval.bm25_store import BM25Store, is_table_chunk
 from ..retrieval.deterministic_vectors import DIMENSION, MODEL, DeterministicVectors
 from ..retrieval.embeddings import CLOUD_BACKEND, CLOUD_MODEL, EmbeddingConfig, cloud_embedding_config, prepare_embedding_text
@@ -119,6 +120,8 @@ def _dates_and_links(catalog):
 
 def _manifest_files(directory, spec):
     names = ["bm25.pkl", "catalog.json", "chunks_meta.jsonl"]
+    if (directory / "facts.sqlite").is_file():
+        names.append("facts.sqlite")
     if spec["backend"] == "faiss":
         names.extend((spec["index_file"], "vector_chunk_ids.json"))
     elif spec["backend"] == "qdrant" and spec["storage_mode"] == "local":
@@ -127,7 +130,7 @@ def _manifest_files(directory, spec):
     return {name: _file_hash(directory / name) for name in names}
 
 
-def verify_snapshot_consistency(snapshot_dir):
+def verify_snapshot_consistency(snapshot_dir, *, relocated_documents=None):
     """Read all stores and require one closed evidence graph before publication."""
     directory = Path(snapshot_dir).resolve()
     identity = read_index_identity(directory)
@@ -155,6 +158,11 @@ def verify_snapshot_consistency(snapshot_dir):
     for key, row in active.items():
         pdf = Path(row["stored_pdf"])
         _name(row.get("source_filename", pdf.name))
+        if relocated_documents:
+            final, staged = relocated_documents
+            if pdf.parent != final:
+                raise KBValidationError(f"恢复快照的原 PDF 路径越界：{key}")
+            pdf = staged / pdf.name
         if pdf.name != f"{_name(key)}.pdf" or _file_hash(pdf) != row["source_sha256"]:
             raise KBValidationError(f"原 PDF 不存在或哈希错误：{key}")
         with pymupdf.open(pdf) as document:
@@ -180,13 +188,20 @@ def verify_snapshot_consistency(snapshot_dir):
     if expected_links != actual_links or covered != set(active):
         raise KBValidationError("父子或活跃文档存在悬空映射")
 
+    facts = None
+    if identity.get("financial_facts_path"):
+        facts = verify_fact_store(directory / "facts.sqlite", kb_version_id=manifest["kb_version_id"],
+                                 chunks=chunks, catalog=catalog, relocated_documents=relocated_documents)
+        if facts != manifest["financial_facts"]["counts"]:
+            raise KBValidationError("财务事实计数与快照登记不匹配")
     vector = manifest["vector_store"]["backend"]
     if vector != "bm25":
         with closing(open_vector_store(directory, manifest, chunks=chunks)) as store:
             if store.dimension != identity["dimension"]:
                 raise KBValidationError("向量实际维度与快照登记不一致")
             store.verify_integrity(chunk_ids)
-    return {"doc_count": len(covered), "chunk_count": len(chunks), "vector_backend": vector}
+    return {"doc_count": len(covered), "chunk_count": len(chunks), "vector_backend": vector,
+            **({"financial_facts": facts} if facts is not None else {})}
 
 
 class KnowledgeBase:
@@ -238,8 +253,10 @@ class KnowledgeBase:
             if (kind == "init") != (pointer is None):
                 raise KBValidationError("KB 已存在或尚未初始化")
             current = pointer["kb_version_id"] if pointer else None
-            counter = max((int(path.name.split("_")[1][1:]) for path in (self.root / "snapshots").iterdir()
-                           if KB_VERSION_RE.fullmatch(path.name)), default=0)
+            seen = {path.name for path in (self.root / "snapshots").iterdir()}
+            seen.update(row.get("kb_version_id", "") for row in read_kb_history(self.root))
+            counter = max((int(version.split("_")[1][1:]) for version in seen
+                           if KB_VERSION_RE.fullmatch(version)), default=0)
             job_id = job_id or uuid4().hex
             if self._job_path(job_id).exists():
                 raise KBValidationError("入库任务已存在")
@@ -311,7 +328,8 @@ class KnowledgeBase:
                  **{field: manifest.get(field) for field in ("parent_version_id", "published_at", "chunk_count")},
                  "doc_count": len(manifest["documents"]), "vector_backend": manifest["vector_store"]["backend"]}
                 for version in sorted(ids, reverse=True)
-                if (manifest := _read(self.root / "snapshots" / version / "index_manifest.json"))]
+                if (path := self.root / "snapshots" / version / "index_manifest.json").is_file()
+                and (manifest := _read(path))]
 
     def rollback(self, kb_version_id):
         with self._writer():
@@ -469,6 +487,8 @@ class KnowledgeBase:
         save_chunk_metadata(all_chunks, staged / "chunks_meta.jsonl")
         BM25Store(all_chunks, token_rows, tokenizer, include_source).save(staged / "bm25.pkl")
         _write(staged / "catalog.json", catalog)
+        fact_counts = build_fact_store(staged / "facts.sqlite", kb_version_id=job["target_version_id"],
+                                       chunks=all_chunks, catalog=catalog)
         table_count = sum(is_table_chunk(chunk) for chunk in all_chunks)
         manifest = {"schema": HYBRID_INDEX_SCHEMA if embedding else BM25_INDEX_SCHEMA, "status": "complete",
                     "index_mode": "hybrid" if embedding else "bm25", "kb_version_id": job["target_version_id"],
@@ -476,6 +496,7 @@ class KnowledgeBase:
                     "documents": _active_documents(catalog), "vector_store": spec, "tokenizer": tokenizer,
                     "version_metadata": {"documents": _version_rows(catalog)},
                     "deprecated_doc_ids": sorted(key for key, row in catalog.items() if row["status"] == "deprecated"),
+                    "financial_facts": {"schema": "financial.fact_store.v1", "counts": fact_counts},
                     "chunk_count": len(all_chunks), "table_chunk_count": table_count,
                     "prose_chunk_count": len(all_chunks) - table_count}
         if embedding:

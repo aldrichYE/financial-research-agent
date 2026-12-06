@@ -103,6 +103,11 @@ def _file_hash(path: Path) -> str:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
+def index_identity_digest(identity):
+    payload = {key: value for key, value in identity.items() if key != "identity_id"}
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
 def read_kb_history(root):
     """Read committed JSONL records while allowing an interrupted final append."""
     path = root / "history.jsonl"
@@ -221,6 +226,14 @@ def read_index_identity(index_dir: str | Path, *, index_type: str = "flat", bm25
             raise ValueError("Qdrant 本机索引缺少 meta.json")
         artifacts.update(local_files)
     recorded_hashes = receipt.get("artifact_sha256") or {}
+    fact_store = receipt.get("financial_facts")
+    if fact_store is not None:
+        if (not managed or not isinstance(fact_store, dict) or fact_store.get("schema") != "financial.fact_store.v1"
+                or not isinstance(fact_store.get("counts"), dict) or "facts.sqlite" not in recorded_hashes):
+            raise ValueError("财务事实库的格式、计数或 SHA-256 登记无效")
+        artifacts["facts.sqlite"] = directory / "facts.sqlite"
+    elif managed and ("facts.sqlite" in recorded_hashes or (directory / "facts.sqlite").exists()):
+        raise ValueError("受管快照有未经登记的财务事实库")
     require_hashes = bm25_only or hybrid or receipt.get("schema") == "financial.mainline_index.v1"
     if require_hashes and not set(artifacts) <= set(recorded_hashes):
         raise ValueError("正式索引缺少必要的 artifact 哈希登记")
@@ -273,5 +286,7 @@ def read_index_identity(index_dir: str | Path, *, index_type: str = "flat", bm25
                         vector_backend=vector_backend, is_managed_kb=True)
     elif vector_backend == "qdrant":
         identity["vector_backend"] = vector_backend
-    identity["identity_id"] = hashlib.sha256(json.dumps(identity, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    if fact_store is not None:
+        identity.update(financial_facts_path=str(artifacts["facts.sqlite"]), financial_facts=fact_store)
+    identity["identity_id"] = index_identity_digest(identity)
     return identity
