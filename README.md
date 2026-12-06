@@ -102,6 +102,12 @@ python scripts/generation/generate_answers.py --dry-run --retrieval-mode bm25 \
 
 在答复下提交反馈会将评价与当前 Run ID 绑定。命令行可调用 `scripts/evaluation/manage_feedback.py --help`，依次使用 `submit`、`triage`、`mark-fixed`、`promote` 和 `verify`。日志和独立回归题默认保存在 `work/feedback/`。`promote --case-json` 接受与冻结题集相同的证据和预期字段。`verify --mode replay --verification-trace <文件> --verification-run-id <ID>` 可验证修复后已落盘的 Trace，`--mode dry-run` 只复测 BM25 证据，`--mode live` 会调用已配置的模型。
 
+## 十阶段 Trace 与受控补检
+
+正式 UI、生成 CLI 和评测 CLI 共用十阶段问答链路。UI 可下载 Trace，生成 CLI 用 `--trace-output` 新建 JSONL；评测目录会保存带确定性评分的 `traces.jsonl`。离线重放可选 `truncation`、`answer --dry-run` 或 `judge --eval <题集>`，直接使用 Trace 中已保存的证据。
+
+混合索引页面默认开启受控补检，CLI 默认关闭。用 `--agent-mode auto --max-agent-steps 2` 可启用。每一步至多检索两条去重查询，沿用原公司、口径和财报版本范围。越期、库外拒答、已确认空白子行及数学拒算会保留首轮结果。新证据仍经过原有引文和计算核验。Trace 顶层的 `agent_loop` 记录各轮与总用量，评测报告分列额外调用。
+
 ## 冻结评测
 
 以下命令使用同一套正式问答服务和确定性评分。每轮将原始预测、评分 JSON 与 Markdown 报告写入新时间戳目录 `work/eval_runs/`。去掉 `--dry-run` 会调用 DeepSeek，`--max-requests` 可限制请求数。由于两套金标的来源页绑定到指定原件，复测须使用收录这 9 份年报的 v3 索引。

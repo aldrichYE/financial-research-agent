@@ -60,6 +60,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--sleep-seconds", type=float, default=0.0)
 
+    parser.add_argument("--agent-mode", choices=["off", "auto"], default="off", help="是否按证据缺口执行受控补检。")
+    parser.add_argument("--max-agent-steps", type=int, choices=range(3), default=2, help="最多补检 0 至 2 步。")
     parser.add_argument("--as-of-date", help="只使用该日期已披露的有效报告，格式 YYYY-MM-DD。")
     parser.add_argument("--version-registry", type=Path, help="可选的报告版本登记表 JSON。")
     parser.add_argument("--index-dir", help="覆盖环境变量或默认发现的索引目录。")
@@ -215,7 +217,7 @@ def load_rows(path: Path) -> list[dict]:
     raise ValueError(f"不支持的评测集格式：{path}")
 
 
-def generate_one(question, retriever_factory, client_factory, identity, args):
+def generate_one(question, retriever_factory, client_factory, identity, args, *, remaining_requests=None):
     native = bool(identity.get("fact_chunk_count"))
     context_config = ContextFormatConfig(
         max_contexts=args.max_contexts,
@@ -225,11 +227,15 @@ def generate_one(question, retriever_factory, client_factory, identity, args):
     )
     summary = SummaryEvidenceConfig(max_points_per_context=args.summary_evidence_points_per_context,
                                    max_total_chars=args.summary_evidence_max_chars) if args.summary_evidence_pack else None
+    steps = getattr(args, "max_agent_steps", 2)
+    if remaining_requests is not None:
+        steps = min(steps, max(0, remaining_requests - 1))
     result, execution = answer_question(
         retriever_factory, question["query"], question["question_type"], index_identity=identity,
         client_factory=client_factory, question_id=question["question_id"], context_config=context_config,
         dry_run=args.dry_run, summary_config=summary, as_of_date=getattr(args, "as_of_date", None),
-        version_registry=getattr(args, "version_registry", None))
+        version_registry=getattr(args, "version_registry", None),
+        agent_mode=getattr(args, "agent_mode", "off"), max_agent_steps=steps)
     record = execution["record"] if execution else {}
     return {**result, "question_id": question["question_id"], "strategy": record.get("strategy"),
             "dry_run": args.dry_run, "generated_at": datetime.now().isoformat(timespec="seconds"),
@@ -295,7 +301,8 @@ def main() -> None:
         if not args.dry_run and args.max_requests is not None and used >= args.max_requests:
             print(f"生成预算已用 {used}/{args.max_requests}，剩余 {len(questions) - index + 1} 题未运行。")
             break
-        row = generate_one(question, retriever, client, identity, args)
+        remaining = args.max_requests - used if not args.dry_run and args.max_requests is not None else None
+        row = generate_one(question, retriever, client, identity, args, remaining_requests=remaining)
         used += row["generation_requests"]
         failed |= row["status"] == "error"
         write_jsonl(output_path, [row])

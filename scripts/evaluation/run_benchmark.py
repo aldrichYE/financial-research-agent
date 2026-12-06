@@ -76,12 +76,14 @@ def source_page_counts(identity):
     return counts
 
 
-def predict(question_id, query, retriever, identity, client_factory, dry_run, *, as_of_date=None, version_registry=None):
+def predict(question_id, query, retriever, identity, client_factory, dry_run, *, as_of_date=None,
+            version_registry=None, agent_mode="off", max_agent_steps=2):
     before = retriever.retrieval_calls
     started = time.perf_counter()
     result, execution = answer_question(
         lambda: retriever, query, "auto", question_id=question_id, index_identity=identity,
         client_factory=client_factory, dry_run=dry_run, as_of_date=as_of_date, version_registry=version_registry,
+        agent_mode=agent_mode, max_agent_steps=max_agent_steps,
     )
     record = execution["record"] if execution else {}
     stages = current_trace_stages(result["pipeline_trace"])
@@ -137,13 +139,37 @@ def run(args):
     rerank_batches, rerank_attempts, rerank_tokens = 0, 0, 0
     rerank_statuses = {}
     actual_modes = {}
+    agent_mode = getattr(args, "agent_mode", "off")
+    max_steps = getattr(args, "max_agent_steps", 2)
+    agent_stats = {"agent_triggered_count": 0, "steps_executed": 0, "extra_retrieval_calls": 0,
+                   "extra_embedding_batches": 0, "extra_rerank_batches": 0, "extra_generation_requests": 0}
     predictions_file = directory / "predictions.jsonl"
     with predictions_file.open("x", encoding="utf-8") as handle:
-        for case in cases:
+        for position, case in enumerate(cases):
             if not args.dry_run and used >= args.max_requests:
                 break
-            prediction = predict(case["question_id"], case["query"], retriever, identity, client_factory, args.dry_run)
+            # Reserve one answer per remaining question before spending the
+            # surplus on follow-ups within the existing global request limit.
+            options = {}
+            if agent_mode == "auto":
+                remaining = len(cases) - position
+                steps = max_steps if args.dry_run else min(max_steps, max(0, args.max_requests - used - remaining))
+                options = {"agent_mode": agent_mode, "max_agent_steps": steps}
+            prediction = predict(case["question_id"], case["query"], retriever, identity, client_factory, args.dry_run, **options)
             used += prediction["generation_requests"]
+            loop = prediction["pipeline_trace"].get("agent_loop") or {}
+            if loop.get("triggered"):
+                agent_stats["agent_triggered_count"] += 1
+                agent_stats["steps_executed"] += loop["steps_executed"]
+                baseline = current_trace_stages(loop["rounds"][0]["round_trace"])
+                before_retrieval = baseline["retrieval"]["output"]
+                before_rerank = baseline["rerank"]["output"]
+                totals = loop["totals"]
+                agent_stats["extra_retrieval_calls"] += totals["retrieval_calls"] - before_retrieval["retrieval_calls"]
+                agent_stats["extra_embedding_batches"] += totals["embedding_usage"]["request_count"] - (
+                    before_retrieval["embedding_usage"] or {}).get("request_count", 0)
+                agent_stats["extra_rerank_batches"] += totals["rerank_usage"]["batches"] - int(bool(before_rerank.get("attempts")))
+                agent_stats["extra_generation_requests"] += totals["generation_requests"] - baseline["answer"]["output"]["generation_requests"]
             actual = prediction.get("retrieval_mode_actual") or "error"
             actual_modes[actual] = actual_modes.get(actual, 0) + 1
             requests = (prediction.get("embedding_usage") or {}).get("requests", [])
@@ -157,7 +183,7 @@ def run(args):
             status = rerank.get("status") or ("skipped" if actual == "skipped" else "not_configured")
             rerank_statuses[status] = rerank_statuses.get(status, 0) + 1
             if rerank.get("attempts"):
-                rerank_batches += 1
+                rerank_batches += rerank.get("batches", 1)
                 rerank_attempts += rerank["attempts"]
                 tokens = rerank.get("total_tokens")
                 rerank_tokens = rerank_tokens + tokens if rerank_tokens is not None and tokens is not None else None
@@ -191,7 +217,8 @@ def run(args):
                       git_commit=commit.stdout.strip(), integration_candidate=candidate.stdout.strip() or None, dataset_size=len(cases), complete=len(cases) == len(results),
                       not_run=[c["question_id"] for c in cases[len(results):]], provider=args.provider,
                       model=model, retrieval_mode=args.retrieval_mode, max_requests=args.max_requests,
-                      retrieval_modes_actual=actual_modes, rerank_mode=rerank_mode,
+                      retrieval_modes_actual=actual_modes, rerank_mode=rerank_mode, agent_mode=agent_mode,
+                      max_agent_steps=max_steps, agent_usage=agent_stats,
                       rerank_usage={"batches": rerank_batches, "attempts": rerank_attempts,
                                     "total_tokens": rerank_tokens, "statuses": rerank_statuses},
                       embedding_usage={"batches": embedding_batches, "attempts": embedding_attempts,
@@ -207,6 +234,11 @@ def run(args):
                      f"输入 Token：{embedding_tokens if embedding_tokens is not None else '未返回'}。\n")
         handle.write(f"云端精排共 {rerank_batches} 批 / {rerank_attempts} 次尝试，"
                      f"Token：{rerank_tokens if rerank_tokens is not None else '未返回'}。\n")
+        handle.write("\n## 受控 Agent 补检统计\n\n")
+        handle.write(f"触发 {agent_stats['agent_triggered_count']} 题，补检 {agent_stats['steps_executed']} 步。"
+                     f"额外检索 {agent_stats['extra_retrieval_calls']} 次，"
+                     f"Embedding {agent_stats['extra_embedding_batches']} 批，精排 {agent_stats['extra_rerank_batches']} 批，"
+                     f"生成 {agent_stats['extra_generation_requests']} 次。\n")
         handle.write("\n## 十阶段错因汇总\n\n")
         handle.write("阶段计数 " + " / ".join(f"{stage} {count}"
                                                 for stage, count in evaluation["failed_stages"].items()) + "。\n\n")
@@ -221,6 +253,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--eval", type=Path, default=ROOT / "data/eval/auto_financial_benchmark_v1.jsonl")
     parser.add_argument("--index-dir", type=Path, required=True)
+    parser.add_argument("--agent-mode", choices=["off", "auto"], default="off")
+    parser.add_argument("--max-agent-steps", type=int, choices=range(3), default=2)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--provider", choices=["deepseek"], default="deepseek")
     parser.add_argument("--retrieval-mode", choices=["bm25", "dense", "auto", "hybrid"], default="bm25")
