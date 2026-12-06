@@ -21,9 +21,8 @@ from .evidence import assess_query_coverage, registered_documents, remove_uncove
 from .hybrid_retriever import HybridSearchResult
 from .hybrid_retriever import FusionMethod, fuse_results
 from .hybrid_retriever import result_key
-from .parent_document import ParentDocumentStore, SearchLikeResult, expand_results_to_parents, structure_rejection
-from .query_rewrite import plan_query
-from .reranker import CloudRerankError, CloudReranker, CrossEncoderReranker, RerankConfig, RerankResult
+from .parent_document import ParentDocumentStore, SearchLikeResult, expand_results_to_parents
+from .reranker import CrossEncoderReranker, RerankConfig, RerankResult
 from .vector_store import SearchResult, load_chunk_metadata, load_faiss_index, search_index
 
 
@@ -69,7 +68,6 @@ class RoutedRetrieverConfig:
     rrf_k: int = 60
     vector_higher_is_better: bool = True
     retrieval_mode: Literal["bm25", "dense", "auto", "hybrid"] = "bm25"
-    rerank_mode: Literal["off", "auto", "cloud"] | None = None
 
 
 @dataclass
@@ -116,7 +114,7 @@ class EmbeddingUnavailableError(RuntimeError):
 
 def retrieval_error_detail(exc: BaseException) -> str:
     """Describe known failures without exporting raw exception text or credentials."""
-    if isinstance(exc, (EmbeddingUnavailableError, CloudEmbeddingError, CloudRerankError)):
+    if isinstance(exc, (EmbeddingUnavailableError, CloudEmbeddingError)):
         return str(exc)
     if isinstance(exc, HTTPError):
         return f"HTTP {exc.code}"
@@ -179,70 +177,16 @@ _TABLE_SCOPE_WEIGHTS = {
 }
 
 
-def _unique_candidates(hits):
-    selected = {}
-    for hit in hits:
-        selected.setdefault(result_key(hit.chunk), hit)
-    return list(selected.values())
-
-
-def _annotate_hits(hits, parent_store):
-    return [replace(hit, chunk=parent_store.annotate(hit.chunk)) for hit in hits]
-
-
-def _general_candidates(store, dense, scope, lexical_queries, parent_store):
-    # Search one lexical pool per query and reuse the single query embedding.
-    # This lane has no year weighting, table quotas or statement penalties.
-    pool = _candidate_pool(store.chunks, 4, [scope])
-    lexical = _unique_candidates([
-        hit for query in dict.fromkeys(lexical_queries)
-        for hit in _scoped_results(store.search(query, top_k=pool), 4, scope)
-    ])
-    dense = _scoped_results(dense, 4, scope)
-    return fuse_results(dense, _annotate_hits(lexical, parent_store), top_k=4, method="rrf")
-
-
-def _semantic_slots(slots, quotas, targets, candidate_scores, protected_keys, statement_scope):
-    selected = []
-    for hits, quota, target, tables in zip(slots, quotas, targets, protected_keys, strict=True):
-        # Retain the targeted prefix as an anchor when semantic relevance is
-        # close. Every issuer is still cut to its own original slot budget.
-        original = {result_key(hit.chunk): index for index, hit in enumerate(hits)}
-        def priority(hit):
-            key = result_key(hit.chunk)
-            rank = original[key]
-            opposite_scope = statement_scope in {"consolidated_default", "consolidated_explicit"} and (
-                hit.chunk.get("effective_statement_scope") == "parent")
-            detail = hit.chunk.get("table_granularity") == "entity_detail"
-            score = candidate_scores.get(key)
-            penalty = .6 * opposite_scope + .4 * detail
-            return (score is None, rank if score is None else .66 * rank + .34 * score + penalty)
-
-        ranked = sorted(hits, key=priority)
-        anchors = [hit for hit in ranked if result_key(hit.chunk) in tables][:quota]
-        if len(slots) > 1 and target > quota:
-            numeric = [hit for hit in ranked if hit.chunk.get("table_kind") == "data"]
-            anchors = _unique_candidates([*anchors, *numeric])[:quota]
-            prose = [hit for hit in ranked if hit.chunk.get("table_kind") != "data"]
-            if prose:
-                anchors.append(prose[0])
-        prefix = _unique_candidates([*anchors, *ranked])[:target]
-        prefix_ids = {result_key(hit.chunk) for hit in prefix}
-        selected.append([hit for hit in ranked if result_key(hit.chunk) in prefix_ids]
-                        + [hit for hit in ranked if result_key(hit.chunk) not in prefix_ids])
-    return selected
-
-
 def _rank_report_candidates(hits, top_k, report_weights, statement_scope=None, table_quota=0):
     scope_weights = _TABLE_SCOPE_WEIGHTS.get(statement_scope, {})
     weighted = [
         replace(hit, score=hit.score * report_weights.get(hit.chunk.get("doc_id"), 1.0)
-                * scope_weights.get(hit.chunk.get("effective_statement_scope", hit.chunk.get("statement_scope")), 1.0))
+                * scope_weights.get(hit.chunk.get("statement_scope"), 1.0))
         for hit in hits
     ]
     # A default financial query uses parent-scope tables as backfill.
     ranked = sorted(weighted, key=lambda hit: (
-        statement_scope == "consolidated_default" and hit.chunk.get("effective_statement_scope", hit.chunk.get("statement_scope")) == "parent",
+        statement_scope == "consolidated_default" and hit.chunk.get("statement_scope") == "parent",
         -hit.score,
     ))
     if statement_scope == "both" and table_quota >= 2:
@@ -250,7 +194,7 @@ def _rank_report_candidates(hits, top_k, report_weights, statement_scope=None, t
         # be below every same-scope slice from the other statement.
         first = {}
         for hit in ranked:
-            scope = hit.chunk.get("effective_statement_scope", hit.chunk.get("statement_scope"))
+            scope = hit.chunk.get("statement_scope")
             if scope in {"consolidated", "parent"}:
                 first.setdefault(scope, hit)
                 if len(first) == 2:
@@ -310,20 +254,16 @@ class RoutedRetriever:
         self.route_config = route_config or RoutedRetrievalConfig()
         if self.config.retrieval_mode not in {"bm25", "dense", "auto", "hybrid"}:
             raise ValueError("retrieval_mode must be bm25, dense, auto or hybrid")
-        if self.config.rerank_mode not in {None, "off", "auto", "cloud"}:
-            raise ValueError("rerank_mode must be off, auto or cloud")
         self.base_dir = Path(base_dir) if base_dir else Path.cwd()
         self.index_dir = self._resolve_path(self.config.index_dir)
         self.bm25_path = self._resolve_path(self.config.bm25_path) if self.config.bm25_path else self.index_dir / "bm25.pkl"
         self.manifest = load_index_manifest(self.index_dir)
-        if self.config.rerank_mode is None:
-            self.config = replace(self.config, rerank_mode="auto" if self._is_cloud_index() else "off")
         self.metadata = load_chunk_metadata(self.index_dir / "chunks_meta.jsonl")
         self.documents = registered_documents(self.metadata)
         self.embedder = None
         self.index = None
         self.bm25_store = BM25Store.load(self.bm25_path)
-        self.parent_store = ParentDocumentStore(self.metadata, structured=self._is_cloud_index())
+        self.parent_store = ParentDocumentStore(self.metadata)
         self._reranker: CrossEncoderReranker | None = None
 
     def retrieve(self, query: str, question_type: str = "fact", *,
@@ -372,48 +312,20 @@ class RoutedRetriever:
         if actual in {"dense", "hybrid"}:
             vector_top_k = (len(metadata) if report_weights and (cloud or actual == "dense") else
                             _candidate_pool(metadata, slot_top_k, scopes))
-        advanced = cloud and actual == "hybrid" and dual_channel
         route_ms = (time.perf_counter() - route_started) * 1000
+        retrieval_started = time.perf_counter()
+        dense = self.vector_search(query, top_k=vector_top_k) if vector_top_k else []
+        if report_weights and (cloud or actual == "dense"):
+            dense_slots = [_rank_report_candidates(_scoped_results(dense, len(dense), scope), slot_top_k, report_weights)
+                           for scope in scopes]
+        else:
+            dense_slots = [_scoped_results(dense, slot_top_k, scope) for scope in scopes]
+
         rewrite_started = time.perf_counter()
-        plan = plan_query(query, coverage, kind) if advanced else None
         sanitized_query = (None if actual in {"dense", "skipped"} else
                            remove_uncovered_years(query, coverage["uncovered_years"]))
-        bm25_query = plan.bm25_query if plan else (expand_bm25_query(sanitized_query)
-                                                   if sanitized_query is not None else None)
+        bm25_query = expand_bm25_query(sanitized_query) if sanitized_query is not None else None
         rewrite_ms = (time.perf_counter() - rewrite_started) * 1000 if sanitized_query is not None else None
-        retrieval_started = time.perf_counter()
-        # Do not issue a second embedding for subqueries. They add independent
-        # lexical candidates without changing the dense model's original input.
-        dense = self.vector_search(plan.main_rewrite if plan else query, top_k=vector_top_k) if vector_top_k else []
-        if cloud:
-            dense = _annotate_hits(dense, self.parent_store)
-        blocked = {}
-        def structurally_eligible(hits):
-            if not advanced:
-                return hits
-            kept = []
-            for hit in hits:
-                reason = structure_rejection(hit.chunk, statement_scope, query)
-                if reason:
-                    blocked.setdefault(result_key(hit.chunk), {
-                        "chunk_id": hit.chunk.get("chunk_id"), "doc_id": hit.chunk.get("doc_id"),
-                        "pages": hit.chunk.get("pages"), "code": reason,
-                        "effective_statement_scope": hit.chunk.get("effective_statement_scope"),
-                        "inherited_from_page": hit.chunk.get("inherited_from_page"),
-                        "table_granularity": hit.chunk.get("table_granularity")})
-                else:
-                    kept.append(hit)
-            return kept
-
-        if advanced and allowed_doc_ids is not None:
-            dense = [hit for hit in dense if hit.chunk.get("doc_id") in allowed_doc_ids]
-        targeted_dense = structurally_eligible(dense)
-        if report_weights and (cloud or actual == "dense"):
-            dense_slots = [_rank_report_candidates(_scoped_results(targeted_dense, len(targeted_dense), scope),
-                                                   slot_top_k, report_weights) for scope in scopes]
-        else:
-            dense_slots = [_scoped_results(targeted_dense, slot_top_k, scope) for scope in scopes]
-
         prose_slots, table_slots, quotas = [], [], []
         if bm25_query is None:
             sparse_slots = [[] for _ in scopes]
@@ -425,10 +337,9 @@ class RoutedRetriever:
                 table_quota = min(target, self.route_config.table_channel_top_k, table_target)
                 prose = _rank_report_candidates(
                     store.search_prose(bm25_query, top_k=prose_pool, allowed_doc_ids=scope), slot_top_k, report_weights)
-                tables = store.search_tables(bm25_query, top_k=len(store.chunks), allowed_doc_ids=scope)
-                if advanced:
-                    tables = structurally_eligible(_annotate_hits(tables, self.parent_store))
-                tables = _rank_report_candidates(tables, slot_top_k, report_weights, statement_scope, table_quota)
+                tables = _rank_report_candidates(
+                    store.search_tables(bm25_query, top_k=len(store.chunks), allowed_doc_ids=scope),
+                    slot_top_k, report_weights, statement_scope, table_quota)
                 quota = min(len(tables), table_quota)
                 prose_slots.append(prose)
                 table_slots.append(tables)
@@ -469,25 +380,8 @@ class RoutedRetriever:
                 tables = [hit for hit in ranked if result_key(hit.chunk) in eligible]
                 ranked = _protect_table_prefix(ranked, tables, slot_targets[position], quota)
             fused_slots.append(ranked[:slot_top_k])
-        targeted_slots = fused_slots
-        general_slots = [[] for _ in scopes]
-        protected_keys = []
-        if advanced:
-            companies = list(groups) if grouped else [None]
-            for index, (company, scope) in enumerate(zip(companies, scopes, strict=True)):
-                subqueries = [sub.query for sub in plan.subqueries if sub.company in (None, company)]
-                general_slots[index] = _general_candidates(
-                    store, dense, scope, [*(expand_bm25_query(sub) for sub in subqueries), bm25_query], self.parent_store)
-            for targeted, tables, quota, limit in zip(targeted_slots, table_slots, quotas, slot_targets, strict=True):
-                table_ids = {result_key(hit.chunk) for hit in tables}
-                top_tables = [result_key(hit.chunk) for hit in targeted[:limit] if result_key(hit.chunk) in table_ids]
-                protected_keys.append(set(top_tables[:quota]))
-            fused_slots = [
-                _unique_candidates([*targeted[:limit], *structurally_eligible(general), *targeted[limit:]])
-                for targeted, general, limit in zip(targeted_slots, general_slots, slot_targets, strict=True)
-            ]
         fused = [replace(item, rank=rank) for rank, item in enumerate(_interleave(fused_slots), start=1)]
-        retrieval_ms = (time.perf_counter() - retrieval_started) * 1000
+        retrieval_ms = (time.perf_counter() - retrieval_started) * 1000 - (rewrite_ms or 0)
         trace = {"schema": "financial.routed_query_trace.v1", "query": query, "question_type": kind,
                  "sanitized_bm25_query": sanitized_query,
                  "stage_elapsed_ms": {"route": route_ms, "rewrite": rewrite_ms, "retrieval": retrieval_ms},
@@ -512,22 +406,7 @@ class RoutedRetriever:
                  "prose_candidates": trace_results(_interleave(prose_slots)),
                  "table_candidates": trace_results(_interleave(table_slots)),
                  "fused_before_compare": trace_results(fused)}
-        trace.update(rewrite_plan=asdict(plan) if plan else None,
-                     general_enabled=advanced,
-                     targeted_candidates=trace_results(_interleave(targeted_slots)),
-                     general_candidates=trace_results(_interleave(general_slots)),
-                     structural_rejections=list(blocked.values()))
         rerank = []
-        if cloud:
-            try:
-                fused, rerank, rerank_receipt = self._cloud_rerank(
-                    plan.main_rewrite if plan else query, actual, fused, fused_slots, slot_targets,
-                    quotas or [0] * len(scopes), protected_keys or [set() for _ in scopes], statement_scope)
-            except CloudRerankError as exc:
-                exc.retrieval_trace = {**trace, "cloud_rerank": exc.receipt}
-                raise
-            trace["cloud_rerank"] = rerank_receipt
-            trace["stage_elapsed_ms"]["rerank"] = rerank_receipt.get("elapsed_ms")
         rerank_compare = kind == "compare" and actual == "hybrid" and not grouped and not cloud
         if rerank_compare and allowed_doc_ids is None:
             expanded_started = time.perf_counter()
@@ -555,38 +434,6 @@ class RoutedRetriever:
         else:
             strategy = strategy_name(kind, self.route_config, mode=actual)
         return RoutedRetrievalOutput(query, kind, strategy, final, fused, rerank, trace)
-
-    def _cloud_rerank(self, query, actual, fused, slots, targets, quotas, protected, statement_scope):
-        mode = self.config.rerank_mode or "off"
-        receipt = {"requested_mode": mode, "status": "not_configured", "attempts": 0, "total_tokens": None}
-        if mode == "off":
-            return fused, [], receipt
-        if actual not in {"hybrid", "dense"} or not fused:
-            return fused, [], {**receipt, "status": "skipped", "reason": "no_cloud_vector_candidates"}
-        candidates = fused[:16]
-        # Preserve original evidence separately. The service receives at most
-        # 16 short passages; quote/citation assembly still uses the full texts.
-        passages = [str(hit.chunk.get("text") or "")[:1400] for hit in candidates]
-        started = time.perf_counter()
-        try:
-            scores, usage = CloudReranker().score(query, passages)
-        except CloudRerankError as exc:
-            elapsed = (time.perf_counter() - started) * 1000
-            exc.receipt.update(requested_mode=mode, elapsed_ms=elapsed, status="error", reason=str(exc),
-                               input_ids=[result_key(hit.chunk) for hit in candidates])
-            if mode == "cloud":
-                raise
-            return fused, [], {**exc.receipt, "status": "fallback"}
-        raw_results = sorted(zip(candidates, scores, strict=True), key=lambda item: -item[1])
-        semantic_ranks = {result_key(hit.chunk): rank for rank, (hit, _) in enumerate(raw_results)}
-        guarded = _semantic_slots(slots, quotas, targets, semantic_ranks, protected, statement_scope)
-        ordered = [replace(hit, rank=rank) for rank, hit in enumerate(_interleave(guarded), 1)]
-        rerank = [RerankResult(score, rank, hit.chunk, hit.score, hit.rank, score)
-                  for rank, (hit, score) in enumerate(raw_results, 1)]
-        receipt.update(usage, status="completed", elapsed_ms=(time.perf_counter() - started) * 1000,
-                       input_ids=[result_key(hit.chunk) for hit in candidates],
-                       guarded_ids=[result_key(hit.chunk) for hit in ordered[:sum(targets)]])
-        return ordered, rerank, receipt
 
     def _is_cloud_index(self) -> bool:
         manifest = getattr(self, "manifest", {})
