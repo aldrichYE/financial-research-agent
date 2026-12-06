@@ -24,6 +24,8 @@ def _ops_paths(root, inputs):
     ops = Path(choose("ops_db", "FINANCIAL_RAG_OPS_DB", "ops/ops.sqlite", ROOT / "work/governance/ops.sqlite"))
     sessions = Path(choose("sessions_db", "FINANCIAL_RAG_SESSION_DB", "ops/sessions.sqlite", ROOT / "work/service/sessions.sqlite"))
     return {"ops_db": ops, "sessions_db": sessions,
+            "memory_db": choose("memory_db", "FINANCIAL_RAG_MEMORY_DB", "ops/memory.sqlite",
+                                ROOT / "work/service/memory.sqlite"),
             "feedback_dir": choose("feedback_dir", "FINANCIAL_RAG_FEEDBACK_DIR", "ops/feedback", ROOT / "work/feedback"),
             "gates_dir": choose("gates_dir", "FINANCIAL_RAG_GATES_DIR", "ops/gates", ops.parent / "gates"),
             "sample_pool": choose("sample_pool", "FINANCIAL_RAG_SAMPLE_POOL", "ops/sample_pool.jsonl",
@@ -88,6 +90,7 @@ def main():
         for option in ("ops-db", "feedback-dir", "gates-dir", "sample-pool"):
             child.add_argument(f"--{option}", type=Path)
     backup.add_argument("--sessions-db", type=Path)
+    backup.add_argument("--memory-db", type=Path)
     backup.add_argument("--trace-dir", type=Path)
     command("restore").add_argument("backup_dir", type=Path)
     args = vars(parser.parse_args())

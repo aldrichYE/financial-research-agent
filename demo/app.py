@@ -12,7 +12,7 @@ from hashlib import sha256
 from ipaddress import ip_address
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 
 import httpx
@@ -27,13 +27,17 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from financial_report_rag.evaluation.feedback_loop import TRIAGE_CATEGORIES, FeedbackStore  # noqa: E402
+from financial_report_rag.facts.query_plan import METRIC_LABELS  # noqa: E402
 from financial_report_rag.governance.runtime import OpsRuntime  # noqa: E402
 from financial_report_rag.generation.answer_service import FLASH_BASE_URL, answer_question, default_deepseek_model  # noqa: E402
 from financial_report_rag.generation.llm_client import DEFAULT_MAX_TOKENS, OpenAIChatClient, OpenAIChatConfig  # noqa: E402
 from financial_report_rag.ingestion.kb_lifecycle import KnowledgeBase  # noqa: E402
 from financial_report_rag.retrieval.index_identity import default_index_dir, read_index_identity  # noqa: E402
 from financial_report_rag.retrieval.query_service import persist_query_record  # noqa: E402
-from financial_report_rag.service.query_contextualizer import contextualize_query  # noqa: E402
+from financial_report_rag.service.context_mode import CONTEXT_MODES, ContextModeError, recap_session_findings  # noqa: E402
+from financial_report_rag.service.memory_store import (  # noqa: E402
+    ProfileMemoryStore, SessionWorkingMemory, evaluate_findings, validate_constraints, validate_profile_id,
+)
 from financial_report_rag.service.session_store import SessionConflict, SessionStore, persist_session_turn  # noqa: E402
 
 
@@ -296,9 +300,11 @@ def render_pipeline_trace(trace: dict) -> None:
                   for node in trace["stages"]])
         stages = {node["stage"]: node for node in trace["stages"]}
         route = stages["route"]["output"]
-        if governance := stages["prepare"]["output"].get("governance"):
+        prepare = stages["prepare"]["output"]
+        if governance := prepare.get("governance"):
             st.markdown("**财报版本与披露时点**")
             st.json(governance, expanded=False)
+        render_memory_audit(prepare)
         st.markdown("**内容分流 · 检索算法 · 过滤策略**")
         st.json({key: route[key] for key in ("content_channels", "algorithms", "filter_policy")}, expanded=False)
         if route["filter_policy"]["general"]["enabled"]:
@@ -342,6 +348,12 @@ def render_result(result: dict) -> None:
         st.caption(f"灰度分流 · {result['rollout_bucket']}")
     render_pipeline_trace(result.get("pipeline_trace"))
     render_agent_loop(result.get("pipeline_trace"))
+    if result.get("recap") is not None:
+        render_recap(result["recap"])
+        return
+    if result.get("memory_constraint_updates") and result.get("formatted") is None and not result.get("error"):
+        st.markdown(result["answer"])
+        return
     if result.get("fact_layer") is not None and result.get("formatted") is None:
         st.caption("回答状态：" + result["status"])
         st.markdown(result["answer"])
@@ -570,6 +582,12 @@ def render_kb_management(kb):
             _kb_action(kb.resume, job_id)
 
 
+class APIRequestError(ValueError):
+    def __init__(self, status_code):
+        super().__init__("API 请求未成功")
+        self.status_code = status_code
+
+
 def _api_client(service_url, token, timeout):
     url = urlsplit(service_url)
     if (url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password
@@ -587,13 +605,23 @@ def _api_client(service_url, token, timeout):
         with httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False) as client:
             response = client.request(method, service_url.rstrip("/") + path, headers=headers, json=body or None)
             if not response.is_success:
-                raise ValueError("API 请求未成功")
+                raise APIRequestError(response.status_code)
             return response.json() if response.content else None
 
     return request
 
 
-def _render_session_panel(api=None, api_key=""):
+def _set_implicit_mode(suffix):
+    if not st.session_state.get(f"context_mode_explicit_{suffix}"):
+        st.session_state[f"context_mode_{suffix}"] = (
+            "session_working" if st.session_state.get(f"session_selector_{suffix}") else "stateless")
+
+
+def _mark_context_mode_explicit(suffix):
+    st.session_state[f"context_mode_explicit_{suffix}"] = True
+
+
+def _render_session_panel(api=None, api_key="", *, context_mode="stateless"):
     path = Path(os.getenv("FINANCIAL_RAG_SESSION_DB", str(ROOT / "work/service/sessions.sqlite")))
     store = SessionStore(path) if api is None and path.is_file() else None
     suffix = api_key if api is not None else "local"
@@ -605,7 +633,8 @@ def _render_session_panel(api=None, api_key=""):
     with st.expander("多轮会话", expanded=True):
         label = "当前会话"
         session_id = st.selectbox(label, [None, *names], key=f"session_selector_{suffix}",
-                                  format_func=lambda key: names.get(key, "单次问答"))
+                                  format_func=lambda key: names.get(key, "单次问答"),
+                                  on_change=_set_implicit_mode, args=(suffix,))
         if st.button("新建会话", key="new_session"):
             if api is None:
                 store = store or SessionStore(path)
@@ -621,7 +650,7 @@ def _render_session_panel(api=None, api_key=""):
                 api("DELETE", f"/v1/sessions/{session_id}")
             st.session_state[f"pending_session_{suffix}"] = None
             st.rerun()
-        if session_id is None:
+        if context_mode == "stateless" or session_id is None:
             return store, None
         session = store.get_session(session_id) if api is None else api("GET", f"/v1/sessions/{session_id}")
         for turn in session["turns"]:
@@ -637,6 +666,166 @@ def show_session_rewrite(rewrite):
         st.caption(f"原始追问 → 独立查询：{rewrite['original_query']} → {rewrite['standalone_query']}")
 
 
+def render_memory_audit(data):
+    if mode := data.get("context_mode"):
+        st.caption(f"上下文模式 · {mode}")
+        if data.get("profile_id"):
+            st.caption(f"Profile ID · {data['profile_id']}")
+        st.json(data.get("memory_applied") or {}, expanded=False)
+
+
+def render_recap(recap):
+    st.caption(f"汇总状态 · {recap['status']}")
+    st.markdown(recap["answer"])
+    if recap["references"]:
+        render_references(recap["references"])
+
+
+def _split_companies(text):
+    return [name.strip() for name in text.replace("，", ",").replace("、", ",").split(",") if name.strip()]
+
+
+def _refresh_memory_view(message):
+    for key in ("last_demo_result", "last_api_result"):
+        st.session_state.pop(key, None)
+    st.session_state["memory_flash"] = message
+    st.rerun()
+
+
+def _render_profile_editor(profile_id, api, namespace):
+    profiles = (ProfileMemoryStore(os.getenv("FINANCIAL_RAG_MEMORY_DB") or ROOT / "work/service/memory.sqlite")
+                if api is None else None)
+    profile_segment = profile_id.replace(".", "%2E") if profile_id in {".", ".."} else profile_id
+    path = f"/v1/memory/profiles/{profile_segment}"
+    if api is None:
+        profile = profiles.get_profile(profile_id)
+    else:
+        try:
+            profile = api("GET", path)
+        except APIRequestError as error:
+            if error.status_code != 404:
+                raise
+            profile = None
+    profile_data = profile or {}
+    scope_options = [None, "consolidated", "parent"]
+    scope_labels = {None: "跟随本次问答", "consolidated": "合并", "parent": "母公司"}
+    unit_options = ["auto", "yuan", "yi_yuan"]
+    unit_labels = {"auto": "原始单位", "yuan": "元", "yi_yuan": "亿元"}
+    with st.form(f"profile_preferences_{namespace}"):
+        st.markdown("**长期偏好**")
+        watchlist = st.text_input("关注公司（逗号分隔）", ", ".join(profile_data.get("watchlist_companies", [])))
+        scope = st.selectbox("默认口径", scope_options, index=scope_options.index(profile_data.get("default_statement_scope")),
+                             format_func=scope_labels.__getitem__)
+        unit = st.selectbox("默认展示单位", unit_options,
+                            index=unit_options.index(profile_data.get("default_display_unit") or "auto"),
+                            format_func=unit_labels.__getitem__)
+        metrics = st.multiselect("常用指标", list(METRIC_LABELS), default=profile_data.get("default_metrics", []),
+                                 format_func=METRIC_LABELS.__getitem__)
+        notes = st.text_area("研究偏好备注（每行一条）", "\n".join(profile_data.get("explicit_notes", [])))
+        save = st.form_submit_button("保存长期偏好")
+    if save:
+        payload = {"watchlist_companies": _split_companies(watchlist),
+                   "default_statement_scope": scope, "default_display_unit": unit,
+                   "default_metrics": metrics, "explicit_notes": [item.strip() for item in notes.splitlines() if item.strip()]}
+        if api is None:
+            profiles.upsert_profile(profile_id, payload)
+        else:
+            api("PUT", path, **payload)
+        _refresh_memory_view("已保存长期偏好。")
+    if st.button("遗忘此 Profile", key=f"forget_profile_{namespace}", disabled=profile is None):
+        if api is None:
+            profiles.delete_profile(profile_id)
+        else:
+            api("DELETE", path)
+        _refresh_memory_view("已删除此 Profile 的长期偏好。")
+
+
+def _render_working_board(session, store, api, *, version, pinned_version, as_of_date):
+    if as_of_date is not None:
+        validate_constraints({"as_of_date": as_of_date})
+    session_id = session["session_id"]
+    local = SessionWorkingMemory(store) if api is None else None
+    path = f"/v1/sessions/{session_id}"
+    if api is None:
+        memory = local.get(session_id)
+        constraints = memory["session_constraints"]
+        cutoff = as_of_date or constraints.get("as_of_date")
+        findings = evaluate_findings(memory["pinned_findings"], version, cutoff)
+    else:
+        params = {key: value for key, value in (("kb_version", pinned_version), ("as_of_date", as_of_date)) if value}
+        query = f"?{urlencode(params)}" if params else ""
+        memory = api("GET", f"{path}/working-memory{query}")
+        constraints = memory["session_constraints"]
+        cutoff = memory["as_of_date"]
+        version = memory["kb_version_id"]
+        findings = memory["pinned_findings"]
+    st.markdown("**会话约束**")
+    scope_options = [None, "consolidated", "parent"]
+    scope_labels = {None: "未指定", "consolidated": "合并", "parent": "母公司"}
+    unit_options = [None, "auto", "yuan", "yi_yuan"]
+    unit_labels = {None: "未指定", "auto": "原始单位", "yuan": "元", "yi_yuan": "亿元"}
+    with st.form(f"session_constraints_{session_id}"):
+        companies = st.text_input("会话关注公司（逗号分隔）", ", ".join(constraints.get("focus_companies", [])))
+        scope = st.selectbox("会话口径", scope_options, index=scope_options.index(constraints.get("statement_scope")),
+                             format_func=scope_labels.__getitem__)
+        unit = st.selectbox("会话展示单位", unit_options, index=unit_options.index(constraints.get("display_unit")),
+                            format_func=unit_labels.__getitem__)
+        cutoff_text = st.text_input("会话披露截止时点（YYYY-MM-DD）", constraints.get("as_of_date") or "")
+        save = st.form_submit_button("保存会话约束")
+    if save:
+        edits = validate_constraints({"focus_companies": _split_companies(companies) or None,
+                                      "statement_scope": scope, "display_unit": unit,
+                                      "as_of_date": cutoff_text.strip() or None})
+        if api is None:
+            local.set_constraints(session_id, edits)
+        else:
+            api("PUT", f"{path}/constraints", **edits)
+        _refresh_memory_view("已保存会话约束。")
+    if st.button("清除会话约束", key=f"clear_constraints_{session_id}", disabled=not constraints):
+        clear = {field: None for field in constraints}
+        if api is None:
+            local.set_constraints(session_id, clear)
+        else:
+            api("PUT", f"{path}/constraints", **clear)
+        _refresh_memory_view("已清除会话约束。")
+    st.markdown("**已核验发现**")
+    st.caption(f"知识库版本 · {version or '未设置'}　披露截止时点 · {cutoff or '不限'}")
+    reasons = {"kb_version_changed": "快照版本已变化", "as_of_date_changed": "披露截止时点已变化"}
+    for finding in findings:
+        if finding["status"] == "valid":
+            st.markdown(f"有效 · {'；'.join(finding['verified_summary'])}")
+            st.caption(f"Run ID · {finding['run_id']}")
+        else:
+            st.warning(f"已失效 (stale) · {finding['finding_id']} · {reasons[finding['stale_reason']]}")
+    if not findings:
+        st.caption("暂无已核验发现。")
+    if st.button("汇总本会话已核验发现", key=f"recap_session_{session_id}"):
+        recap = (recap_session_findings(memory["pinned_findings"], version, cutoff)
+                 if api is None else api("POST", f"{path}/recap", **params))
+        render_recap(recap)
+
+
+def render_memory_panel(context_mode, profile_id, session, store, api, *, suffix,
+                        version, pinned_version, as_of_date):
+    with st.expander("记忆与研究白板"):
+        if message := st.session_state.pop("memory_flash", None):
+            st.success(message)
+        if context_mode == "stateless":
+            st.caption("切换至 session_working 或 profile_memory 可使用研究白板。")
+            return
+        if context_mode == "profile_memory":
+            if profile_id:
+                namespace = sha256(f"{suffix}:{profile_id}".encode()).hexdigest()[:12]
+                _render_profile_editor(profile_id, api, namespace)
+            else:
+                st.info("请在侧栏填写 Profile ID。")
+        if session is not None:
+            _render_working_board(session, store, api, version=version,
+                                  pinned_version=pinned_version, as_of_date=as_of_date)
+        else:
+            st.caption("选择或创建会话以使用研究白板。")
+
+
 def render_api_result(result, api):
     show_session_rewrite(result.get("session_rewrite"))
     if result.get("kb_version_id"):
@@ -645,12 +834,15 @@ def render_api_result(result, api):
         st.caption(f"灰度分流 · {result['rollout_bucket']}")
     if result.get("error"):
         st.error(result["error"]["message"])
+    elif result.get("recap") is not None:
+        render_recap(result["recap"])
     else:
         st.markdown(result["answer"])
         if result.get("fact_layer") is not None:
             render_financial_sources(result["fact_layer"])
         render_references(result["references"] or result.get("context_references", []))
     with st.expander("十阶段 Trace 摘要"):
+        render_memory_audit(result)
         st.json(result["pipeline_trace_summary"])
     render_feedback(result, api=api)
 
@@ -801,6 +993,21 @@ def main() -> None:
                     st.caption("完整证据上下文预算：4096 tokens（包含引用头；超预算整块跳过）。")
             except (OSError, ValueError, TypeError) as exc:
                 st.error(f"所选索引不可用：{exc}")
+        suffix = api_key if api_requested else "local"
+        pending = f"pending_session_{suffix}"
+        if pending in st.session_state:
+            st.session_state[f"session_selector_{suffix}"] = st.session_state.pop(pending)
+        _set_implicit_mode(suffix)
+        context_mode = st.selectbox("上下文模式", CONTEXT_MODES, key=f"context_mode_{suffix}",
+                                    on_change=_mark_context_mode_explicit, args=(suffix,))
+        profile_id = None
+        if context_mode == "profile_memory":
+            entered_profile = st.text_input("Profile ID", key=f"memory_profile_{suffix}").strip()
+            if entered_profile:
+                try:
+                    profile_id = validate_profile_id(entered_profile)
+                except ValueError as exc:
+                    st.error(str(exc))
         modes = ["auto", "hybrid", "dense", "bm25"]
         default_mode = "auto" if identity and identity.get("index_mode") == "hybrid" else "bm25"
         retrieval_mode = st.selectbox("检索模式", modes, index=modes.index(default_mode), key="retrieval_mode")
@@ -853,25 +1060,34 @@ def main() -> None:
         except (ValueError, OSError, httpx.HTTPError):
             st.error("知识库状态暂不可用。")
     with qa:
-        suffix = api_key if api is not None else "local"
-        pending = f"pending_session_{suffix}"
-        if pending in st.session_state:
-            st.session_state[f"session_selector_{suffix}"] = st.session_state.pop(pending)
         store, session = None, None
         if not api_requested or api is not None:
             try:
-                store, session = _render_session_panel(api, api_key)
-            except (ValueError, OSError, httpx.HTTPError):
+                store, session = _render_session_panel(api, api_key, context_mode=context_mode)
+            except (ValueError, OSError, sqlite3.Error, httpx.HTTPError):
                 st.error("会话暂不可用。")
                 return
         render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, registry_text,
                   version_registry, dry_run, agent_mode, max_agent_steps, model, timeout,
-                  store=store, session=session, api=api, pinned_version=pinned_version, api_key=api_key, ops=ops)
+                  store=store, session=session, api=api, pinned_version=pinned_version, api_key=api_key, ops=ops,
+                  context_mode=context_mode, profile_id=profile_id)
+        if not api_requested or api is not None:
+            version = pinned_version or (identity or {}).get("kb_version_id")
+            if session and ops is not None and version:
+                turns = session["turns"]
+                previous = turns[-1].get("kb_version_id") if turns else None
+                version, _, _ = ops.rollout.route(session["session_id"], pinned_version, previous_version=previous)
+            try:
+                render_memory_panel(context_mode, profile_id, session, store, api, suffix=suffix,
+                                    version=version, pinned_version=pinned_version, as_of_date=as_of_date)
+            except (OSError, ValueError, KeyError, sqlite3.Error, httpx.HTTPError):
+                st.warning("记忆操作未完成，请核对截止时点、服务权限与会话状态。")
 
 
 def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, registry_text,
               version_registry, dry_run, agent_mode, max_agent_steps, model, timeout, *,
-              store=None, session=None, api=None, pinned_version=None, api_key="", ops=None):
+              store=None, session=None, api=None, pinned_version=None, api_key="", ops=None,
+              context_mode="stateless", profile_id=None):
     session_id = session["session_id"] if session else None
     samples = sample_questions()
     st.subheader("示例问题")
@@ -894,13 +1110,14 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
         value=st.session_state.get("query", samples["单项事实"][1]),
         height=90,
     )
-    run = st.button("开始问答", key="run_answer", type="primary", width="stretch", disabled=identity is None)
+    run = st.button("开始问答", key="run_answer", type="primary", width="stretch",
+                    disabled=identity is None or (context_mode == "profile_memory" and not profile_id))
     if identity is None:
         st.info("请在左侧明确选择可用索引。当前未加载其他索引。")
         return
     if api is not None:
         selection = (api_key, session_id, pinned_version or identity.get("kb_version_id"), as_of_date,
-                     retrieval_mode, rerank_mode, agent_mode, max_agent_steps, dry_run)
+                     retrieval_mode, rerank_mode, agent_mode, max_agent_steps, dry_run, context_mode, profile_id)
         if run:
             if not query.strip():
                 st.warning("请先输入问题。")
@@ -909,7 +1126,8 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
                 result = api("POST", "/v1/qa", question=query.strip(), question_type=question_type,
                              session_id=session_id, kb_version=pinned_version, as_of_date=as_of_date,
                              retrieval_mode=retrieval_mode, rerank_mode=rerank_mode, dry_run=dry_run,
-                             agent_mode=agent_mode, max_agent_steps=max_agent_steps)
+                             agent_mode=agent_mode, max_agent_steps=max_agent_steps,
+                             context_mode=context_mode, profile_id=profile_id)
             except (ValueError, httpx.HTTPError):
                 st.error("API 问答失败，请检查服务和请求参数。")
                 return
@@ -942,9 +1160,11 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
                 and last_result.get("run_record", {}).get("rerank_mode_requested") == rerank_mode
                 and last_result.get("governance_options") == (as_of_date, registry_text)
                 and last_result.get("agent_options") == (agent_mode, max_agent_steps)
-                and last_result.get("session_id") == session_id):
+                and last_result.get("session_id") == session_id
+                and last_result.get("memory_options") == (context_mode, profile_id)):
             show_actual_mode(actual_mode, last_result["run_record"])
             st.caption("以下为当前索引的上一次问答结果。修改问题后，请重新点击“开始问答”刷新。")
+            show_session_rewrite(last_result.get("session_rewrite"))
             render_result(last_result)
             render_feedback(last_result)
         else:
@@ -959,19 +1179,30 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
         return build_client(os.getenv("DEEPSEEK_API_KEY", ""), FLASH_BASE_URL, model, float(timeout), DEFAULT_MAX_TOKENS)
 
     started = time.perf_counter()
-    rewrite, options = None, {"rollout_bucket": bucket}
-    effective_query = query.strip()
-    if session:
-        retriever = load_retriever(config)
-        same_version = [turn for turn in session["turns"] if turn.get("kb_version_id") == identity.get("kb_version_id")]
-        rewrite = contextualize_query(effective_query, same_version, documents=getattr(retriever, "documents", None))
-        options.update(session_id=session_id, session_rewrite=rewrite, answer_engine="grounded")
-        effective_query = rewrite["standalone_query"]
+    memory = {}
+    try:
+        if session:
+            state = SessionWorkingMemory(store).get(session_id)
+            memory.update(history=[turn for turn in session["turns"][-3:]
+                                   if turn.get("kb_version_id") == identity.get("kb_version_id")],
+                          constraints=state["session_constraints"], findings=state["pinned_findings"])
+        if context_mode == "profile_memory":
+            profiles = ProfileMemoryStore(os.getenv("FINANCIAL_RAG_MEMORY_DB") or ROOT / "work/service/memory.sqlite")
+            memory.update(profile_id=profile_id, profile=profiles.get_profile(profile_id))
+    except (ValueError, OSError, KeyError, sqlite3.Error):
+        st.warning("记忆暂不可用。")
+        return
     with st.spinner("正在检索及核对证据..."):
-        result, execution = answer_question(lambda: load_retriever(config), effective_query, question_type,
-                                            index_identity=identity, client_factory=client, dry_run=dry_run,
-                                            as_of_date=as_of_date, version_registry=version_registry,
-                                            agent_mode=agent_mode, max_agent_steps=max_agent_steps, **options)
+        try:
+            result, execution = answer_question(lambda: load_retriever(config), query.strip(), question_type,
+                                                index_identity=identity, client_factory=client, dry_run=dry_run,
+                                                as_of_date=as_of_date, version_registry=version_registry,
+                                                agent_mode=agent_mode, max_agent_steps=max_agent_steps,
+                                                session_id=session_id, rollout_bucket=bucket,
+                                                context_mode=context_mode, memory_context=memory)
+        except ContextModeError as exc:
+            st.error(str(exc))
+            return
     record = execution["record"] if execution else {
         "index_identity": identity, "query": query.strip(), "retrieval_mode_requested": retrieval_mode,
         "retrieval_mode_actual": None, "fallback_reason": None, "error": result.get("error"),
@@ -994,16 +1225,19 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
                                      request_id=request_id, trace_path=record_path, rollout_id=rollout_id)
         except (ValueError, OSError, sqlite3.Error):
             pass
-    if session:
+    rewrite = result.get("session_rewrite")
+    if session and rewrite is not None and result.get("recap") is None:
         try:
-            persist_session_turn(store, session, rewrite, result, as_of_date=as_of_date, trace_path=record_path)
+            persist_session_turn(store, session, rewrite, result, as_of_date=result.get("effective_as_of_date"),
+                                 trace_path=record_path, verified_result=result, record_memory=True)
         except (SessionConflict, KeyError):
             st.warning("会话已更新，本次未写入会话历史。")
-        show_session_rewrite(rewrite)
+    show_session_rewrite(rewrite)
     result.update(base_index_id=base_index_id, index_identity=identity, formatted=execution["formatted"] if execution else None,
                   coverage=record.get("coverage", {}), candidate_count=record.get("candidate_count_before_eligibility", 0),
                   strategy=record.get("strategy"), run_record=run_record, record_path=str(record_path),
-                  governance_options=(as_of_date, registry_text), agent_options=(agent_mode, max_agent_steps))
+                  governance_options=(as_of_date, registry_text), agent_options=(agent_mode, max_agent_steps),
+                  memory_options=(context_mode, profile_id))
     st.session_state["last_demo_result"] = result
     render_result(result)
     render_feedback(result)

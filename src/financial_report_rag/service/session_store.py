@@ -8,6 +8,7 @@ import sqlite3
 from uuid import uuid4
 
 from ..evaluation.feedback_loop import _clean_feedback
+from .memory_store import _WORKING_SCHEMA, _require_session, _save_finding, _update_constraints, make_verified_finding
 
 
 _TURN_FIELDS = ("original_query", "standalone_query", "session_rewrite", "resolved_slots", "as_of_date",
@@ -34,7 +35,7 @@ class SessionStore:
                     created_at TEXT NOT NULL, record TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS session_turns ON turns(session_id, sequence);
-            """)
+            """ + _WORKING_SCHEMA)
 
     @contextmanager
     def _db(self):
@@ -76,19 +77,22 @@ class SessionStore:
             return {**dict(session), "turns": [{"turn_id": row["turn_id"], "created_at": row["created_at"],
                                                **json.loads(row["record"])} for row in rows]}
 
-    def append_turn(self, session_id, *, expected_latest=..., **record):
+    def append_turn(self, session_id, *, expected_latest=..., _finding=None, _constraint_updates=None, **record):
         serialized = _clean_feedback({key: record.get(key) for key in _TURN_FIELDS})
         turn = {"turn_id": str(uuid4()), "created_at": self._now(), **serialized}
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            if not db.execute("SELECT 1 FROM sessions WHERE session_id=?", (session_id,)).fetchone():
-                raise KeyError("session")
+            _require_session(db, session_id)
             latest = db.execute("SELECT turn_id FROM turns WHERE session_id=? ORDER BY sequence DESC LIMIT 1",
                                 (session_id,)).fetchone()
             if expected_latest is not ... and expected_latest != (latest["turn_id"] if latest else None):
                 raise SessionConflict("session changed while answering")
             db.execute("INSERT INTO turns(turn_id,session_id,created_at,record) VALUES (?,?,?,?)",
                        (turn["turn_id"], session_id, turn["created_at"], json.dumps(serialized, ensure_ascii=False)))
+            if _constraint_updates:
+                _update_constraints(db, session_id, _constraint_updates)
+            if _finding:
+                _save_finding(db, session_id, turn, _finding)
         return turn
 
     def delete_session(self, session_id):
@@ -96,11 +100,19 @@ class SessionStore:
             return db.execute("DELETE FROM sessions WHERE session_id=?", (session_id,)).rowcount == 1
 
 
-def persist_session_turn(store, session, rewrite, result, *, as_of_date, trace_path):
+def persist_session_turn(store, session, rewrite, result, *, as_of_date, trace_path,
+                         verified_result=None, record_memory=False):
     if session is None:
         return
+    finding, constraint_updates = None, None
+    if record_memory:
+        trusted_result = result if verified_result is None else verified_result
+        as_of_date = trusted_result.get("effective_as_of_date", as_of_date)
+        finding = make_verified_finding(trusted_result, as_of_date=as_of_date)
+        constraint_updates = trusted_result.get("memory_constraint_updates")
     turns = session["turns"]
     return store.append_turn(session["session_id"], expected_latest=turns[-1]["turn_id"] if turns else None,
+                             _finding=finding, _constraint_updates=constraint_updates,
                              original_query=rewrite["original_query"], standalone_query=rewrite["standalone_query"],
                              session_rewrite=rewrite, resolved_slots=rewrite["resolved_slots"], as_of_date=as_of_date,
                              kb_version_id=result.get("kb_version_id"), run_id=result["run_id"], status=result["status"],

@@ -4,6 +4,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import date
+from functools import cache
 import hmac
 import json
 import logging
@@ -13,14 +14,14 @@ from pathlib import Path
 import re
 from threading import Lock
 import time
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, Form, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ..evaluation.feedback_loop import FeedbackStore
@@ -32,14 +33,16 @@ from ..ingestion.kb_maintenance import gc_snapshots
 from ..governance.runtime import OpsRuntime
 from ..governance.rollout import RolloutConflict
 from ..pipeline_trace import _safe_snapshot, current_trace_stages
-from ..retrieval.index_identity import default_index_dir
+from ..retrieval.index_identity import default_index_dir, resolve_snapshot
+from .context_mode import ContextModeError, recap_session_findings, select_context_mode
 from .job_runner import JobRunner, UploadError
-from .query_contextualizer import contextualize_query
+from .memory_store import ProfileMemoryStore, SessionWorkingMemory, evaluate_findings, validate_profile_id
 from .retriever_pool import RetrieverPool
 from .session_store import SessionConflict, SessionStore, persist_session_turn
 
 _LOGGER = logging.getLogger(__name__)
 _REQUEST_ID = re.compile(r"[a-zA-Z0-9_.-]{1,80}")
+_ProfileID = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]{1,80}$")]
 _MESSAGES = {
     "unauthorized": "需要有效的 Bearer Token。", "rate_limited": "请求频率超过限制。",
     "invalid_request": "请求参数无效。", "not_found": "指定资源不存在。",
@@ -73,10 +76,38 @@ class QAInput(_Input):
     agent_mode: Literal["off", "auto"] = "off"
     max_agent_steps: int = Field(default=2, ge=0, le=2)
     dry_run: bool = False
+    context_mode: Literal["stateless", "session_working", "profile_memory"] | None = None
+    profile_id: _ProfileID | None = None
+
+    @model_validator(mode="after")
+    def validate_profile_mode(self):
+        if self.context_mode == "profile_memory" and self.profile_id is None:
+            raise ValueError("profile_memory needs profile_id")
+        return self
 
 
 class SessionInput(_Input):
     title: str = Field(default="新会话", max_length=160)
+
+
+class ProfileInput(_Input):
+    watchlist_companies: list[str] | None = None
+    default_statement_scope: Literal["consolidated", "parent"] | None = None
+    default_display_unit: Literal["auto", "yuan", "yi_yuan"] | None = None
+    default_metrics: list[str] | None = None
+    explicit_notes: list[str] | None = None
+
+
+class ConstraintsInput(_Input):
+    statement_scope: Literal["consolidated", "parent"] | None = None
+    as_of_date: date | None = None
+    focus_companies: list[str] | None = None
+    display_unit: Literal["auto", "yuan", "yi_yuan"] | None = None
+
+
+class RecapInput(_Input):
+    kb_version: str | None = Field(default=None, max_length=80)
+    as_of_date: date | None = None
 
 
 class FeedbackInput(_Input):
@@ -198,24 +229,28 @@ def _projection(result, execution, request_id, rewrite, session_id):
     stages = current_trace_stages(trace)
     receipt = execution["record"] if execution else {}
     retrieval = stages["retrieval"]["output"]
+    boundary = stages["boundary"]["output"]
     status = result["status"]
     fact_layer = result.get("fact_layer")
+    recap = result.get("recap")
     unavailable = status == "error"
     signed = ""
     if status in {"answered", "partial"}:
-        signed = (render_fact_answer(result, include_gaps=False) if fact_layer is not None
+        signed = (result["answer"] if recap is not None else
+                  render_fact_answer(result, include_gaps=False) if fact_layer is not None
                   else _render_grounded({**result, "missing": []}))
     if unavailable:
         display, gaps = _MESSAGES["answer_failed"], []
-    elif fact_layer is not None:
+    elif fact_layer is not None or recap is not None:
         display, gaps = result["answer"], result["missing"]
     elif status == "partial":
         gaps = ["已核验资料只覆盖问题的一部分。"]
         display = signed + "\n\n" + gaps[0]
-    elif status == "not_found" and (receipt.get("coverage") or {}).get("allow_context") is not False:
+    elif status == "not_found" and boundary.get("allow_context") is not False:
         display, gaps = "所选报告中未找到可核验的答案。", []
     else:
-        display, gaps = signed or result["answer"], []
+        display = result["answer"] if result.get("display_amounts") else signed or result["answer"]
+        gaps = result["missing"] if result.get("memory_applied") and boundary.get("allow_context") is False else []
     return _safe_snapshot({
         "request_id": request_id, "run_id": result["run_id"], "session_id": session_id,
         "kb_version_id": result.get("kb_version_id"), "vector_backend": result.get("vector_backend"),
@@ -226,11 +261,13 @@ def _projection(result, execution, request_id, rewrite, session_id):
         "context_references": receipt.get("references", []),
         "facts": result["facts"], "calculations": result["calculations"], "analysis": result["analysis"],
         **({"fact_layer": fact_layer} if fact_layer is not None else {}),
+        **{key: result[key] for key in ("context_mode", "profile_id", "memory_applied", "effective_as_of_date",
+                                       "display_amounts", "recap") if key in result},
         "missing": gaps,
         "retrieval_mode_actual": receipt.get("retrieval_mode_actual"),
         "pipeline_trace_summary": {
             "schema": trace["schema"], "stages": {name: node["status"] for name, node in stages.items()},
-            "coverage_code": (receipt.get("coverage") or {}).get("code"),
+            "coverage_code": boundary.get("code"),
             "retrieval_calls": retrieval["retrieval_calls"],
             "embedding_requests": (retrieval.get("embedding_usage") or {}).get("request_count", 0),
             "generation_requests": result["generation_requests"],
@@ -240,7 +277,7 @@ def _projection(result, execution, request_id, rewrite, session_id):
     })
 
 
-def create_app(*, index_dir=None, session_db=None, feedback_dir=None, trace_dir=None, api_token=None,
+def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=None, trace_dir=None, api_token=None,
                rate_limit_per_minute=120, pool=None, job_runner=None, client_factory=None,
                max_upload_bytes=50 * 1024 * 1024, ops_db=None, ops_thresholds=None,
                ops_eval_paths=None, rate_card=None):
@@ -248,6 +285,11 @@ def create_app(*, index_dir=None, session_db=None, feedback_dir=None, trace_dir=
     root = Path(__file__).resolve().parents[3]
     index_dir = Path(index_dir or default_index_dir(root)).expanduser().resolve()
     sessions = SessionStore(session_db or os.getenv("FINANCIAL_RAG_SESSION_DB") or root / "work/service/sessions.sqlite")
+    working = SessionWorkingMemory(sessions)
+    @cache
+    def profiles():
+        return ProfileMemoryStore(memory_db or os.getenv("FINANCIAL_RAG_MEMORY_DB") or root / "work/service/memory.sqlite")
+
     feedback = FeedbackStore(feedback_dir or os.getenv("FINANCIAL_RAG_FEEDBACK_DIR") or root / "work/feedback")
     traces = Path(trace_dir or sessions.path.parent / "traces").resolve()
     ops = OpsRuntime(index_dir, ops_db=ops_db, feedback=feedback, thresholds=ops_thresholds,
@@ -290,8 +332,11 @@ def create_app(*, index_dir=None, session_db=None, feedback_dir=None, trace_dir=
         request.state.request_id = request_id
         if request.url.path.startswith("/v1/"):
             supplied = request.headers.get("authorization", "").encode()
-            ops_requires_token = request.url.path.startswith("/v1/ops/")
-            if (ops_requires_token and not allowed) or (allowed and not hmac.compare_digest(supplied, allowed)):
+            path = request.url.path.rstrip("/")
+            guarded = (path.startswith(("/v1/ops/", "/v1/memory/")) or
+                       path.startswith("/v1/sessions/") and
+                       path.rsplit("/", 1)[-1] in {"working-memory", "constraints", "recap"})
+            if (guarded and not allowed) or (allowed and not hmac.compare_digest(supplied, allowed)):
                 return JSONResponse(_error_body(request_id, "unauthorized"), status_code=401,
                                     headers={"X-Request-ID": request_id, "WWW-Authenticate": "Bearer"})
             client = "bearer" if allowed else request.client.host if request.client else "unknown"
@@ -311,7 +356,8 @@ def create_app(*, index_dir=None, session_db=None, feedback_dir=None, trace_dir=
         codes = {404: "not_found", 405: "method_not_allowed", 413: "upload_too_large"}
         code = error.detail if isinstance(error.detail, str) and error.detail in _MESSAGES else codes.get(
             error.status_code, "invalid_request")
-        return JSONResponse(_error_body(request.state.request_id, code), status_code=error.status_code)
+        return JSONResponse(_error_body(request.state.request_id, code), status_code=error.status_code,
+                            headers=error.headers)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, error):
@@ -338,11 +384,23 @@ def create_app(*, index_dir=None, session_db=None, feedback_dir=None, trace_dir=
             _reject(503, "index_unavailable")
         return {**result, "pool_stats": retrievers.stats()}
 
-    def ask(payload, request_id, progress=None, *, entrypoint="api"):
+    def qa_mode(payload):
+        try:
+            mode = select_context_mode(payload.context_mode, session_id=payload.session_id, profile_id=payload.profile_id)
+        except ContextModeError:
+            _reject(422, "invalid_request")
+        if mode == "profile_memory" and not allowed:
+            raise HTTPException(401, "unauthorized", headers={"WWW-Authenticate": "Bearer"})
+        if mode == "profile_memory":
+            require_profile_id(payload.profile_id)
+        return mode
+
+    def ask(payload, request_id, progress=None, *, entrypoint="api", mode):
         started = time.perf_counter()
         session_id = str(payload.session_id) if payload.session_id else None
-        session = sessions.get_session(session_id, recent=3) if session_id else None
-        if session_id and session is None:
+        use_session = mode != "stateless" and session_id is not None
+        session = sessions.get_session(session_id, recent=3) if use_session else None
+        if use_session and session is None:
             _reject(404, "not_found")
         if progress:
             progress("prepare", "started")
@@ -352,21 +410,30 @@ def create_app(*, index_dir=None, session_db=None, feedback_dir=None, trace_dir=
             version, bucket, rollout_id = ops.rollout.route(session_id or request_id, payload.kb_version,
                                                             previous_version=previous)
             with retrievers.acquire(index_dir, version) as (retriever, identity):
-                relevant_turns = [turn for turn in turns if turn.get("kb_version_id") == identity.get("kb_version_id")]
                 question = payload.question.replace(token, "[REDACTED]") if len(token) >= 8 else payload.question
-                rewrite = contextualize_query(question, relevant_turns, documents=retriever.documents)
-                if progress:
-                    progress("rewrite", "applied" if rewrite["rewritten"] else "skipped")
                 as_of = payload.as_of_date.isoformat() if payload.as_of_date else None
+                context = {}
+                if mode != "stateless":
+                    board = working.get(session_id) if use_session else {}
+                    context.update(documents=retriever.documents,
+                                   history=[t for t in turns if t.get("kb_version_id") == identity.get("kb_version_id")],
+                                   constraints=board.get("session_constraints", {}),
+                                   findings=board.get("pinned_findings", []))
+                if mode == "profile_memory":
+                    context.update(profile_id=payload.profile_id, profile=profiles().get_profile(payload.profile_id))
                 with retriever.routing_options(retrieval_mode=payload.retrieval_mode, rerank_mode=payload.rerank_mode):
                     result, execution = answer_question(
-                        lambda: retriever, rewrite["standalone_query"], payload.question_type, index_identity=identity,
+                        lambda: retriever, question, payload.question_type, index_identity=identity,
                         client_factory=client_factory or _open_client, dry_run=payload.dry_run, as_of_date=as_of,
                         agent_mode=payload.agent_mode, max_agent_steps=payload.max_agent_steps,
-                        session_id=session_id, session_rewrite=rewrite, progress=progress, answer_engine="grounded",
-                        rollout_bucket=bucket)
+                        session_id=session_id if use_session else None, progress=progress, answer_engine="grounded",
+                        rollout_bucket=bucket, context_mode=mode, memory_context=context)
+        except ContextModeError:
+            _reject(422, "invalid_request")
         except (OSError, ValueError, RuntimeError, KeyError):
             _reject(503, "index_unavailable")
+        rewrite = result.get("session_rewrite") or {"original_query": question, "standalone_query": question,
+                                                    "resolved_slots": {}, "rewritten": False}
         public = _projection(result, execution, request_id, rewrite, session_id)
         traces.mkdir(parents=True, exist_ok=True)
         trace_path = traces / f"{result['run_id']}.json"
@@ -379,8 +446,10 @@ def create_app(*, index_dir=None, session_db=None, feedback_dir=None, trace_dir=
         except (ValueError, RuntimeError, KeyError, TypeError) as exc:
             _LOGGER.warning("Telemetry event dropped: %s", type(exc).__name__)
         try:
-            persist_session_turn(sessions, session, public["session_rewrite"], public,
-                                 as_of_date=as_of, trace_path=trace_path)
+            if use_session and result.get("recap") is None:
+                persist_session_turn(sessions, session, public["session_rewrite"], public,
+                                     as_of_date=result.get("effective_as_of_date", as_of), trace_path=trace_path,
+                                     verified_result=result, record_memory=True)
         except (SessionConflict, KeyError):
             _reject(409, "session_conflict")
         return public
@@ -393,10 +462,11 @@ def create_app(*, index_dir=None, session_db=None, feedback_dir=None, trace_dir=
 
     @app.post("/v1/qa")
     def qa(payload: QAInput, request: Request):
-        return ask(payload, request.state.request_id)
+        return ask(payload, request.state.request_id, mode=qa_mode(payload))
 
     @app.post("/v1/qa/stream")
     async def qa_stream(payload: QAInput, request: Request):
+        mode = qa_mode(payload)
         request_id = request.state.request_id
         loop = asyncio.get_running_loop()
         events = asyncio.Queue()
@@ -407,7 +477,7 @@ def create_app(*, index_dir=None, session_db=None, feedback_dir=None, trace_dir=
 
         def worker():
             try:
-                final = ask(payload, request_id, publish, entrypoint="api_stream")
+                final = ask(payload, request_id, publish, entrypoint="api_stream", mode=mode)
                 if final["status"] in {"answered", "partial"}:
                     for segment in final["verified_answer"].splitlines(keepends=True):
                         loop.call_soon_threadsafe(events.put_nowait, ("delta", {"text": segment}))
@@ -460,6 +530,96 @@ def create_app(*, index_dir=None, session_db=None, feedback_dir=None, trace_dir=
         if not sessions.delete_session(str(session_id)):
             _reject(404, "not_found")
         return Response(status_code=204)
+
+    def reject_embedded_token(value):
+        if len(token) >= 8 and token in value:
+            _reject(422, "invalid_request")
+
+    def require_profile_id(profile_id):
+        reject_embedded_token(profile_id)
+        try:
+            validate_profile_id(profile_id)
+        except ValueError:
+            _reject(422, "invalid_request")
+
+    @app.get("/v1/memory/profiles/{profile_id}")
+    def get_profile(profile_id: _ProfileID):
+        require_profile_id(profile_id)
+        profile = profiles().get_profile(profile_id)
+        if profile is None:
+            _reject(404, "not_found")
+        return profile
+
+    @app.put("/v1/memory/profiles/{profile_id}")
+    def update_profile(profile_id: _ProfileID, payload: ProfileInput):
+        require_profile_id(profile_id)
+        updates = payload.model_dump(exclude_unset=True)
+        reject_embedded_token(json.dumps(updates, ensure_ascii=False))
+        try:
+            return profiles().upsert_profile(profile_id, updates)
+        except ValueError:
+            _reject(422, "invalid_request")
+
+    @app.delete("/v1/memory/profiles/{profile_id}", status_code=204)
+    def forget_profile(profile_id: _ProfileID):
+        require_profile_id(profile_id)
+        if not profiles().delete_profile(profile_id):
+            _reject(404, "not_found")
+        return Response(status_code=204)
+
+    def memory_state(session_id, kb_version, as_of_date):
+        session = sessions.get_session(session_id, recent=1)
+        if session is None:
+            _reject(404, "not_found")
+        turns = session["turns"]
+        try:
+            board = working.get(session_id)
+        except KeyError:
+            _reject(404, "not_found")
+        try:
+            version, _, _ = ops.rollout.route(session_id, kb_version,
+                                              previous_version=turns[-1].get("kb_version_id") if turns else None)
+            _, _, version = resolve_snapshot(index_dir, version)
+        except (OSError, ValueError, RuntimeError, KeyError):
+            _reject(503, "index_unavailable")
+        constraints = board["session_constraints"]
+        cutoff = as_of_date.isoformat() if as_of_date else constraints.get("as_of_date")
+        return board, version, cutoff
+
+    @app.get("/v1/sessions/{session_id}/working-memory")
+    def working_memory(session_id: UUID, kb_version: str | None = Query(None, max_length=80),
+                       as_of_date: date | None = None):
+        sid = str(session_id)
+        board, version, cutoff = memory_state(sid, kb_version, as_of_date)
+        return {"session_id": sid, "kb_version_id": version, "as_of_date": cutoff,
+                "session_constraints": board["session_constraints"],
+                "pinned_findings": evaluate_findings(board["pinned_findings"], version, cutoff)}
+
+    @app.delete("/v1/sessions/{session_id}/working-memory", status_code=204)
+    def clear_working_memory(session_id: UUID):
+        try:
+            working.clear(str(session_id))
+        except KeyError:
+            _reject(404, "not_found")
+        return Response(status_code=204)
+
+    @app.put("/v1/sessions/{session_id}/constraints")
+    def update_constraints(session_id: UUID, payload: ConstraintsInput):
+        updates = payload.model_dump(exclude_unset=True, mode="json")
+        reject_embedded_token(json.dumps(updates, ensure_ascii=False))
+        try:
+            return working.set_constraints(str(session_id), updates)
+        except KeyError:
+            _reject(404, "not_found")
+        except ValueError:
+            _reject(422, "invalid_request")
+
+    @app.post("/v1/sessions/{session_id}/recap")
+    def recap(session_id: UUID, payload: RecapInput | None = None):
+        sid = str(session_id)
+        payload = payload or RecapInput()
+        board, version, cutoff = memory_state(sid, payload.kb_version, payload.as_of_date)
+        return {"session_id": sid, **recap_session_findings(board["pinned_findings"], version, cutoff)}
 
     def require_kb():
         if not (kb.root / "current.json").is_file():
