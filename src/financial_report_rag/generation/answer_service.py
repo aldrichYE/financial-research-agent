@@ -243,7 +243,10 @@ def _render_grounded(result):
     facts = []
     for item in result["facts"]:
         summary = " · ".join(_plain_markdown(item[key]) for key in ("company", "period", "scope", "label") if item[key])
-        value = _plain_markdown(item["value"] + item["unit"])
+        value, unit = item["value"].strip(), item["unit"].strip()
+        if unit and not value.endswith(unit):
+            value += unit
+        value = _plain_markdown(value)
         facts.append(f"- {summary} {value} {_citation_suffix([item['ref']])}")
     calculations = [
         f"- {_plain_markdown(item['label'])}。{_plain_markdown(item['formula'])} "

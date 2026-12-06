@@ -16,7 +16,7 @@ import pymupdf
 from financial_report_rag.data.company_identity import CompanyDirectory, _verified_aliases
 from financial_report_rag.generation.context_formatter import ContextFormatConfig
 from financial_report_rag.parsing.mineru_source import file_sha256
-from financial_report_rag.retrieval.bm25_store import BM25Store
+from financial_report_rag.retrieval.bm25_store import BM25Store, classify_table_rows
 from financial_report_rag.retrieval.index_identity import BM25_INDEX_SCHEMA, read_index_identity
 
 PROSE_OVERLAP = 120
@@ -32,9 +32,18 @@ DISPLACED_PUNCTUATION = re.compile(
     r"\d[^\n]*\n[\s,，.．%％+−-]+$|^[-+−(（]?\d[\d ()）]*[ \t]+[,，.．%％][\s,，.．%％]*$"
 )
 STATEMENT_NAME = r"(?:资产负债表|利润表|现金流量表|所有者权益变动表|股东权益变动表)"
-PARENT_TITLE = re.compile(rf"母公司{STATEMENT_NAME}|(?:^|[\s\d、.．])公司{STATEMENT_NAME}")
-CONSOLIDATED_TITLE = re.compile(
-    rf"合并{STATEMENT_NAME}|主要会计数据|主要财务指标|利润表及现金流量表相关科目变动分析表"
+# Only a complete printed heading establishes scope. Sentence fragments in
+# notes frequently mention a statement (including "未合并") in the body.
+HEADING_NUMBER = r"(?:(?:[（(][一二三四五六七八九十0-9]+[）)]|[一二三四五六七八九十0-9]+[、.．]|第[一二三四五六七八九十0-9]+节))*"
+HEADING_CONTINUED = r"(?:[（(]续(?:表)?[）)])?"
+CORE_DATA_TITLE = (
+    r"(?:(?:截至报告期末公司)?近[两三二23]年的?|分季度)?"
+    r"(?:主要会计数据(?:[和及](?:主要)?财务指标)?|主要财务指标)"
+    r"|利润表及现金流量表相关科目变动分析表"
+)
+STATEMENT_TITLE = re.compile(
+    rf"{HEADING_NUMBER}(?:(?P<parent>(?:母公司|公司){STATEMENT_NAME})|"
+    rf"(?P<consolidated>合并{STATEMENT_NAME}|{CORE_DATA_TITLE})){HEADING_CONTINUED}"
 )
 SECTION_HEADING = re.compile(r"^[一二三四五六七八九十]+[、.．]\s*([^。]{1,48})$")
 STATEMENTS_UNIT = re.compile(r"^(?:财务附注中报表的单位为|(?:本|上述)?财务报表(?:的)?(?:金额)?单位(?:为)?)\s*[：:]")
@@ -216,12 +225,9 @@ def _table_context(table, plaintext, tables):
 
 def _printed_statement_scope(context):
     for title in reversed(context):
-        if re.search(rf"合并{STATEMENT_NAME}", title):
-            return "consolidated"
-        if PARENT_TITLE.search(title) and "合并" not in title:
-            return "parent"
-        if CONSOLIDATED_TITLE.search(title):
-            return "consolidated"
+        match = STATEMENT_TITLE.fullmatch(re.sub(r"\s+", "", title))
+        if match:
+            return match.lastgroup
     return "unspecified"
 
 
@@ -380,12 +386,14 @@ def _report_chunks(path, selected_pages, company_override, prose_size, table_siz
                         and not any(LOCAL_UNIT.search(line) or REPORT_UNIT.search(line) for line in table.context)):
                     unit_page, unit = statement_units[number]
                     table = replace(table, context=(*table.context, unit), unit_page=unit_page)
+                table_kind = classify_table_rows(table.rows)
                 for text in _table_fragments(table, prefix, table_size, doc_id):
                     chunks.append({**info, "pages": table.pages, "chunk_type": "table", "has_table": True,
+                                   "table_kind": table_kind,
                                    "table_context": "\n".join(table.context), "statement_scope": scope, "text": text})
             previous, previous_height = (table if tables else None), height
         report = {**info, "page_count": len(document), "indexed_pages": pages, "chunk_count": len(chunks),
-                  "table_chunk_count": sum(chunk["has_table"] for chunk in chunks)}
+                  "table_chunk_count": sum(chunk.get("table_kind") == "data" for chunk in chunks)}
         report["prose_chunk_count"] = report["chunk_count"] - report["table_chunk_count"]
     for number, chunk in enumerate(chunks, start=1):
         chunk.update(chunk_id=f"{doc_id}:{number}", bm25_text=chunk["text"], evidence_text=chunk["text"])

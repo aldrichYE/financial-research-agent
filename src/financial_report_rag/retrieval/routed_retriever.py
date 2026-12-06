@@ -12,9 +12,9 @@ from typing import Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
-from .bm25_store import BM25Store
+from .bm25_store import BM25Store, expand_bm25_query
 from .embeddings import EmbeddingConfig, FlagEmbeddingModel, embedding_config_from_manifest
-from .evidence import assess_query_coverage, registered_documents
+from .evidence import assess_query_coverage, registered_documents, remove_uncovered_years
 from .hybrid_retriever import HybridSearchResult
 from .hybrid_retriever import FusionMethod, fuse_results
 from .hybrid_retriever import result_key
@@ -78,6 +78,15 @@ class RoutedRetrievalOutput:
     hybrid_results: list[HybridSearchResult]
     rerank_results: list[RerankResult]
     trace: dict = field(default_factory=dict)
+
+    @classmethod
+    def skipped_for_coverage(cls, query, question_type, mode, coverage):
+        trace = {key: coverage[key] for key in (
+            "requested_years", "covered_years", "uncovered_years", "excluded_older_doc_ids", "query_statement_scope")}
+        trace.update(query=query, retrieval_mode_requested=mode, retrieval_mode_actual="skipped",
+                     fallback_reason=None, skipped_reason=coverage["code"], expanded_bm25_query=None,
+                     dense_candidates=[], bm25_candidates=[], selected_child_results=[])
+        return cls(query, question_type, "coverage_skipped", [], [], [], trace)
 
 
 def trace_results(results: list[SearchLikeResult]) -> list[dict]:
@@ -165,7 +174,7 @@ _TABLE_SCOPE_WEIGHTS = {
 }
 
 
-def _rank_report_candidates(hits, top_k, report_weights, statement_scope=None):
+def _rank_report_candidates(hits, top_k, report_weights, statement_scope=None, table_quota=0):
     scope_weights = _TABLE_SCOPE_WEIGHTS.get(statement_scope, {})
     weighted = [
         replace(hit, score=hit.score * report_weights.get(hit.chunk.get("doc_id"), 1.0)
@@ -176,8 +185,21 @@ def _rank_report_candidates(hits, top_k, report_weights, statement_scope=None):
     ranked = sorted(weighted, key=lambda hit: (
         statement_scope == "consolidated_default" and hit.chunk.get("statement_scope") == "parent",
         -hit.score,
-    ))[:top_k]
-    return [replace(hit, rank=rank) for rank, hit in enumerate(ranked, 1)]
+    ))
+    if statement_scope == "both" and table_quota >= 2:
+        # Select from the full channel before the cutoff. The weaker scope can
+        # be below every same-scope slice from the other statement.
+        first = {}
+        for hit in ranked:
+            scope = hit.chunk.get("statement_scope")
+            if scope in {"consolidated", "parent"}:
+                first.setdefault(scope, hit)
+                if len(first) == 2:
+                    break
+        if len(first) == 2:
+            pair_keys = {result_key(hit.chunk) for hit in first.values()}
+            ranked = [*first.values(), *(hit for hit in ranked if result_key(hit.chunk) not in pair_keys)]
+    return [replace(hit, rank=rank) for rank, hit in enumerate(ranked[:top_k], 1)]
 
 
 def _merge_bm25_channels(prose: list[SearchResult], tables: list[SearchResult], top_k: int,
@@ -247,6 +269,8 @@ class RoutedRetriever:
         kind = normalize_question_type(question_type)
         scope = assess_query_coverage(query, getattr(self, "metadata", []),
                                       inventory=getattr(self, "documents", None))
+        if not scope["allow_context"]:
+            return RoutedRetrievalOutput.skipped_for_coverage(query, kind, self.config.retrieval_mode, scope)
         matched = scope.get("matched_doc_ids")
         if matched is not None:
             allowed_doc_ids = set(matched) if allowed_doc_ids is None else allowed_doc_ids & set(matched)
@@ -282,6 +306,7 @@ class RoutedRetriever:
         dense = self.vector_search(query, top_k=vector_top_k) if vector_top_k else []
         dense_slots = [_scoped_results(dense, slot_top_k, scope) for scope in scopes]
 
+        bm25_query = expand_bm25_query(remove_uncovered_years(query, coverage["uncovered_years"]))
         report_weights = coverage["report_year_weights"]
         statement_scope = coverage["query_statement_scope"]
         prose_slots, table_slots, quotas = [], [], []
@@ -289,20 +314,27 @@ class RoutedRetriever:
             sparse_slots = []
             for scope, target in zip(scopes, slot_targets, strict=True):
                 prose_pool = len(store.chunks) if report_weights else slot_top_k
-                table_pool = len(store.chunks) if report_weights or statement_scope != "both" else slot_top_k
+                table_target = max(1, target - 1) if grouped and kind == "compare" else target // 2
+                table_quota = min(target, self.route_config.table_channel_top_k, table_target)
                 prose = _rank_report_candidates(
-                    store.search_prose(query, top_k=prose_pool, allowed_doc_ids=scope), slot_top_k, report_weights)
+                    store.search_prose(bm25_query, top_k=prose_pool, allowed_doc_ids=scope), slot_top_k, report_weights)
                 tables = _rank_report_candidates(
-                    store.search_tables(query, top_k=table_pool, allowed_doc_ids=scope),
-                    slot_top_k, report_weights, statement_scope)
-                quota = min(len(tables), self.route_config.table_channel_top_k, target // 2)
+                    store.search_tables(bm25_query, top_k=len(store.chunks), allowed_doc_ids=scope),
+                    slot_top_k, report_weights, statement_scope, table_quota)
+                quota = min(len(tables), table_quota)
                 prose_slots.append(prose)
                 table_slots.append(tables)
                 quotas.append(quota)
-                sparse_slots.append(_merge_bm25_channels(prose, tables, slot_top_k, quota))
+                sparse = _merge_bm25_channels(prose, tables, slot_top_k, quota)
+                if grouped and kind == "compare":
+                    # In a three-slot prefix, ordinary interleaving gives two
+                    # prose hits. Preserve both promised tables before truncation.
+                    sparse = _protect_table_prefix(sparse, tables[:quota], target, quota)
+                    sparse = [replace(hit, rank=rank) for rank, hit in enumerate(sparse, 1)]
+                sparse_slots.append(sparse)
         else:
             bm25_top_k = _candidate_pool(store.chunks if store is not None else metadata, slot_top_k, scopes)
-            sparse = self.bm25_search(query, top_k=bm25_top_k) if bm25_top_k else []
+            sparse = self.bm25_search(bm25_query, top_k=bm25_top_k) if bm25_top_k else []
             sparse_slots = [_scoped_results(sparse, slot_top_k, scope) for scope in scopes]
 
         fused_slots = []
@@ -317,7 +349,10 @@ class RoutedRetriever:
             fusion_top_k = len(vector) + len(bm25) if quota else slot_top_k
             ranked = self.hybrid_search(vector, bm25, top_k=fusion_top_k)
             if quota:
-                eligible = {result_key(hit.chunk) for hit in table_slots[position]}
+                required_tables = table_slots[position]
+                if statement_scope == "both" and quota >= 2:
+                    required_tables = required_tables[:quota]
+                eligible = {result_key(hit.chunk) for hit in required_tables}
                 tables = [hit for hit in ranked if result_key(hit.chunk) in eligible]
                 ranked = _protect_table_prefix(ranked, tables, slot_targets[position], quota)
             fused_slots.append(ranked[:slot_top_k])
@@ -328,6 +363,8 @@ class RoutedRetriever:
                  "retrieval_mode_requested": self.config.retrieval_mode, "retrieval_mode_actual": actual,
                  "fallback_reason": fallback_reason,
                  "requested_years": coverage["requested_years"],
+                 "covered_years": coverage["covered_years"], "uncovered_years": coverage["uncovered_years"],
+                 "expanded_bm25_query": bm25_query, "table_quotas": quotas,
                  "excluded_older_doc_ids": coverage["excluded_older_doc_ids"],
                  "query_statement_scope": statement_scope,
                  "report_year_weights": report_weights,
@@ -448,7 +485,7 @@ class RoutedRetriever:
         for entity in entities[:2]:
             subquery = build_compare_entity_query(query, entity, entities)
             vector_results = self.vector_search(subquery, top_k=self.route_config.compare_entity_top_k)
-            bm25_results = self.bm25_search(subquery, top_k=self.route_config.compare_entity_top_k)
+            bm25_results = self.bm25_search(expand_bm25_query(subquery), top_k=self.route_config.compare_entity_top_k)
             supplemental.extend(
                 self.hybrid_search(
                     vector_results,
