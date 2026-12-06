@@ -43,6 +43,7 @@ def parse_args() -> argparse.Namespace:
     input_group.add_argument("--eval", help="评测集 JSON/JSONL，批量生成答案。")
     parser.add_argument("--question-type", choices=["auto", "fact", "compare", "summary"], default="auto")
     parser.add_argument("--output", default="data/generated/routed_answers.jsonl")
+    parser.add_argument("--trace-output", help="将完整十阶段 Trace 另写到新 JSONL 文件")
     parser.add_argument("--limit", type=int, default=0, help="批量模式最多处理多少条，0 表示不限制。")
     parser.add_argument("--start", type=int, default=0, help="批量模式从第几条开始处理。")
     parser.add_argument("--only-question-type", choices=["auto", "fact", "compare", "summary"], default="", help="批量模式只处理某类问题。")
@@ -277,6 +278,12 @@ def main() -> None:
         identity = {"index_dir": str(directory)}
         index_problem = index_error
     output_path = resolve_path(args.output)
+    trace_path = resolve_path(args.trace_output) if args.trace_output else None
+    if trace_path:
+        if trace_path.resolve() == output_path.resolve():
+            raise SystemExit("--trace-output 须与 --output 不同")
+        trace_path.parent.mkdir(parents=True, exist_ok=True)
+        trace_path.touch(exist_ok=False)
     failed = False
     used = 0
     for index, question in enumerate(questions, start=1):
@@ -287,6 +294,8 @@ def main() -> None:
         used += row["generation_requests"]
         failed |= row["status"] == "error"
         write_jsonl(output_path, [row])
+        if trace_path:
+            write_jsonl(trace_path, [row["pipeline_trace"]])
         print(f"[{index}/{len(questions)}] wrote {question['question_id']} -> {display_path(output_path)}")
         actual = row.get("retrieval_mode_actual")
         if actual:

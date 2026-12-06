@@ -94,7 +94,8 @@ def format_contexts(
              "config": {item.name: deepcopy(getattr(config, item.name)) for item in fields(config)
                         if item.name not in {"evidence_resolver", "tokenizer"}},
              "input_results": [{**_trace_chunk(result.chunk), "rank": result.rank, "score": float(result.score),
-                                "context_input_rank": getattr(result, "_context_input_rank", result.rank)} for result in results],
+                                "context_input_rank": getattr(result, "_context_input_rank", result.rank),
+                                "restore_input_rank": hasattr(result, "_context_input_rank")} for result in results],
              "input_slice": {"limit": config.max_contexts,
                              "included_ids": [str(r.chunk.get("chunk_id") or "") for r in included_inputs],
                              "excluded_ids": [str(r.chunk.get("chunk_id") or "") for r in results[len(included_inputs):]],

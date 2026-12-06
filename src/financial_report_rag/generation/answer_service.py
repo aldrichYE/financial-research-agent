@@ -6,6 +6,7 @@ import os
 import re
 import time
 
+from financial_report_rag.pipeline_trace import build_pipeline_trace
 from financial_report_rag.retrieval.evidence import assess_query_coverage
 from financial_report_rag.retrieval.query_service import run_evidence_query
 from financial_report_rag.retrieval.routed_retriever import retrieval_error_detail
@@ -306,11 +307,12 @@ def _apply_grounded_answer(result, data, query, sources, references):
     result["answer"] = _render_grounded(result)
 
 
-def answer_from_evidence(query, question_type, execution, *, client_factory, dry_run=False, summary_config=None):
+def answer_from_evidence(query, question_type, execution, *, client_factory, dry_run=False, summary_config=None,
+                         answer_engine=None):
     """Answer using exactly the formatted sources returned by run_evidence_query."""
     fmt, coverage = execution["formatted"], execution["coverage"]
     result = _base_result(query, question_type, execution["record"]["index_identity"])
-    legacy = os.getenv("FINANCIAL_RAG_ANSWER_ENGINE") == "legacy"
+    legacy = (answer_engine or os.getenv("FINANCIAL_RAG_ANSWER_ENGINE")) == "legacy"
     result["answer_engine"] = "legacy" if legacy else "grounded"
     result["scope"]["sources"] = [{k: ref.get(k) for k in ("ref_id", "source", "pages")} for ref in fmt.references]
     if not coverage.get("allow_context", True):
@@ -430,23 +432,41 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
 def answer_question(retriever_factory, query, question_type="auto", *, index_identity, client_factory,
                     question_id="demo_001", context_config=None, summary_config=None, dry_run=False):
     """Run one query. The second return value is its retrieval receipt for UI/CLI auditing."""
+    observation = {}
+    requested_type = question_type
+    classify_ms = None
+
+    def finish(result, execution, answer_ms=None):
+        actual_type = execution["record"]["question_type"] if execution else result["question_type"]
+        trace = build_pipeline_trace(query=query, requested_type=requested_type, actual_type=actual_type,
+                                     identity=index_identity, question_id=question_id, dry_run=dry_run,
+                                     summary_config=summary_config, result=result, execution=execution,
+                                     observed=observation, classify_ms=classify_ms, answer_ms=answer_ms)
+        result.update(run_id=trace["run_id"], pipeline_trace=trace)
+        if execution:
+            execution["record"].update(run_id=trace["run_id"], pipeline_trace=trace)
+        return result, execution
+
     try:
         retriever = retriever_factory()
+        classify_started = time.perf_counter()
         if question_type == "auto":
             coverage = assess_query_coverage(query, getattr(retriever, "metadata", []),
                                              inventory=getattr(retriever, "documents", None))
             question_type = "compare" if len(coverage.get("matched_company_doc_ids", {})) >= 2 else "fact"
+        classify_ms = (time.perf_counter() - classify_started) * 1000
         execution = run_evidence_query(retriever, query, question_type, index_identity=index_identity,
-                                       question_id=question_id, context_config=context_config)
+                                       question_id=question_id, context_config=context_config, observation=observation)
     except (Exception, SystemExit) as exc:
         result = _error(_base_result(query, question_type, index_identity), "retrieval",
                         "所选索引检索或证据回读失败。", exc)
         result["error"]["detail"] = retrieval_error_detail(exc)
-        return result, None
+        return finish(result, None)
+    answer_started = time.perf_counter()
     try:
         result = answer_from_evidence(query, question_type, execution, client_factory=client_factory,
                                       dry_run=dry_run, summary_config=summary_config)
     except (ValueError, TypeError, KeyError, IndexError, AttributeError, OSError) as exc:
         result = _error(_base_result(query, question_type, index_identity), "context",
                         "无法组装或核对本次来源。", exc)
-    return result, execution
+    return finish(result, execution, (time.perf_counter() - answer_started) * 1000)

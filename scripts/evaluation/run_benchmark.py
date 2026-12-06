@@ -17,9 +17,11 @@ sys.path.insert(0, str(ROOT / "src"))
 
 import pymupdf
 
-from financial_report_rag.evaluation.benchmark import render_report, score_case, summarize
+from financial_report_rag.evaluation.benchmark import _gold_evidence, render_report, score_case, summarize
 from financial_report_rag.generation.answer_service import answer_question, default_deepseek_model
-from financial_report_rag.generation.context_formatter import render_context_text
+from financial_report_rag.pipeline_trace import (
+    PIPELINE_STAGES, attach_judge_stage, current_trace_stages, evidence_for_scoring,
+)
 from financial_report_rag.generation.llm_client import OpenAIChatClient, OpenAIChatConfig
 from financial_report_rag.generation.provider import resolve_provider_route
 from financial_report_rag.parsing.mineru_source import file_sha256
@@ -82,34 +84,24 @@ def predict(question_id, query, retriever, identity, client_factory, dry_run):
         client_factory=client_factory, dry_run=dry_run,
     )
     record = execution["record"] if execution else {}
-    trace = record.get("retrieval_trace", {})
-    # Restrict the evidence used for grading to blocks exposed in the actual prompt.
-    prompt = "\n".join(m["content"] for m in result["messages"] if m["role"] == "user")
-    contexts = {f"资料{c.index}": c for c in execution["formatted"].contexts} if execution else {}
-    evidence = []
-    for candidate in record.get("context_trace", {}).get("candidates", []):
-        if candidate["decision"] != "selected":
-            continue
-        text = candidate["after_text"]
-        ctx = contexts[candidate["reference"]["ref_id"]]
-        if not text or render_context_text([ctx]) not in prompt:
-            continue
-        chunk = candidate["chunk"]
-        evidence.append({
-            **{k: chunk.get(k) for k in ("company", "report_period", "statement_scope", "doc_id")},
-            **candidate["reference"], "text": text,
-        })
-    child_hits = [{k: hit["chunk"].get(k) for k in ("chunk_id", "doc_id", "source", "pages", "statement_scope", "text")}
-                  for hit in trace.get("selected_child_results", [])]
+    observed = current_trace_stages(result["pipeline_trace"])["retrieval"]["output"]
     return {**result, "question_id": question_id, "dry_run": dry_run,
             "retrieval_calls": retriever.retrieval_calls - before, "retrieval_mode_actual": record.get("retrieval_mode_actual"),
             "retrieval_mode_requested": retriever.config.retrieval_mode, "coverage": record.get("coverage", {}),
             "fallback_reason": record.get("fallback_reason"),
-            "embedding_usage": record.get("embedding_usage"), "elapsed_seconds": time.perf_counter() - started,
-            "selected_child_results": child_hits, "context_evidence": evidence,
-            "context_references": [ref for ref in record.get("references", []) if any(
-                item["ref_id"] == ref["ref_id"] for item in evidence)],
-            "context_text": "\n\n".join(item["text"] for item in evidence)}
+            "embedding_usage": record.get("embedding_usage", observed["embedding_usage"]), "elapsed_seconds": time.perf_counter() - started,
+            **evidence_for_scoring(result, execution)}
+
+
+def stage_hint_for_case(case, score, pipeline_trace, pdf_pages):
+    if score["badcase"] != "retrieval_miss_synonym_or_lexical":
+        return None
+    stages = current_trace_stages(pipeline_trace)
+    candidates = stages["truncation"]["output"]["before_budget"]
+    if _gold_evidence(case, {"context_evidence": candidates}, pdf_pages)[0]:
+        return "truncation"
+    return None
+
 
 
 def run(args):
@@ -159,11 +151,25 @@ def run(args):
             handle.flush()
             print(f'{case["question_id"]}  {prediction["status"]}  requests={used}', flush=True)
 
-    with predictions_file.open(encoding="utf-8") as handle:
-        results = [score_case(case, json.loads(line), dry_run=args.dry_run, pdf_pages=pdf_pages,
-                              require_zero_embedding=args.retrieval_mode == "bm25")
-                   for case, line in zip(cases, handle)]
+    results = []
+    trace_file = directory / "traces.jsonl"
+    with predictions_file.open(encoding="utf-8") as predictions, trace_file.open("x", encoding="utf-8") as traces:
+        for case, line in zip(cases, predictions):
+            prediction = json.loads(line)
+            stage_started = time.perf_counter()
+            score = score_case(case, prediction, dry_run=args.dry_run, pdf_pages=pdf_pages,
+                               require_zero_embedding=args.retrieval_mode == "bm25")
+            pipeline_trace = prediction["pipeline_trace"]
+            stage_hint = stage_hint_for_case(case, score, pipeline_trace, pdf_pages)
+            attach_judge_stage(pipeline_trace, score, stage_hint=stage_hint,
+                               elapsed_ms=(time.perf_counter() - stage_started) * 1000)
+            score.update(run_id=pipeline_trace["run_id"],
+                         failed_stage_hint=current_trace_stages(pipeline_trace)["judge"]["output"]["failed_stage_hint"])
+            results.append(score)
+            traces.write(json.dumps(pipeline_trace, ensure_ascii=False, allow_nan=False) + "\n")
     evaluation = summarize(results, dry_run=args.dry_run)
+    evaluation["failed_stages"] = {stage: sum(r["failed_stage_hint"] == stage for r in results)
+                                   for stage in PIPELINE_STAGES}
     commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True)
     evaluation.update(eval_file=str(dataset), eval_sha256=file_sha256(dataset), index_identity=identity,
                       git_commit=commit.stdout.strip(), dataset_size=len(cases), complete=len(cases) == len(results),
@@ -181,6 +187,13 @@ def run(args):
         handle.write(f"\n实际模式题数：{json.dumps(actual_modes, ensure_ascii=False)}。"
                      f"Embedding 共 {embedding_batches} 批 / {embedding_attempts} 次尝试，"
                      f"输入 Token：{embedding_tokens if embedding_tokens is not None else '未返回'}。\n")
+        handle.write("\n## 十阶段错因汇总\n\n")
+        handle.write("阶段计数 " + " / ".join(f"{stage} {count}"
+                                                for stage, count in evaluation["failed_stages"].items()) + "。\n\n")
+        handle.write("| 题号 | 主要错因 | 阶段 | Run ID |\n|---|---|---|---|\n")
+        for row in results:
+            if not row["passed"]:
+                handle.write(f"| {row['question_id']} | {row['badcase']} | {row['failed_stage_hint']} | {row['run_id']} |\n")
     return directory
 
 

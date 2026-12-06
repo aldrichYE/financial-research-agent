@@ -265,10 +265,28 @@ def retrieval_run_record(result: dict) -> dict:
                         "working_directory": str(Path.cwd())}}
 
 
+def render_pipeline_trace(trace: dict) -> None:
+    if not trace:
+        return
+    with st.expander("十阶段 Trace（prepare → judge）"):
+        st.caption(f"Run ID：{trace['run_id']}")
+        st.table([{"阶段": node["stage"], "状态": node["status"], "版本": node["version"],
+                   "毫秒": node["elapsed_ms"], "候选变化":
+                       f"{node['candidate_delta']['before_count']} → {node['candidate_delta']['after_count']}"}
+                  for node in trace["stages"]])
+        route = next(node["output"] for node in trace["stages"] if node["stage"] == "route")
+        st.markdown("**内容分流 · 检索算法 · 过滤策略**")
+        st.json({key: route[key] for key in ("content_channels", "algorithms", "filter_policy")}, expanded=False)
+        st.json(trace, expanded=False)
+        st.download_button("下载十阶段 Trace", data=json.dumps(trace, ensure_ascii=False, indent=2),
+                           file_name=f"pipeline-trace-{trace['run_id']}.json", mime="application/json")
+
+
 def render_result(result: dict) -> None:
     """渲染一次问答结果。"""
     if result.get("index_identity"):
         render_index_identity(result["index_identity"])
+    render_pipeline_trace(result.get("pipeline_trace"))
     if result.get("formatted") is None:
         st.error(result["answer"])
         if (detail := (result.get("error") or {}).get("detail")):
@@ -441,7 +459,8 @@ def main() -> None:
     }
     show_actual_mode(actual_mode, record)
     run_record = retrieval_run_record({"query_record": record})
-    run_record.update(answer_status=result["status"], answer=result["answer"], answer_references=result["references"],
+    run_record.update(run_id=result["run_id"], pipeline_trace=result["pipeline_trace"],
+                      answer_status=result["status"], answer=result["answer"], answer_references=result["references"],
                       facts=result["facts"], calculations=result["calculations"], analysis=result["analysis"],
                       missing=result["missing"], answer_engine=result.get("answer_engine"),
                       generation_requests=result["generation_requests"], generation_usage=result["usage"],
