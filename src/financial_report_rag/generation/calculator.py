@@ -7,7 +7,8 @@ import re
 import unicodedata
 
 
-_NUMBER = r"[+-]?(?:[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
+_UNSIGNED_NUMBER = r"(?:[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
+_NUMBER = rf"[+-]?{_UNSIGNED_NUMBER}"
 NUMBER_TOKEN = re.compile(rf"(?<![0-9.,+-]){_NUMBER}(?![0-9]|[.,][0-9])")
 _SCALES = {"": 0, "千": 3, "万": 4, "百万": 6, "亿": 8}
 _CURRENCIES = {"人民币": "CNY", "港元": "HKD", "港币": "HKD", "美元": "USD",
@@ -26,7 +27,11 @@ def parse_decimal(value: str) -> Decimal:
     if not isinstance(value, str):
         raise ValueError("操作数的数值须为原文字符串")
     text = normalized_numeric_text(value).strip()
-    if len(text) > 100 or not re.fullmatch(_NUMBER, text):
+    if len(text) > 100:
+        raise ValueError("数值格式无效")
+    if text.startswith("(") and text.endswith(")") and re.fullmatch(_UNSIGNED_NUMBER, text[1:-1]):
+        text = "-" + text[1:-1]
+    if not re.fullmatch(_NUMBER, text):
         raise ValueError("数值格式无效")
     return Decimal(text.replace(",", ""))
 
