@@ -13,7 +13,7 @@ from urllib.error import HTTPError
 
 import pymupdf
 
-from financial_report_rag.generation.answer_service import answer_question
+from financial_report_rag.generation.answer_service import _apply_grounded_answer, _base_result, answer_question
 from financial_report_rag.generation.calculator import parse_decimal
 from financial_report_rag.generation.citation_verifier import CitationVerifier
 from financial_report_rag.ingestion.bm25_corpus import _restore_numeric_rows
@@ -23,7 +23,7 @@ from financial_report_rag.pipeline_trace import current_trace_stages
 from financial_report_rag.retrieval.bm25_store import BM25Store
 from financial_report_rag.retrieval.embeddings import FlagEmbeddingModel
 from financial_report_rag.retrieval.evidence import registered_documents
-from financial_report_rag.retrieval.parent_document import ParentDocumentStore, structure_rejection
+from financial_report_rag.retrieval.parent_document import ParentDocumentStore, expand_results_to_parents, structure_rejection
 from financial_report_rag.retrieval.query_rewrite import plan_query
 from financial_report_rag.retrieval.reranker import CloudRerankError, CloudReranker
 from financial_report_rag.retrieval.routed_retriever import (
@@ -319,6 +319,66 @@ class InferenceBoundaryPromptTests(unittest.TestCase):
             GROUNDED_SYSTEM_PROMPT,
         )
         self.assertIn('已引用原文确认金额格留空时，用 partial 并保留上述分析和缺口。', GROUNDED_SYSTEM_PROMPT)
+
+
+class FinalAnswerAndReportingScopeTests(unittest.TestCase):
+    def test_explicit_refusal_publishes_no_citations_but_preserves_partial_evidence(self):
+        source = "| 其中：示例资源 |  |\n| 营业收入 | 700 |"
+        references = [{"ref_id": "资料1", "source": "sample.pdf", "pages": [8]}]
+        explanation = {"kind": "source_fact", "point": "报告对应子行留空",
+                       "citations": [{"ref": 1, "quote": "| 其中：示例资源 |  |"}]}
+        fact = {"label": "营业收入", "value": "700", "unit": "元", "ref": 1, "quote": "| 营业收入 | 700 |"}
+        for status, facts, expected in (("insufficient", [], "not_found"), ("partial", [], "partial"),
+                                        ("partial", [fact], "partial"), ("insufficient", [fact], "partial")):
+            with self.subTest(status=status, count=len(facts)):
+                output = _base_result("示例问句", "fact", {})
+                raw = {"status": status, "facts": facts, "calculations": [], "analysis": [explanation],
+                       "missing": ["未披露所问子行金额"]}
+                _apply_grounded_answer(output, raw, "示例问句", {1: source}, references)
+                self.assertEqual(output["status"], expected)
+                self.assertEqual(output["missing"], raw["missing"])
+                self.assertEqual(len(output["facts"]), len(facts))
+                if expected == "not_found":
+                    self.assertFalse(output["analysis"])
+                    self.assertFalse(output["references"])
+                    self.assertNotIn("[资料1]", output["answer"])
+                else:
+                    self.assertTrue(output["analysis"])
+                    self.assertEqual(output["references"], references)
+
+    def test_numbered_summary_continuation_propagates_title_after_ranking(self):
+        opening = chunk("heading", "六、主要会计数据和财务指标\n| 项目 | 本年与上年 |  |\n"
+                        "| --- | --- | --- |\n| 营业收入（元） | 98 | 90 |", 6, scope="consolidated")
+        continuation = chunk("next", "| 归属于上市公司股东的净利 | 20 | 11 |\n| --- | --- | --- |\n"
+                             "| 润（元） |  |  |", 7)
+        generic = chunk("generic", "| 总资产（元） | 200 | 100 |", 8)
+        unrelated = chunk("unrelated", "七、另一类指标\n| 营业收入（元） | 33 | 24 |", 7)
+        store = ParentDocumentStore([opening, continuation, generic, unrelated], structured=True)
+        self.assertEqual(store.annotate_evidence_scope(generic)["inherited_from_page"], 6)
+        self.assertNotIn("effective_statement_scope", store.annotate_evidence_scope(unrelated))
+        ranked_hit = SearchResult(0.9, 1, store.annotate(continuation))
+        self.assertEqual(ranked_hit.chunk["effective_statement_scope"], "unspecified")
+        fmt = format_contexts(expand_results_to_parents([ranked_hit], store, mode="page"))
+        evidence = fmt.contexts[0]
+        self.assertEqual(evidence.pages, [7])
+        self.assertEqual(evidence.effective_statement_scope, "consolidated")
+        self.assertEqual(evidence.inherited_from_page, 6)
+        self.assertIn("scope=合并", fmt.text)
+        self.assertIn("statement=主要会计数据和财务指标 inherited_from_page=6", fmt.text)
+
+    def test_exclusive_numeric_caption_respects_parent_and_ignores_heading_free_prose(self):
+        group = chunk("group", "| 归属于母公司所有者的净利润 | 13 |", 31)
+        parent = chunk("parent", "母公司利润表\n| 少数股东损益 | 6 |", 32, scope="parent")
+        unknown = chunk("unknown", "本页文字解释少数股东损益\n| 营业收入 | 17 |", 37)
+        store = ParentDocumentStore([group, parent, unknown], structured=True)
+        hits = [SearchResult(0.9, rank, store.annotate(row)) for rank, row in enumerate([group, parent, unknown], 1)]
+        fmt = format_contexts(expand_results_to_parents(hits, store, mode="page"), query="披露情况")
+        self.assertEqual([c.effective_statement_scope for c in fmt.contexts], ["consolidated", "parent", "unspecified"])
+        headers = [line for line in fmt.text.splitlines() if line.startswith("[资料")]
+        self.assertIn("scope=合并", headers[0])
+        self.assertIn("scope=母公司", headers[1])
+        self.assertNotIn("scope=", headers[2])
+        self.assertIn("granularity=", headers[2])
 
 
 if __name__ == "__main__":
