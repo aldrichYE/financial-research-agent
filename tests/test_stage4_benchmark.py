@@ -120,6 +120,12 @@ class BenchmarkScoringTests(unittest.TestCase):
         self.assertFalse(scored["top5_retrieval_hit"])
         self.assertTrue(scored["passed"])
 
+    def test_plain_text_claim_keeps_amount_and_year_together(self):
+        self.pred.update(facts=[], answer="2024年合并金额为120元。")
+        self.assertTrue(self.score()["values_ok"])
+        self.pred["answer"] = "2024年合并金额为80元，2025年合并金额为120元。"
+        self.assertFalse(self.score()["values_ok"])
+
     def test_wrong_year_or_scope(self):
         for key, replacement in (("period", "2025年"), ("scope", "母公司")):
             with self.subTest(key=key):
