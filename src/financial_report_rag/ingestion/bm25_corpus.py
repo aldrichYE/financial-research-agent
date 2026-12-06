@@ -172,12 +172,29 @@ def _read_numeric_cell(page, bounds, original):
 
 
 def _restore_numeric_rows(page, rows, boxes):
-    return [
-        [_clean_cell(_read_numeric_cell(page, rect, value)
-                     if rect and value and DISPLACED_PUNCTUATION.search(value) else value)
-         for value, rect in zip(row, bounds, strict=True)]
-        for row, bounds in zip(rows, boxes, strict=True)
-    ]
+    restored = []
+    for row, bounds in zip(rows, boxes, strict=True):
+        if len(row) != len(bounds):
+            raise ValueError("table row and cell bounds lengths differ")
+        cleaned = [_clean_cell(value) for value in row]
+        for index, rect in enumerate(bounds):
+            value = cleaned[index]
+            if not rect or not value or not DISPLACED_PUNCTUATION.search(row[index]):
+                continue
+            # The extractor can separate the closing glyph into its own cell.
+            # Consume it only if same-baseline glyph readback restores the
+            # complete parenthesized amount.
+            if (value.startswith(("(", "（")) and not value.endswith((")", "）"))
+                    and index + 1 < len(row) and cleaned[index + 1] in (")", "）") and bounds[index + 1]):
+                joined = pymupdf.Rect(rect) | pymupdf.Rect(bounds[index + 1])
+                amount = _clean_cell(_read_numeric_cell(page, joined, value))
+                if (amount.startswith(("(", "（")) and amount.endswith((")", "）"))
+                        and not amount[1:-1].startswith(("-", "−", "+"))):
+                    cleaned[index:index + 2] = [amount, ""]
+                    continue
+            cleaned[index] = _clean_cell(_read_numeric_cell(page, rect, row[index]))
+        restored.append(cleaned)
+    return restored
 
 
 def _extract_tables(page, page_number, plumber):
