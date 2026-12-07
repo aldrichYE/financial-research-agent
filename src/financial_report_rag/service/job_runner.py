@@ -2,14 +2,16 @@
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
-import re
+import subprocess
+import sys
 from threading import Lock
+from typing import Literal
 from uuid import uuid4
 
-from ..ingestion.kb_lifecycle import _fsync_dir, _read, _write
+from ..ingestion.kb_lifecycle import KnowledgeBase, _fsync_dir, _read, _write
+from .job_worker import SUCCESS, committed_version, engine_job, execute_job, receipt_path
 
-_JOB_ID = re.compile(r"[0-9a-f]{32}")
-_TERMINAL = {"published", "noop_duplicate", "failed", "prepared"}
+_TERMINAL = SUCCESS | {"failed"}
 
 
 class UploadError(ValueError):
@@ -19,24 +21,26 @@ class UploadError(ValueError):
 
 
 class JobRunner:
-    def __init__(self, kb, *, max_upload_bytes=50 * 1024 * 1024):
+    def __init__(self, kb, *, execution_mode: Literal["subprocess", "thread"] | None = None,
+                 max_upload_bytes=50 * 1024 * 1024):
         if max_upload_bytes < 5:
             raise ValueError("upload size limit is invalid")
+        if execution_mode is None:
+            execution_mode = "subprocess" if type(kb) is KnowledgeBase else "thread"
+        if execution_mode not in {"subprocess", "thread"}:
+            raise ValueError("execution_mode must be subprocess or thread")
         self.kb = kb
+        self.execution_mode = execution_mode
         self.max_upload_bytes = max_upload_bytes
-        self.directory = kb.root / "service_jobs"
         self._lock = Lock()
         self._active = set()
         self._workers = ThreadPoolExecutor(max_workers=1, thread_name_prefix="financial-kb-writer")
 
     def _receipt(self, job_id):
-        if not isinstance(job_id, str) or not _JOB_ID.fullmatch(job_id):
-            raise KeyError("job")
-        return self.directory / job_id / "task.json"
+        return receipt_path(self.kb.root, job_id)
 
     def _engine_job(self, job_id):
-        engine = self.kb.root / "jobs" / f"{job_id}.json"
-        return _read(engine) if engine.is_file() else None
+        return engine_job(self.kb.root, job_id)
 
     def _save_upload(self, destination, stream):
         signature = stream.read(5)
@@ -100,25 +104,39 @@ class JobRunner:
             raise
 
     def _execute(self, row):
-        job_id, operation = row["job_id"], row["operation"]
+        job_id = row["job_id"]
         receipt = self._receipt(job_id)
         try:
-            _write(receipt, {**row, "status": "pending"})
-            if operation == "rollback":
-                result = self.kb.rollback(**row["options"])
-                result = {"status": "published", "kb_version_id": result["kb_version_id"]}
-            elif self._engine_job(job_id):
-                result = self.kb.resume(job_id)
+            if self.execution_mode == "subprocess":
+                subprocess.run(self._subprocess_command(job_id), check=True, env=self._worker_environment(),
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               start_new_session=True)
+                if _read(receipt)["status"] not in _TERMINAL:
+                    raise RuntimeError("worker exited without a terminal receipt")
             else:
-                result = getattr(self.kb, operation)(**row["options"], job_id=job_id)
-            _write(receipt, {**row, "status": result["status"], "kb_version_id": result.get("kb_version_id"),
-                             "stats": result.get("stats"), "failed_phase": result.get("failed_phase"),
-                             "doc_id": result.get("doc_id")})
+                execute_job(self.kb, job_id)
         except Exception:
-            _write(receipt, {**row, "status": "failed"})
+            engine = self._engine_job(job_id)
+            if engine is not None and engine["status"] in SUCCESS:
+                _write(receipt, {**row, **engine})
+            elif version := committed_version(self.kb.root, row):
+                _write(receipt, {**row, "status": "published", "kb_version_id": version})
+            else:
+                _write(receipt, {**row, "status": "failed", "failed_phase": self.execution_mode})
         finally:
             with self._lock:
                 self._active.discard(job_id)
+
+    def _subprocess_command(self, job_id):
+        return [sys.executable, "-B", "-P", "-m", "financial_report_rag.service.job_worker",
+                "--kb-root", str(self.kb.root), "--job-id", job_id]
+
+    @staticmethod
+    def _worker_environment():
+        env = os.environ.copy()
+        source = str(Path(__file__).resolve().parents[2])
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (source, env.get("PYTHONPATH"))))
+        return env
 
     def status(self, job_id):
         receipt = self._receipt(job_id)
@@ -131,10 +149,16 @@ class JobRunner:
             row = _read(receipt)
             active = job_id in self._active
         engine = self._engine_job(job_id) if row["status"] != "queued" else None
-        if engine is not None and (active or engine["status"] in {"published", "noop_duplicate", "prepared"}):
+        if engine is not None and (engine["status"] in SUCCESS or active and engine["status"] != "failed"):
             row = {**row, **engine}
+        elif active and row["status"] == "failed":
+            # A failed job can be resumed after its worker has been reaped.
+            row["status"] = "pending"
         elif not active and row["status"] not in _TERMINAL:
-            row["status"] = "failed"
+            if version := committed_version(self.kb.root, row):
+                row.update(status="published", kb_version_id=version)
+            else:
+                row["status"] = "failed"
         return self._public(row)
 
     @staticmethod

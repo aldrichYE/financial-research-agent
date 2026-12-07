@@ -168,7 +168,7 @@ curl -fsS "http://127.0.0.1:8000/v1/kb/jobs/$JOB_ID"
 - `/v1/qa` 同步返回结果。`/v1/qa/stream` 先发送阶段事件，核验后发送 `delta`，最后发送与同步契约一致的 `final` 和 `done`。Dry-run 和拒答可直接发送最终状态。可用 `X-Request-ID` 与结果中的 `run_id` 对照跟踪。
 - 上传 PDF 后即返回 HTTP 202 及 `job_id`。发布前读请求继续使用旧快照。失败任务可用 `POST /v1/kb/jobs/{job_id}/resume` 恢复。更正上传填写 `operation=correct`、`supersedes_doc_id`、`filing_date`、`report_version`。
 - 默认监听回环。本机配置 `FINANCIAL_RAG_API_TOKEN` 后，所有 `/v1/*` 请求携带 `Authorization: Bearer <token>`。绑定非回环地址必须设置 Token；携带 Token 的远端 UI 请求使用 HTTPS。`--rate-limit-per-minute` 配置滑动窗口，超限返回 429 和 `Retry-After`。
-- API 以单进程托管 KB 写队列，使用 SQLite 会话库。持有同一服务 Token 的客户端共享该服务的会话与管理权限。
+- API 串行调度受管 KB 写入。默认每个作业在独立 Python 子进程构建快照，退出时回收构建内存，服务优雅停机时等待队列收尾。嵌入应用可用 `create_app(execution_mode="thread")` 在同进程执行测试替身。会话使用 SQLite，持有同一服务 Token 的客户端共享会话与管理权限。
 
 ## v4.1 上下文模式与研究白板
 
@@ -196,6 +196,17 @@ python scripts/service/manage_memory.py profile-forget auto-research --json
 `--session-id` 关联已有会话。生成 CLI 与 FastAPI 缺省按是否提供会话选择 `session_working` 或 `stateless`。FastAPI 的 `/v1/qa` 和 `/v1/qa/stream` 支持 `context_mode` 与 `profile_id`。管理端点位于 `/v1/memory/profiles/{profile_id}` 和 `/v1/sessions/{session_id}/{working-memory,constraints,recap}`，通过 `FINANCIAL_RAG_API_TOKEN` 配置 Bearer Token 后访问。
 
 会话与白板同存 `sessions.sqlite`，删除会话时同时删除白板。长期偏好另存 `work/service/memory.sqlite`，可使用 `FINANCIAL_RAG_MEMORY_DB` 或 CLI 的 `--memory-db` 指定。会话库使用 `FINANCIAL_RAG_SESSION_DB` 或 `--session-db` 指定。用 `backup --include-ops` 可连同这两个 SQLite 库一起备份。Streamlit「遗忘此 Profile」及 `profile-forget` 会删除当前长期偏好记录。
+
+## v4.2 披露时点与精确缓存
+
+内置披露日登记表覆盖比亚迪、长安汽车和上汽集团的 2023–2025 年报。历史查询按北京时间自然日筛选，截至日当天的披露可用。登记日绑定官方全文 PDF 的 SHA-256、发行人及报告期。截止日前尚未披露的年报和仍无可信披露日的报告都会被排除。Trace 记录命中的官方披露来源。
+
+```bash
+python scripts/generation/generate_answers.py --index-dir "$KB" --as-of-date 2025-04-30 \
+  --retrieval-mode bm25 --query '上汽集团2024年合并经营活动产生的现金流量净额是多少？'
+```
+
+受管快照中的已核验 SQL 事实和计算可在进程内精确复用。缓存键绑定 KB 版本、披露截止日、上下文模式、结构化计划、事实库与登记表身份，并隔离会话与 Profile。解释性问答仍会检索原件并签发当轮引文。Trace 的 `prepare.output.exact_cache` 显示命中状态。设 `FINANCIAL_RAG_FACT_CACHE=off` 可停用，dry-run 始终绕过缓存。
 
 ## v3.0 运行治理与发布
 
@@ -235,7 +246,7 @@ python -B scripts/evaluation/benchmark_capacity.py --index-dir "$HYBRID_INDEX" -
 
 GitHub CI 在 push 和 pull request 运行同一离线门禁。离线模式阻断 Python 出站网络，运行正式测试、源码检查和 Trace 复放。找到冻结 BM25 索引后会执行 24+8 题 dry-run。复验零漂移需同时传入 v3.0 的 `--baseline-benchmark-dir` 和 `--baseline-holdout-dir`。独立的 `--mode live-smoke` 要求显式运行及两种云端密钥，最多各发送一次最小探针。
 
-容量脚本以 6,460 块 Hybrid 索引导入独立的 Qdrant Local 与 FAISS 受管 KB，启动 FastAPI 回环进程，记录并发 1、4、8、16 和后台入库时的分位延迟、吞吐量、RSS、租约命中与操作计时。默认使用可复现的离线生成与查询向量，输出 `capacity-baseline.json` 和 `CAPACITY_REPORT.md`。将测得的容量用作相同硬件、线程及负载下的基线。
+容量脚本以 6,460 块 Hybrid 索引导入独立的 Qdrant Local 与 FAISS 受管 KB，启动 FastAPI 回环进程，记录并发 1、4、8、16 和后台入库时的分位延迟、吞吐量、RSS、租约命中与操作计时。测量进程走文档路径，使用可复现的离线生成与查询向量，输出 `capacity-baseline.json` 和 `CAPACITY_REPORT.md`。可传入 `--code-root` 用同一压测脚本运行旧版对照；两次运行各用单独输出目录。
 
 ## 快照回收、备份与恢复
 

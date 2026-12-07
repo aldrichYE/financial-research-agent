@@ -331,7 +331,9 @@ class KnowledgeBase:
                 if (path := self.root / "snapshots" / version / "index_manifest.json").is_file()
                 and (manifest := _read(path))]
 
-    def rollback(self, kb_version_id):
+    def rollback(self, kb_version_id, *, event_id=None):
+        if event_id is not None:
+            self._job_path(event_id)
         with self._writer():
             pointer = _managed_pointer(self.root)
             self._recover_publication(pointer)
@@ -340,7 +342,7 @@ class KnowledgeBase:
                 raise KBValidationError("只能回滚到已发布的历史快照")
             target, _, _ = resolve_snapshot(self.root, kb_version_id)
             counts = verify_snapshot_consistency(target)
-            return self._publish(target, counts, event="rollback", previous=pointer, event_id=uuid4().hex)
+            return self._publish(target, counts, event="rollback", previous=pointer, event_id=event_id or uuid4().hex)
 
     def _recover_publication(self, pointer):
         if not pointer:

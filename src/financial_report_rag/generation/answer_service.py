@@ -535,9 +535,13 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
         result.update(shortcut)
         return finish(result, None)
 
+    cache_namespace = None
+    if not dry_run:
+        state = memory.receipt if memory is not None else {"context_mode": "stateless"}
+        cache_namespace = (state["context_mode"], session_id, state.get("profile_id"))
     try:
         structured = run_fact_query(index_identity, query, question_type, as_of_date=as_of_date,
-                                    version_registry=version_registry)
+                                    version_registry=version_registry, cache_namespace=cache_namespace)
     except (ValueError, sqlite3.Error, OSError) as exc:
         result = _error(_base_result(query, question_type, index_identity), "fact_layer", "无法读取或核对当前快照的财务事实。", exc)
         return finish(result, None)
@@ -547,7 +551,8 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
         cutoff = structured["as_of_date"]
         narrative, execution, unavailable = None, None, False
         question_type = "fact" if target or structured["plan"]["intent"] == "lookup" else "compare"
-        observation.update(coverage={"allow_context": False, "code": "structured_fact_only"},
+        observation.update(coverage={"allow_context": False, "code": "structured_fact_only",
+                                     **({"governance": structured["governance"]} if "governance" in structured else {})},
                            query=query.strip(), prepare_ms=structured["elapsed_ms"])
         if target and target["allowed_doc_ids"]:
             try:

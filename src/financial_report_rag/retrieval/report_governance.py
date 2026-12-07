@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import date
+from functools import lru_cache
+import hashlib
 import json
 from pathlib import Path
 
 _VERSIONS = {"original", "revised", "restated", "corrected"}
 _STATUSES = {"active", "superseded", "deprecated"}
 _FIELDS = ("report_version", "version_rank", "filing_date", "status", "supersedes_doc_id", "restatement_note")
+_OFFICIAL_FILING_REGISTRY = Path(__file__).resolve().parents[1] / "data" / "report_filing_dates.json"
 
 
 class ReportGovernanceError(ValueError):
@@ -102,6 +105,28 @@ def _order(key, versions):
     return row["version_rank"], row["filing_date"] or "", key
 
 
+@lru_cache(maxsize=1)
+def _official_filing_registry():
+    content = _OFFICIAL_FILING_REGISTRY.read_bytes()
+    registry = json.loads(content)
+    if registry["schema"] != "financial.official_filing_dates.v1":
+        raise ReportGovernanceError("官方披露日登记表版本无效")
+    return {entry["source_sha256"]: entry for entry in registry["documents"].values()}, hashlib.sha256(content).hexdigest()
+
+
+def official_filing_registry_digest():
+    """Identify the same shipped date registry used for historical eligibility."""
+    return _official_filing_registry()[1]
+
+
+def _official_filing_date(document, registry):
+    digest = document.get("source_sha256") or document.get("_indexed_source_sha256")
+    entry = registry.get(digest) if isinstance(digest, str) else None
+    if entry is None or _identity(document) != _identity(entry):
+        return None
+    return {"filing_date": _date(entry["filing_date"], "filing_date"), "source_url": entry["source_url"]}
+
+
 def resolve_document_versions(documents, *, as_of_date=None, version_registry=None, version_metadata=None):
     """Return an auditable eligible set. Undated reports fail closed at a historical cutoff."""
     cutoff = _date(as_of_date, "as_of_date")
@@ -130,8 +155,21 @@ def resolve_document_versions(documents, *, as_of_date=None, version_registry=No
     if not summary["enabled"]:
         return summary
 
-    versions = {key: _metadata({**embedded.get(key, {}), **manifest.get(key, {}), **registry.get(key, {})},
-                               default or manifest_default) for key in by_id}
+    official_registry = _official_filing_registry()[0] if cutoff else {}
+    versions, official_dates = {}, {}
+    for key, document in by_id.items():
+        explicit = registry.get(key, {})
+        fields = {**embedded.get(key, {}), **manifest.get(key, {}), **explicit}
+        if cutoff and fields.get("filing_date") is None and "filing_date" not in explicit:
+            if (source := _official_filing_date(document, official_registry)) is not None:
+                fields["filing_date"] = source["filing_date"]
+                official_dates[key] = source
+        versions[key] = _metadata(fields, default or manifest_default)
+    if official_dates:
+        summary["official_filing_date_sources"] = official_dates
+        summary["official_filing_registry_sha256"] = official_filing_registry_digest()
+        if summary["version_registry_source"] is None:
+            summary["version_registry_source"] = "built_in_official_registry"
     groups = defaultdict(list)
     group_for = {key: _identity(doc) or (key,) for key, doc in by_id.items()}
     for key, group in group_for.items():
