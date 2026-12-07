@@ -245,7 +245,7 @@ class ServiceTests(unittest.TestCase):
                 raise TimeoutError("test missed release")
             return verify(path)
 
-        with TestClient(self.app(kb)) as client:
+        with TestClient(self.app(kb, execution_mode="thread")) as client:
             with patch.object(kb_lifecycle, "verify_snapshot_consistency", delay):
                 upload = client.post("/v1/kb/documents", files={"file": ("byd_2023.pdf", self.prev.read_bytes())})
                 self.assertEqual(upload.status_code, 202, upload.text)

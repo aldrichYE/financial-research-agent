@@ -10,6 +10,48 @@ from ..data.company_identity import CompanyDirectory
 from .bm25_store import expand_bm25_query
 from .evidence import _report_year_mentions
 
+# High-confidence financial & issuer typos. Never alters numbers, periods, or valid terms.
+_TYPO_MAP = {
+    "比雅迪": "比亚迪",
+    "比亞迪": "比亚迪",
+    "毕亚迪": "比亚迪",
+    "上汽极团": "上汽集团",
+    "长案汽车": "长安汽车",
+    "净利闰": "净利润",
+    "归母净利闰": "归母净利润",
+    "营业收人": "营业收入",
+    "营业务收入": "营业收入",
+    "营业务成本": "营业成本",
+    "营业城本": "营业成本",
+    "现今流量": "现金流量",
+    "现今流": "现金流",
+    "现金流量净鹅": "现金流量净额",
+    "资产总记": "资产总计",
+    "总资惨": "总资产",
+    "研发废用": "研发费用",
+}
+_TYPOS = re.compile("|".join(map(re.escape, sorted(_TYPO_MAP, key=len, reverse=True))))
+
+
+def correct_financial_typos(query: str) -> tuple[str, list[dict[str, str]]]:
+    """Deterministically correct unambiguous financial typos and return an audit trail."""
+    if not isinstance(query, str) or not query:
+        return query, []
+    applied: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def replace(match: re.Match[str]) -> str:
+        wrong = match.group(0)
+        right = _TYPO_MAP[wrong]
+        pair = (wrong, right)
+        if pair not in seen:
+            seen.add(pair)
+            applied.append({"from": wrong, "to": right})
+        return right
+
+    return _TYPOS.sub(replace, query), applied
+
+
 # Use unambiguous investor abbreviations here. The broader caption additions
 # stay on the lexical side, where they cannot change the requested metric.
 _CANONICAL = {
@@ -42,9 +84,11 @@ class QueryRewritePlan:
     synonym_expansions: list[str]
     sanitized_query: str
     bm25_query: str
+    typo_corrections: tuple[dict[str, str], ...] = ()
 
 
 def plan_query(query: str, coverage: dict, kind: str) -> QueryRewritePlan:
+    query, typo_corrections = correct_financial_typos(query)
     uncovered = coverage["uncovered_years"]
     sanitized = query
     for mention in reversed(list(_report_year_mentions(query))):
@@ -82,4 +126,8 @@ def plan_query(query: str, coverage: dict, kind: str) -> QueryRewritePlan:
         subqueries = [Subquery("metric", f"{subject} 金额 期末余额 合计"),
                       Subquery("explanation" if _EXPLANATION.search(main) else "composition",
                                f"{subject} {'变动原因 说明' if _EXPLANATION.search(main) else '明细 构成'}")]
-    return QueryRewritePlan(main, subqueries, additions, sanitized, " ".join([sanitized, *additions]).strip())
+    return QueryRewritePlan(
+        main, subqueries, additions, sanitized,
+        " ".join([sanitized, *additions]).strip(),
+        tuple(typo_corrections),
+    )

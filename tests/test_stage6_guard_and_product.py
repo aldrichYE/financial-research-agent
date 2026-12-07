@@ -118,7 +118,7 @@ class Stage6DemoTests(unittest.TestCase):
             pdf = directory / "annual.pdf"
             write_report(pdf)
             identity = build_corpus([pdf], directory / V3)
-            with patch("financial_report_rag.retrieval.index_identity._shared_checkout", return_value=directory), \
+            with patch("financial_report_rag.retrieval.index_identity._checkout_roots", return_value=(directory,)), \
                  patch.dict(os.environ, {"FINANCIAL_RAG_INDEX_DIR": "", "FINANCIAL_RAG_QUERY_LOG_DIR": tmp}), \
                  patch("financial_report_rag.generation.llm_client.OpenAIChatClient.generate_response",
                        side_effect=AssertionError("API call in offline AppTest")) as generate:

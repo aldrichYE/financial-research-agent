@@ -39,7 +39,7 @@ def main():
 
     app = create_app(index_dir=args.index_dir, session_db=args.session_db, memory_db=args.memory_db,
                      feedback_dir=args.feedback_dir, api_token=token, rate_limit_per_minute=args.rate_limit_per_minute,
-                     ops_db=args.ops_db)
+                     ops_db=args.ops_db, execution_mode="subprocess")
     uvicorn.run(app, host=args.host, port=args.port, proxy_headers=False, workers=1)
 
 

@@ -276,8 +276,15 @@ def registered_documents(chunks: list[dict]) -> list[dict]:
                 pass
         if chunk.get("source"):
             doc["sources"].add(str(chunk["source"]))
-    return [{key: sorted(value) if isinstance(value, set) else value for key, value in doc.items()}
-            for doc in documents.values()]
+        if isinstance(chunk.get("source_sha256"), str) and chunk["source_sha256"]:
+            doc.setdefault("_source_hashes", set()).add(chunk["source_sha256"])
+    result = []
+    for doc in documents.values():
+        hashes = doc.pop("_source_hashes", ())
+        if len(hashes) == 1:
+            doc["_indexed_source_sha256"] = next(iter(hashes))
+        result.append({key: sorted(value) if isinstance(value, set) else value for key, value in doc.items()})
+    return result
 
 
 FORWARD_LOOKING = re.compile(r"预测|预计|计划|目标|指引|预算|展望")
@@ -404,7 +411,7 @@ def _assess_coverage(query: str, inventory: list[dict]) -> dict:
     Unknown/conflicting inventory remains unknown rather than becoming absent.
     """
     result = {"code": "coverage_not_assessed", "allow_context": True,
-              "scope": "registered_report_periods_not_full_metric_validation", "documents": inventory,
+              "scope": "registered_report_periods_not_full_metric_validation",
               "requested_period": None, "matched_companies": [], "message": ""}
     # A publication year or an amount/count that resembles a year is not a
     # requested financial period. Future guidance may occur in an older report.
@@ -412,10 +419,12 @@ def _assess_coverage(query: str, inventory: list[dict]) -> dict:
     forward = bool(FORWARD_LOOKING.search(query))
 
     directory = CompanyDirectory(inventory)
-    result["documents"] = [
-        {**doc, "aliases": sorted(set(doc["aliases"]) | directory.aliases_for(doc["companies"][0]))}
-        if len(doc["companies"]) == 1 else doc for doc in inventory
-    ]
+    result["documents"] = []
+    for doc in inventory:
+        public_doc = {key: value for key, value in doc.items() if key != "_indexed_source_sha256"}
+        if len(doc["companies"]) == 1:
+            public_doc["aliases"] = sorted(set(doc["aliases"]) | directory.aliases_for(doc["companies"][0]))
+        result["documents"].append(public_doc)
     match = directory.match_query(query)
     matching = match.companies if match.status in {"unique", "multiple"} else ()
     result["matched_companies"] = list(matching)

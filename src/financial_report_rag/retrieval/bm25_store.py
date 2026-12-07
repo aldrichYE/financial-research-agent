@@ -9,6 +9,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from math import log1p
 from pathlib import Path
+from threading import Lock
 from typing import Iterable, Literal
 
 import numpy as np
@@ -173,7 +174,37 @@ def _printed_row_labels(chunk):
     return labels, explanation
 
 
-class _ChannelBM25(BM25Okapi):
+class _PostingBM25(BM25Okapi):
+    """Compute the same Okapi scores without probing every document for each term."""
+
+    def __init__(self, corpus):
+        super().__init__(corpus)
+        groups = defaultdict(lambda: ([], []))
+        for row, terms in enumerate(self.doc_freqs):
+            for term, count in terms.items():
+                rows, counts = groups[term]
+                rows.append(row)
+                counts.append(count)
+        doc_lengths = np.asarray(self.doc_len)
+        length_factor = self.k1 * (1 - self.b + self.b * doc_lengths / self.avgdl)
+        self._postings = {}
+        for term, (rows, counts) in groups.items():
+            positions = np.asarray(rows, dtype=np.intp)
+            frequency = np.asarray(counts)
+            contribution = (self.idf.get(term) or 0) * (
+                frequency * (self.k1 + 1) / (frequency + length_factor[positions]))
+            self._postings[term] = positions, contribution
+
+    def get_scores(self, query):
+        scores = np.zeros(self.corpus_size)
+        for term in query:
+            if term in self._postings:
+                positions, contribution = self._postings[term]
+                scores[positions] += contribution
+        return scores
+
+
+class _ChannelBM25(_PostingBM25):
     def _calc_idf(self, document_frequencies):
         # Positive BM25 IDF keeps matching terms in a small lane meaningful,
         # even when the lane consists of just one table.
@@ -200,10 +231,11 @@ class BM25Store:
         self.tokenized_corpus = tokenized_corpus
         self.tokenizer = tokenizer
         self.include_source = include_source
-        self.bm25 = BM25Okapi(tokenized_corpus) if chunks else None
+        self.bm25 = _PostingBM25(tokenized_corpus) if chunks else None
         self._table_rows = []
         self._policy_rows: list[int] = []
         self._channels: dict[bool, tuple[list[dict], BM25Okapi] | None] = {}
+        self._channel_lock = Lock()
 
     @classmethod
     def from_chunks(
@@ -286,15 +318,9 @@ class BM25Store:
         if not tokens:
             return []
         if table not in self._channels:
-            selected = [(chunk, terms) for chunk, terms in zip(self.chunks, self.tokenized_corpus, strict=True)
-                        if is_table_chunk(chunk) == table]
-            rows = [chunk for chunk, _ in selected]
-            if table:
-                self._table_rows = [_printed_row_labels(chunk) for chunk in rows]
-            else:
-                self._policy_rows = _policy_prose_rows(rows)
-            corpus = [terms for _, terms in selected]
-            self._channels[table] = (rows, _ChannelBM25(corpus)) if any(corpus) else None
+            with self._channel_lock:
+                if table not in self._channels:
+                    self._prepare_channel(table)
         channel = self._channels[table]
         if channel is None:
             return []
@@ -326,6 +352,17 @@ class BM25Store:
             if len(results) == top_k:
                 break
         return results
+
+    def _prepare_channel(self, table):
+        selected = [(chunk, terms) for chunk, terms in zip(self.chunks, self.tokenized_corpus, strict=True)
+                    if is_table_chunk(chunk) == table]
+        rows = [chunk for chunk, _ in selected]
+        if table:
+            self._table_rows = [_printed_row_labels(chunk) for chunk in rows]
+        else:
+            self._policy_rows = _policy_prose_rows(rows)
+        corpus = [terms for _, terms in selected]
+        self._channels[table] = (rows, _ChannelBM25(corpus)) if any(corpus) else None
 
 
 def chunk_search_text(chunk: dict, include_source: bool = False) -> str:

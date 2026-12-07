@@ -165,10 +165,12 @@ curl -fsS -X POST http://127.0.0.1:8000/v1/kb/documents \
 curl -fsS "http://127.0.0.1:8000/v1/kb/jobs/$JOB_ID"
 ```
 
-- `/v1/qa` 同步返回结果。`/v1/qa/stream` 先发送阶段事件，核验后发送 `delta`，最后发送与同步契约一致的 `final` 和 `done`。Dry-run 和拒答可直接发送最终状态。可用 `X-Request-ID` 与结果中的 `run_id` 对照跟踪。
+- `/v1/qa` 同步返回结果。`/v1/qa/stream` 先发送阶段事件，核验后发送 `delta`，最后发送与同步契约一致的 `final` 和 `done`。`X-Request-ID` 贯穿 FastAPI、十阶段 Trace、`ops.sqlite` 及云端 Embedding、精排和生成请求头。客户端断连后停止后续阶段并丢弃未完成的结果，正在执行的同步上游调用返回或超时后释放租约。服务在优雅停机时回收共享 `httpx.Client`。
+- `GET /v1/ops/audit` 可按请求 ID 查询安全拒绝和关键写入的前后快照。KB 上传、停用和回滚的 HTTP 202 审计记录受理时的快照和作业 ID，最终发布状态以该作业的回执为准。
+- 路由鉴权由 `ROUTE_AUTH_POLICY` 显式声明并接入离线 CI 路由鉴权门禁；401/429 安全拒访独立落库 `audit_events`，关键变更写入前后快照（Profile 变更与 SQLite 事务同提交/同回滚），可通过受鉴权 `GET /v1/ops/audit` 查阅。
 - 上传 PDF 后即返回 HTTP 202 及 `job_id`。发布前读请求继续使用旧快照。失败任务可用 `POST /v1/kb/jobs/{job_id}/resume` 恢复。更正上传填写 `operation=correct`、`supersedes_doc_id`、`filing_date`、`report_version`。
 - 默认监听回环。本机配置 `FINANCIAL_RAG_API_TOKEN` 后，所有 `/v1/*` 请求携带 `Authorization: Bearer <token>`。绑定非回环地址必须设置 Token；携带 Token 的远端 UI 请求使用 HTTPS。`--rate-limit-per-minute` 配置滑动窗口，超限返回 429 和 `Retry-After`。
-- API 以单进程托管 KB 写队列，使用 SQLite 会话库。持有同一服务 Token 的客户端共享该服务的会话与管理权限。
+- API 串行调度受管 KB 写入。默认每个作业在独立 Python 子进程构建快照，退出时回收构建内存，服务优雅停机时等待队列收尾。嵌入应用可用 `create_app(execution_mode="thread")` 在同进程执行测试替身。会话使用 SQLite，持有同一服务 Token 的客户端共享会话与管理权限。
 
 ## v4.1 上下文模式与研究白板
 
@@ -197,9 +199,20 @@ python scripts/service/manage_memory.py profile-forget auto-research --json
 
 会话与白板同存 `sessions.sqlite`，删除会话时同时删除白板。长期偏好另存 `work/service/memory.sqlite`，可使用 `FINANCIAL_RAG_MEMORY_DB` 或 CLI 的 `--memory-db` 指定。会话库使用 `FINANCIAL_RAG_SESSION_DB` 或 `--session-db` 指定。用 `backup --include-ops` 可连同这两个 SQLite 库一起备份。Streamlit「遗忘此 Profile」及 `profile-forget` 会删除当前长期偏好记录。
 
+## v4.2 披露时点与精确缓存
+
+内置披露日登记表覆盖比亚迪、长安汽车和上汽集团的 2023–2025 年报。历史查询按北京时间自然日筛选，截至日当天的披露可用。登记日绑定官方全文 PDF 的 SHA-256、发行人及报告期。截止日前尚未披露的年报和仍无可信披露日的报告都会被排除。Trace 记录命中的官方披露来源。
+
+```bash
+python scripts/generation/generate_answers.py --index-dir "$KB" --as-of-date 2025-04-30 \
+  --retrieval-mode bm25 --query '上汽集团2024年合并经营活动产生的现金流量净额是多少？'
+```
+
+受管快照中的已核验 SQL 事实和计算可在进程内精确复用。缓存键绑定 KB 版本、披露截止日、上下文模式、结构化计划、事实库与登记表身份，并隔离会话与 Profile。解释性问答仍会检索原件并签发当轮引文。Trace 的 `prepare.output.exact_cache` 显示命中状态。设 `FINANCIAL_RAG_FACT_CACHE=off` 可停用，dry-run 始终绕过缓存。
+
 ## v3.0 运行治理与发布
 
-问答继续走同一套财报原文检索、N1a 与 Decimal 核验。API、Streamlit 本机直调和生成 CLI 会把运行指标写入 SQLite WAL，地址由 `FINANCIAL_RAG_OPS_DB` 或 `--ops-db` 指定，默认 `work/governance/ops.sqlite`。Streamlit「运行治理」页可查看分位延迟、窗口告警、版本对比、待审样本和灰度状态。远端页面通过鉴权后的 `/v1/ops/*` 访问同一账本。
+问答继续走同一套财报原文检索、N1a 与 Decimal 核验（入站先执行确定性金融错别字纠错并记录在 Trace `prepare` 阶段）。API、Streamlit 本机直调和生成 CLI 会把运行指标写入 SQLite WAL，地址由 `FINANCIAL_RAG_OPS_DB` 或 `--ops-db` 指定，默认 `work/governance/ops.sqlite`。Streamlit「运行治理」页可查看总延迟分位数、分阶段耗时、查询转化漏斗、高频与高频拒答 Query 排行、窗口告警、版本对比、安全与变更审计日志、待审样本（含一键晋升回归评测用例）和灰度状态。远端页面通过鉴权后的 `/v1/ops/*` 访问同一账本。
 
 ```bash
 export FINANCIAL_RAG_OPS_DB="$PWD/work/governance/ops.sqlite"
@@ -235,7 +248,7 @@ python -B scripts/evaluation/benchmark_capacity.py --index-dir "$HYBRID_INDEX" -
 
 GitHub CI 在 push 和 pull request 运行同一离线门禁。离线模式阻断 Python 出站网络，运行正式测试、源码检查和 Trace 复放。找到冻结 BM25 索引后会执行 24+8 题 dry-run。复验零漂移需同时传入 v3.0 的 `--baseline-benchmark-dir` 和 `--baseline-holdout-dir`。独立的 `--mode live-smoke` 要求显式运行及两种云端密钥，最多各发送一次最小探针。
 
-容量脚本以 6,460 块 Hybrid 索引导入独立的 Qdrant Local 与 FAISS 受管 KB，启动 FastAPI 回环进程，记录并发 1、4、8、16 和后台入库时的分位延迟、吞吐量、RSS、租约命中与操作计时。默认使用可复现的离线生成与查询向量，输出 `capacity-baseline.json` 和 `CAPACITY_REPORT.md`。将测得的容量用作相同硬件、线程及负载下的基线。
+容量脚本以 6,460 块 Hybrid 索引导入独立的 Qdrant Local 与 FAISS 受管 KB，启动 FastAPI 回环进程，记录并发 1、4、8、16 和后台入库时的分位延迟、吞吐量、RSS、租约命中与操作计时。测量进程走文档路径，使用可复现的离线生成与查询向量，输出 `capacity-baseline.json` 和 `CAPACITY_REPORT.md`。可传入 `--code-root` 用同一压测脚本运行旧版对照；两次运行各用单独输出目录。
 
 ## 快照回收、备份与恢复
 
@@ -266,6 +279,27 @@ python scripts/generation/generate_answers.py --index-dir "$NEW_KB" \
 ```
 
 计划只允许登记的公司、期间、科目和计算，数字通过参数化只读查询与 Python `Decimal` 计算签发。解释类问题用同一个快照和 `as_of_date` 检索已选公司，分别展示可追溯数字、已核验原文与缺口。Streamlit、CLI JSONL 和 FastAPI（含 SSE 最终负载）使用同一 `fact_layer` 结果。设置 `--dry-run` 和 BM25 可以取结构化结果并预览解释证据。未识别的问法或旧快照仍走文档问答。
+
+### 财报重述与跨版本双阶段抗幻觉比对
+
+受管 KB 支持基于 `facts.sqlite` 的两阶段版本比对：阶段一用规则与 Python `Decimal` 对两个快照（或单快照内的更正/重述及跨年对比列重述）做精确差分，保留双方文档、版本、物理页和原文行；阶段二可选检索目标公司附注/正文片段并由 LLM 做语义归因，所有归因引用须通过原文逐字锚定核验，绝不改写阶段一数值。
+
+```bash
+# 1) 扫描单快照内的更正重述与跨年对比列重述（完全离线、零 LLM 调用）
+python scripts/retrieval/manage_kb.py --kb-root "$KB" diff --restatements --json
+
+# 2) 跨快照版本比对（含候选快照）；加 --with-analysis 开启阶段二语义研判（--dry-run 仅预览检索片段）
+python scripts/retrieval/manage_kb.py --kb-root "$KB" diff \
+  --base-version "$BASE_KB_VERSION" --target-version "$TARGET_KB_VERSION" \
+  --with-analysis --dry-run --json
+
+# 3) FastAPI 端点（沿用 Bearer 鉴权、限流与 X-Request-ID）
+curl -fsS -X POST http://127.0.0.1:8000/v1/kb/diff \
+  -H 'Content-Type: application/json' \
+  -d '{"mode":"restatement_scan","with_analysis":true,"dry_run":true}'
+```
+
+Streamlit 的「知识库管理」标签页同步提供「版本与重述比对」交互面板，本机直调与 FastAPI 服务模式均共用同一正式实现。
 
 ## 冻结评测
 

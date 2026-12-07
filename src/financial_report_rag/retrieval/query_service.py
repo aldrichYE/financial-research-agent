@@ -1,6 +1,7 @@
 """Apply registered report coverage, retrieve and assemble evidence for the daily entry."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -9,21 +10,21 @@ import threading
 import uuid
 
 from financial_report_rag.generation.context_formatter import ContextFormatConfig, format_contexts
+from ..request_context import check_request_connected, request_scope
+from .deterministic_vectors import DeterministicVectors
+from .embeddings import FlagEmbeddingModel, capture_embedding_requests
 from .index_identity import read_index_identity, snapshot_trace_fields
 from .evidence import assess_query_coverage, configure_context_for_index
 from .routed_retriever import RoutedRetrievalOutput, RoutedRetriever, normalize_question_type
 
 
-_QUERY_LOCK_INITIALIZATION = threading.Lock()
+_ADAPTER_LOCK_INITIALIZATION = threading.Lock()
 
 
 def run_evidence_query(retriever, query: str, question_type: str = "fact", *, index_identity: dict | None = None, retrieve=None,
                        question_id="demo_001", context_config=None, observation=None,
-                       as_of_date=None, version_registry=None, _fixed_coverage=None) -> dict:
+                       as_of_date=None, version_registry=None, request_id=None, _fixed_coverage=None) -> dict:
     """Use one coverage decision for candidate selection and evidence validation."""
-    # Streamlit caches retrievers across sessions. Keep this call's request-list
-    # boundary, retrieval and context assembly together; otherwise another query
-    # can append receipts between the start offset and the final usage snapshot.
     version = getattr(retriever, "kb_version_id", None)
     if index_identity is None:
         index_identity = read_index_identity(retriever.index_dir) if version else {}
@@ -31,12 +32,8 @@ def run_evidence_query(retriever, query: str, question_type: str = "fact", *, in
         raise ValueError("问答索引身份与检索器的 KB 版本不一致")
     if version and index_identity.get("snapshot_dir") != str(retriever.index_dir):
         raise ValueError("问答引用与检索器须来自同一 KB 快照")
-    with _QUERY_LOCK_INITIALIZATION:
-        lock = getattr(retriever, "_evidence_query_lock", None)
-        if lock is None:
-            lock = threading.RLock()
-            retriever._evidence_query_lock = lock
-    with lock:
+    with request_scope(request_id):
+        check_request_connected()
         return _run_evidence_query(retriever, query, question_type,
                                    index_identity=index_identity, retrieve=retrieve,
                                    question_id=question_id, context_config=context_config, observation=observation,
@@ -46,13 +43,11 @@ def run_evidence_query(retriever, query: str, question_type: str = "fact", *, in
 def _run_evidence_query(retriever, query: str, question_type: str, *, index_identity: dict, retrieve=None,
                        question_id="demo_001", context_config=None, observation=None,
                         as_of_date=None, version_registry=None, _fixed_coverage=None) -> dict:
-    """Build a receipt for one query while holding the retriever lock."""
+    """Build a receipt using only this request's observations."""
     if not query.strip():
         raise ValueError("请输入问题")
     query = query.strip()
     started = time.perf_counter()
-    embedder = getattr(retriever, "embedder", None)
-    request_start = len(getattr(embedder, "requests", []))
     question_type = normalize_question_type(question_type)
     mode = getattr(getattr(retriever, "config", None), "retrieval_mode", None)
     # 先用选定索引登记的公司和报告期判断是否需要检索。
@@ -79,27 +74,30 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
     else:
         allowed = company_docs if company_docs else active
         scope = {"allowed_doc_ids": allowed} if allowed is not None else {}
-        if (governance or _fixed_coverage is not None) and not retrieve and isinstance(retriever, RoutedRetriever):
+        native_retrieval = retrieve is None and isinstance(retriever, RoutedRetriever)
+        if native_retrieval:
             scope["_coverage"] = coverage
         if len(company_slots) >= 2:
             scope["company_doc_ids"] = company_slots
         retrieval_started = time.perf_counter()
         observation["retrieval_calls"] = 1
-        try:
-            routed = (retrieve(retriever, {"query": query, "question_type": question_type, "question_id": question_id,
-                                          **scope})
-                      if retrieve else retriever.retrieve(query, question_type=question_type, **scope))
-        except Exception as exc:
-            if getattr(exc, "retrieval_trace", None):
-                observation["failed_retrieval_trace"] = exc.retrieval_trace
-            raise
-        finally:
-            observation["retrieval_ms"] = (time.perf_counter() - retrieval_started) * 1000
-            observation["embedding_usage"] = _embedding_usage(retriever, embedder, request_start)
+        with _track_embedding_requests(retriever, native_retrieval) as requests:
+            try:
+                routed = (retrieve(retriever, {"query": query, "question_type": question_type,
+                                              "question_id": question_id, **scope})
+                          if retrieve else retriever.retrieve(query, question_type=question_type, **scope))
+            except Exception as exc:
+                if getattr(exc, "retrieval_trace", None):
+                    observation["failed_retrieval_trace"] = exc.retrieval_trace
+                raise
+            finally:
+                observation["retrieval_ms"] = (time.perf_counter() - retrieval_started) * 1000
+                observation["embedding_usage"] = _embedding_usage(retriever, requests())
         native = index_identity.get("fact_chunk_count", 0) > 0
         config = configure_context_for_index(retriever.index_dir, context_config or ContextFormatConfig(
             max_contexts=8, max_chars_per_context=0 if native else 1800,
             max_total_chars=0 if native else 9000, token_budget=4096 if native else None))
+    check_request_connected()
     if progress:
         rerank_receipt = routed.trace.get("cloud_rerank") or {}
         progress("rerank", "completed" if routed.rerank_results else
@@ -133,9 +131,7 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
     observation.update(truncation_ms=(time.perf_counter() - truncation_started) * 1000,
                        custom_formatter=bool(getattr(context_config, "tokenizer", None)
                                              or getattr(context_config, "evidence_resolver", None)))
-    usage = observation.get("embedding_usage")
-    if usage is None:
-        usage = _embedding_usage(retriever, embedder, request_start)
+    usage = observation.get("embedding_usage") or _embedding_usage(retriever, ())
     retrieval_trace = getattr(routed, "trace", {})
     record = {
         **snapshot_trace_fields(index_identity),
@@ -160,11 +156,35 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
             "format_config": config}
 
 
-def _embedding_usage(retriever, embedder, request_start):
+@contextmanager
+def _track_embedding_requests(retriever, native):
+    embedder = getattr(retriever, "embedder", None)
+    if native and (embedder is None or isinstance(embedder, (FlagEmbeddingModel, DeterministicVectors))):
+        with capture_embedding_requests() as receipts:
+            yield lambda: receipts
+        return
+
+    # Injected retrievers and providers can append into their own shared, mutable list.
+    # Keep that adapter's accounting window atomic, outside coverage/formatting.
+    with _ADAPTER_LOCK_INITIALIZATION:
+        lock = getattr(retriever, "_adapter_retrieval_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            retriever._adapter_retrieval_lock = lock
+    with lock:
+        embedder = getattr(retriever, "embedder", None)
+        start = len(getattr(embedder, "requests", []))
+
+        def requests():
+            active = getattr(retriever, "embedder", None)
+            return getattr(active, "requests", [])[start if embedder is active else 0:]
+
+        yield requests
+
+
+def _embedding_usage(retriever, receipts):
     active_embedder = getattr(retriever, "embedder", None)
-    if active_embedder is not embedder:
-        request_start = 0
-    requests = [dict(item) for item in getattr(active_embedder, "requests", [])[request_start:]]
+    requests = [dict(item) for item in receipts]
     tokens = (sum(item["prompt_eval_count"] for item in requests)
               if requests and all(isinstance(item.get("prompt_eval_count"), int) for item in requests) else None)
     return {"requests": requests, "request_count": len(requests), "prompt_eval_count": tokens,

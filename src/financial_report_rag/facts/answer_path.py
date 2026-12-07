@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import time
 
+from .exact_cache import FACT_CACHE, bind_external_registry, fact_cache_enabled, fact_cache_key
 from .fact_executor import execute_plan
 from .query_plan import build_query_plan
 from ..retrieval.evidence import assess_query_coverage
@@ -26,7 +27,7 @@ _METRIC_ALIAS = {
 }
 
 
-def run_fact_query(identity, query, question_type, *, as_of_date=None, version_registry=None):
+def run_fact_query(identity, query, question_type, *, as_of_date=None, version_registry=None, cache_namespace=None):
     path = identity.get("financial_facts_path")
     if not path or question_type not in {"auto", "fact", "compare"}:
         return None
@@ -35,12 +36,28 @@ def run_fact_query(identity, query, question_type, *, as_of_date=None, version_r
         return None
     started = time.perf_counter()
     catalog_path = Path(identity["snapshot_dir"]) / "catalog.json"
-    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    catalog_bytes = catalog_path.read_bytes()
+    catalog = json.loads(catalog_bytes.decode("utf-8"))
     plan = build_query_plan(query, documents=catalog, as_of_date=as_of_date)
     if plan is None:
         return None
+    key = None
+    if cache_namespace is not None and identity.get("is_managed_kb") and fact_cache_enabled():
+        if binding := bind_external_registry(version_registry):
+            pinned_registry, registry_digest, registry_source = binding
+            key = fact_cache_key(identity, plan, catalog_bytes, registry_digest, cache_namespace)
+            if key is not None:
+                if (cached := FACT_CACHE.get(key)) is not None:
+                    return {**cached, "exact_cache": {"status": "hit", "fact_executor_called": False},
+                            "elapsed_ms": round((time.perf_counter() - started) * 1000, 3)}
+                version_registry = pinned_registry
     result = execute_plan(path, plan, kb_version_id=identity["kb_version_id"], documents=catalog,
                           as_of_date=as_of_date, version_registry=version_registry)
+    if key is not None:
+        if registry_source and "governance" in result:
+            result["governance"]["version_registry_source"] = registry_source
+        stored = FACT_CACHE.put(key, result, identity, catalog)
+        result["exact_cache"] = {"status": "miss", "fact_executor_called": True, "stored": stored}
     return {**result, "elapsed_ms": round((time.perf_counter() - started) * 1000, 3)}
 
 

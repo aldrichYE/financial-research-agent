@@ -95,7 +95,11 @@ def _pick_observation(by_cell, docs, governance, company, year, metric, scope, e
                    and _match_period(row, metric, year)]
     active_ids = governance["active_doc_ids"]
     eligible = [row for row in period_rows if row["doc_id"] in active_ids]
-    matching_scope = [row for row in eligible if row["statement_scope"] == scope]
+    official_dates = governance.get("official_filing_date_sources", {})
+    matching_scope = [
+        {**row, "filing_date": official_dates[row["doc_id"]]["filing_date"]}
+        if row["doc_id"] in official_dates else row for row in eligible if row["statement_scope"] == scope
+    ]
     matching_label = [row for row in matching_scope if not exact_label or _clean_label(row["metric_label_raw"]) == exact_label]
     if not matching_label:
         if matching_scope:
@@ -375,4 +379,5 @@ def execute_plan(path, plan: FinancialQueryPlan, *, kb_version_id: str, as_of_da
     return {"status": status, "plan": {**plan.to_dict(), "as_of_date": cutoff}, "kb_version_id": kb_version_id,
             "as_of_date": cutoff, "observations_used": list(observations.values()), "calculations": calculations,
             "ranking": ranking, "coverage_gaps": gaps, "coverage_summary": coverage,
+            **({"governance": governance} if governance.get("official_filing_date_sources") else {}),
             "narrative_target": narrative_target, "narrative_required": plan.needs_narrative_explanation}
