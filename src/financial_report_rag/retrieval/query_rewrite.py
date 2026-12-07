@@ -28,7 +28,6 @@ _TYPO_MAP = {
     "现金流量净鹅": "现金流量净额",
     "资产总记": "资产总计",
     "总资惨": "总资产",
-    "负债合计": "负债合计",
     "研发废用": "研发费用",
 }
 _TYPOS = re.compile("|".join(map(re.escape, sorted(_TYPO_MAP, key=len, reverse=True))))
