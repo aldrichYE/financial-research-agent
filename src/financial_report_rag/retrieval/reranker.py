@@ -14,6 +14,8 @@ from urllib.request import Request, build_opener
 
 import numpy as np
 
+from ..request_context import check_request_connected, request_id_headers, wait_before_retry
+
 from .embeddings import (CloudEmbeddingError, EmbeddingConfig, _NoEmbeddingRedirect, _retry_after,
                          _transient_network_error, _usage_token, cloud_endpoint)
 from .hybrid_retriever import HybridSearchResult
@@ -80,7 +82,8 @@ class CloudReranker:
 
     def _request(self, endpoint, key, payload):
         request = Request(endpoint, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                          headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
+                          headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}",
+                                   **request_id_headers()})
         with build_opener(_NoEmbeddingRedirect()).open(request, timeout=self.timeout) as response:
             return json.load(response)
 
@@ -96,6 +99,7 @@ class CloudReranker:
         payload = {"model": self.model, "input": {"query": query, "documents": documents},
                    "parameters": {"top_n": len(documents), "return_documents": False}}
         for attempt in range(self.max_retries + 1):
+            check_request_connected()
             receipt["attempts"] = attempt + 1
             delay = .5 * 2 ** attempt
             try:
@@ -116,7 +120,7 @@ class CloudReranker:
                 return self._parse(response, len(documents), receipt), receipt
             if not retry or attempt == self.max_retries or delay > 10:
                 raise CloudRerankError(reason, receipt) from None
-            time.sleep(delay)
+            wait_before_retry(delay, time.sleep)
 
     @staticmethod
     def _parse(response, count, receipt):

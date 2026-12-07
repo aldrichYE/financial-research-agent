@@ -10,6 +10,7 @@ import threading
 import uuid
 
 from financial_report_rag.generation.context_formatter import ContextFormatConfig, format_contexts
+from ..request_context import check_request_connected, request_scope
 from .deterministic_vectors import DeterministicVectors
 from .embeddings import FlagEmbeddingModel, capture_embedding_requests
 from .index_identity import read_index_identity, snapshot_trace_fields
@@ -22,7 +23,7 @@ _ADAPTER_LOCK_INITIALIZATION = threading.Lock()
 
 def run_evidence_query(retriever, query: str, question_type: str = "fact", *, index_identity: dict | None = None, retrieve=None,
                        question_id="demo_001", context_config=None, observation=None,
-                       as_of_date=None, version_registry=None, _fixed_coverage=None) -> dict:
+                       as_of_date=None, version_registry=None, request_id=None, _fixed_coverage=None) -> dict:
     """Use one coverage decision for candidate selection and evidence validation."""
     version = getattr(retriever, "kb_version_id", None)
     if index_identity is None:
@@ -31,10 +32,12 @@ def run_evidence_query(retriever, query: str, question_type: str = "fact", *, in
         raise ValueError("问答索引身份与检索器的 KB 版本不一致")
     if version and index_identity.get("snapshot_dir") != str(retriever.index_dir):
         raise ValueError("问答引用与检索器须来自同一 KB 快照")
-    return _run_evidence_query(retriever, query, question_type,
-                               index_identity=index_identity, retrieve=retrieve,
-                               question_id=question_id, context_config=context_config, observation=observation,
-                               as_of_date=as_of_date, version_registry=version_registry, _fixed_coverage=_fixed_coverage)
+    with request_scope(request_id):
+        check_request_connected()
+        return _run_evidence_query(retriever, query, question_type,
+                                   index_identity=index_identity, retrieve=retrieve,
+                                   question_id=question_id, context_config=context_config, observation=observation,
+                                   as_of_date=as_of_date, version_registry=version_registry, _fixed_coverage=_fixed_coverage)
 
 
 def _run_evidence_query(retriever, query: str, question_type: str, *, index_identity: dict, retrieve=None,
@@ -94,6 +97,7 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
         config = configure_context_for_index(retriever.index_dir, context_config or ContextFormatConfig(
             max_contexts=8, max_chars_per_context=0 if native else 1800,
             max_total_chars=0 if native else 9000, token_budget=4096 if native else None))
+    check_request_connected()
     if progress:
         rerank_receipt = routed.trace.get("cloud_rerank") or {}
         progress("rerank", "completed" if routed.rerank_results else

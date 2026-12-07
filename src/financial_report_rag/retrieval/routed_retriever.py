@@ -16,6 +16,7 @@ from typing import Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
+from ..request_context import RequestDisconnected, check_request_connected
 from .bm25_store import BM25Store, expand_bm25_query
 from .embeddings import (CloudEmbeddingError, EmbeddingConfig, FlagEmbeddingModel,
                          cloud_endpoint, embedding_config_from_manifest, is_cloud_embedding)
@@ -669,12 +670,13 @@ class RoutedRetriever:
             local_model = isinstance(embedder, FlagEmbeddingModel) and embedder.model is not None
             with self._local_encode_lock if local_model else nullcontext():
                 query_vector = embedder.encode_queries([query])
+            check_request_connected()
             if dimension is not None and query_vector.shape != (1, dimension):
                 raise CloudEmbeddingError("查询向量维度与索引登记不一致")
             if dimension is None:  # Legacy undeclared dimensions open after their encoder.
                 self._open_vector_store(None)
             return self.vector_store.search(query_vector, top_k, filters)
-        except VectorStoreUnavailableError:
+        except (VectorStoreUnavailableError, RequestDisconnected):
             raise
         except (Exception, SystemExit) as exc:
             raise EmbeddingUnavailableError(f"{self._embedding_backend_label()}: {retrieval_error_detail(exc)}") from None

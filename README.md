@@ -165,7 +165,8 @@ curl -fsS -X POST http://127.0.0.1:8000/v1/kb/documents \
 curl -fsS "http://127.0.0.1:8000/v1/kb/jobs/$JOB_ID"
 ```
 
-- `/v1/qa` 同步返回结果。`/v1/qa/stream` 先发送阶段事件，核验后发送 `delta`，最后发送与同步契约一致的 `final` 和 `done`。`X-Request-ID` 贯穿 FastAPI 中间件、十阶段 Trace JSON、`ops.sqlite` 与下游 LLM 请求头；服务内复用共享 `httpx.Client` 连接池并在优雅停机时回收，`OpenAIChatClient.generate_stream` 支持流式读取。
+- `/v1/qa` 同步返回结果。`/v1/qa/stream` 先发送阶段事件，核验后发送 `delta`，最后发送与同步契约一致的 `final` 和 `done`。`X-Request-ID` 贯穿 FastAPI、十阶段 Trace、`ops.sqlite` 及云端 Embedding、精排和生成请求头。客户端断连后停止后续阶段并丢弃未完成的结果，正在执行的同步上游调用返回或超时后释放租约。服务在优雅停机时回收共享 `httpx.Client`。
+- `GET /v1/ops/audit` 可按请求 ID 查询安全拒绝和关键写入的前后快照。KB 上传、停用和回滚的 HTTP 202 审计记录受理时的快照和作业 ID，最终发布状态以该作业的回执为准。
 - 路由鉴权由 `ROUTE_AUTH_POLICY` 显式声明并接入离线 CI 路由鉴权门禁；401/429 安全拒访独立落库 `audit_events`，关键变更写入前后快照（Profile 变更与 SQLite 事务同提交/同回滚），可通过受鉴权 `GET /v1/ops/audit` 查阅。
 - 上传 PDF 后即返回 HTTP 202 及 `job_id`。发布前读请求继续使用旧快照。失败任务可用 `POST /v1/kb/jobs/{job_id}/resume` 恢复。更正上传填写 `operation=correct`、`supersedes_doc_id`、`filing_date`、`report_version`。
 - 默认监听回环。本机配置 `FINANCIAL_RAG_API_TOKEN` 后，所有 `/v1/*` 请求携带 `Authorization: Bearer <token>`。绑定非回环地址必须设置 Token；携带 Token 的远端 UI 请求使用 HTTPS。`--rate-limit-per-minute` 配置滑动窗口，超限返回 429 和 `Retry-After`。

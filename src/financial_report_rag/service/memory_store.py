@@ -261,7 +261,7 @@ def _get_constraints(db, session_id):
     return json.loads(row["record"]) if row else {}
 
 
-def _update_constraints(db, session_id, updates):
+def _update_constraints(db, session_id, updates, *, include_before=False):
     current = _get_constraints(db, session_id)
     merged = {key: value for key, value in {**current, **validate_constraints(updates)}.items() if value is not None}
     if merged != current:
@@ -269,7 +269,7 @@ def _update_constraints(db, session_id, updates):
             INSERT INTO session_constraints VALUES (?, ?)
             ON CONFLICT(session_id) DO UPDATE SET record=excluded.record
         """, (session_id, json.dumps(merged, ensure_ascii=False)))
-    return merged
+    return (current, merged) if include_before else merged
 
 
 def _save_finding(db, session_id, turn, finding):
@@ -303,13 +303,14 @@ class SessionWorkingMemory:
     def get_findings(self, session_id):
         return self.get(session_id)["pinned_findings"]
 
-    def set_constraints(self, session_id, updates=None, **fields):
+    def set_constraints(self, session_id, updates=None, *, include_before=False, **fields):
         if updates is not None and not isinstance(updates, dict):
             raise ValueError("会话约束必须是对象")
         with self.store._db() as db:
             db.execute("BEGIN IMMEDIATE")
             _require_session(db, session_id)
-            return _update_constraints(db, session_id, {**(updates or {}), **fields})
+            return _update_constraints(db, session_id, {**(updates or {}), **fields},
+                                       include_before=include_before)
 
     def clear(self, session_id):
         with self.store._db() as db:
