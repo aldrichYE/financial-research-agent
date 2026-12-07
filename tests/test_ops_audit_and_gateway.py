@@ -31,7 +31,7 @@ from financial_report_rag.ingestion.bm25_corpus import build_corpus
 from financial_report_rag.ingestion.hybrid_index import build_cloud_vector_index
 from financial_report_rag.retrieval.embeddings import FlagEmbeddingModel
 from financial_report_rag.retrieval.query_service import run_evidence_query
-from financial_report_rag.retrieval.query_rewrite import correct_financial_typos
+from financial_report_rag.retrieval.query_rewrite import _TYPO_MAP, correct_financial_typos
 from financial_report_rag.retrieval.routed_retriever import RoutedRetriever, RoutedRetrieverConfig
 from financial_report_rag.service.api import (
     ROUTE_AUTH_POLICY,
@@ -245,6 +245,9 @@ class GatewayStreamingAndRequestIdTests(unittest.TestCase):
 
 
 class FinancialTypoCorrectionTests(unittest.TestCase):
+    def test_financial_typo_map_has_no_identity_mappings(self):
+        self.assertEqual([wrong for wrong, right in _TYPO_MAP.items() if wrong == right], [])
+
     def test_correct_financial_typos_and_end_to_end_fact_lookup(self):
         fixed, edits = correct_financial_typos("比雅迪2024年合并营业收人和净利闰以及现今流是多少？")
         self.assertEqual(fixed, "比亚迪2024年合并营业收入和净利润以及现金流是多少？")
