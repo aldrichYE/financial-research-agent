@@ -11,6 +11,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
+from financial_report_rag.facts.version_diff import diff_kb_snapshots, scan_snapshot_restatements  # noqa: E402
 from financial_report_rag.ingestion.kb_lifecycle import KnowledgeBase  # noqa: E402
 from financial_report_rag.ingestion.kb_maintenance import backup_kb, gc_snapshots, restore_kb  # noqa: E402
 from financial_report_rag.evaluation.feedback_loop import FeedbackStore  # noqa: E402
@@ -43,6 +44,24 @@ def run_command(kb, action, args):
         return backup_kb(kb.root, args["backup_dir"], include_ops=_ops_paths(kb.root, args) if args["include_ops"] else False)
     if action == "restore":
         return restore_kb(args["backup_dir"], kb.root)
+    if action == "diff":
+        if args.pop("restatements"):
+            return scan_snapshot_restatements(
+                kb.root, kb_version=args["target_version"], as_of_date=args["as_of_date"],
+                company=args["company"], metric_code=args["metric"],
+                statement_scope=args["statement_scope"], period_year=args["period_year"],
+                changed_only=not args["include_unchanged"], with_analysis=args["with_analysis"],
+                dry_run=args["dry_run"],
+            )
+        if not args["base_version"]:
+            raise ValueError("版本比对须指定 --base-version，或使用 --restatements 扫描单快照重述")
+        return diff_kb_snapshots(
+            kb.root, base_kb_version=args["base_version"], target_kb_version=args["target_version"],
+            as_of_date=args["as_of_date"], company=args["company"], metric_code=args["metric"],
+            statement_scope=args["statement_scope"], period_year=args["period_year"],
+            changed_only=not args["include_unchanged"], with_analysis=args["with_analysis"],
+            dry_run=args["dry_run"],
+        )
     return getattr(kb, action)(**args)
 
 
@@ -93,6 +112,18 @@ def main():
     backup.add_argument("--memory-db", type=Path)
     backup.add_argument("--trace-dir", type=Path)
     command("restore").add_argument("backup_dir", type=Path)
+    diff = command("diff")
+    diff.add_argument("--base-version")
+    diff.add_argument("--target-version")
+    diff.add_argument("--restatements", action="store_true")
+    diff.add_argument("--as-of-date")
+    diff.add_argument("--company")
+    diff.add_argument("--metric")
+    diff.add_argument("--statement-scope", choices=("consolidated", "parent"))
+    diff.add_argument("--period-year", type=int)
+    diff.add_argument("--include-unchanged", action="store_true")
+    diff.add_argument("--with-analysis", action="store_true")
+    diff.add_argument("--dry-run", action="store_true")
     args = vars(parser.parse_args())
     kb = KnowledgeBase(args.pop("kb_root"))
     compact = args.pop("json")

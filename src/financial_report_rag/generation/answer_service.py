@@ -1,6 +1,7 @@
 """Shared financial question answering over one bounded retrieval result."""
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -314,8 +315,18 @@ def _apply_grounded_answer(result, data, query, sources, references):
     result["answer"] = _render_grounded(result)
 
 
+def _supports_request_id(fn) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return "request_id" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
 def answer_from_evidence(query, question_type, execution, *, client_factory, dry_run=False, summary_config=None,
-                         answer_engine=None):
+                         answer_engine=None, request_id=None):
     """Answer using exactly the formatted sources returned by run_evidence_query."""
     fmt, coverage = execution["formatted"], execution["coverage"]
     result = _base_result(query, question_type, execution["record"]["index_identity"])
@@ -395,6 +406,8 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
         options = {"response_format": {"type": "json_object"}}
         if getattr(getattr(client, "config", None), "model", None) == FLASH_MODEL:
             options["extra_body"] = {"thinking": {"type": "disabled"}}
+        if request_id and _supports_request_id(client.generate_response):
+            options["request_id"] = request_id
         result["model"] = getattr(getattr(client, "config", None), "model", None)
         started = time.perf_counter()
         result["generation_requests"] = 1
@@ -442,11 +455,12 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
                     question_id="demo_001", context_config=None, summary_config=None, dry_run=False,
                     as_of_date=None, version_registry=None, agent_mode="off", max_agent_steps=2,
                     session_id=None, session_rewrite=None, progress=None, answer_engine=None, rollout_bucket=None,
-                    context_mode="stateless", memory_context=None):
+                    context_mode="stateless", memory_context=None, request_id=None):
     """Run one query and optionally supplement a grounded answer within its original scope."""
     from ..agent.bounded_agent import run_bounded_agent, validate_agent_options
     from ..facts.answer_path import compose_fact_answer, explanation_coverage, run_fact_query
     from ..retrieval.index_identity import read_index_identity, snapshot_trace_fields
+    from ..retrieval.query_rewrite import correct_financial_typos
     from ..retrieval.routed_retriever import RoutedRetriever, RoutedRetrieverConfig
     from ..service.context_mode import display_amounts, resolve_context
 
@@ -459,6 +473,9 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
     elif kb_version is not None:
         raise ValueError("kb_version 需要 KB 根目录")
     observation = {"progress": progress} if progress else {}
+    query, typo_corrections = correct_financial_typos(query)
+    if typo_corrections:
+        observation["typo_corrections"] = typo_corrections
     requested_type = question_type
     classify_ms = None
     memory = None
@@ -488,7 +505,8 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
                                     identity=index_identity, question_id=question_id, dry_run=dry_run,
                                     summary_config=summary_config, result=result, execution=execution,
                                     observed=observed, classify_ms=classify_ms, answer_ms=answer_ms,
-                                    session_id=session_id, session_rewrite=session_rewrite, rollout_bucket=rollout_bucket)
+                                    session_id=session_id, session_rewrite=session_rewrite,
+                                    rollout_bucket=rollout_bucket, request_id=request_id)
 
     def finish(result, execution, answer_ms=None):
         with_display(result)
@@ -504,7 +522,8 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
 
         def answer(merged):
             return with_display(answer_from_evidence(query, question_type, merged, client_factory=client_factory,
-                                                    summary_config=summary_config, answer_engine=result.get("answer_engine")))
+                                                    summary_config=summary_config, answer_engine=result.get("answer_engine"),
+                                                    request_id=request_id))
 
         if result.get("fact_layer") is None and (memory is None or memory.shortcut is None):
             if progress:
@@ -519,6 +538,10 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
             result.update(session_id=session_id, session_rewrite=session_rewrite)
         if memory is not None:
             result.update(memory.receipt, memory_constraint_updates=memory.updates)
+        if request_id is not None:
+            result["request_id"] = request_id
+        if typo_corrections:
+            result["typo_corrections"] = typo_corrections
         return result, execution
 
     def make_retriever():
@@ -564,7 +587,7 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
                                                observation=observation, as_of_date=cutoff,
                                                version_registry=version_registry, _fixed_coverage=coverage)
                 narrative = answer_from_evidence(target["query"], "fact", execution, client_factory=client_factory,
-                                                 dry_run=dry_run, answer_engine="grounded")
+                                                 dry_run=dry_run, answer_engine="grounded", request_id=request_id)
                 unavailable = bool(narrative.get("error"))
             except (Exception, SystemExit):
                 # Retrieval and prose generation are optional once the audited numbers are available.
@@ -598,7 +621,8 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
     answer_started = time.perf_counter()
     try:
         result = answer_from_evidence(query, question_type, execution, client_factory=client_factory,
-                                      dry_run=dry_run, summary_config=summary_config, answer_engine=answer_engine)
+                                      dry_run=dry_run, summary_config=summary_config, answer_engine=answer_engine,
+                                      request_id=request_id)
     except (ValueError, TypeError, KeyError, IndexError, AttributeError, OSError) as exc:
         result = _error(_base_result(query, question_type, index_identity), "context",
                         "无法组装或核对本次来源。", exc)

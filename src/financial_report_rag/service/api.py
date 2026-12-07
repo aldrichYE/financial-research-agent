@@ -26,14 +26,16 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ..evaluation.feedback_loop import FeedbackStore
 from ..facts.answer_path import render_fact_answer
+from ..facts.version_diff import diff_kb_snapshots, scan_snapshot_restatements
 from ..generation.answer_service import FLASH_BASE_URL, _render_grounded, answer_question, default_deepseek_model
-from ..generation.llm_client import OpenAIChatClient, OpenAIChatConfig
+from ..generation.llm_client import OpenAIChatClient, OpenAIChatConfig, create_shared_http_client
 from ..ingestion.kb_lifecycle import KnowledgeBase, _write
 from ..ingestion.kb_maintenance import gc_snapshots
 from ..governance.runtime import OpsRuntime
 from ..governance.rollout import RolloutConflict
 from ..pipeline_trace import _safe_snapshot, current_trace_stages
 from ..retrieval.index_identity import default_index_dir, resolve_snapshot
+from .audit import AuditWriter
 from .context_mode import ContextModeError, recap_session_findings, select_context_mode
 from .job_runner import JobRunner, UploadError
 from .memory_store import ProfileMemoryStore, SessionWorkingMemory, evaluate_findings, validate_profile_id
@@ -54,6 +56,94 @@ _MESSAGES = {
     "method_not_allowed": "接口不支持该请求方法。",
     "rollout_conflict": "灰度状态、候选门禁或 SLO 未满足当前操作条件。",
 }
+
+# Declarative route auth baseline checked by the CI route auth gate.
+# Every HTTP route on the FastAPI app MUST be listed here with its exact auth tier.
+ROUTE_AUTH_POLICY: dict[tuple[str, str], str] = {
+    ("GET", "/healthz"): "public",
+    ("GET", "/readyz"): "public",
+    ("POST", "/v1/qa"): "api_token",
+    ("POST", "/v1/qa/stream"): "api_token",
+    ("POST", "/v1/sessions"): "api_token",
+    ("GET", "/v1/sessions"): "api_token",
+    ("GET", "/v1/sessions/{session_id}"): "api_token",
+    ("DELETE", "/v1/sessions/{session_id}"): "api_token",
+    ("GET", "/v1/memory/profiles/{profile_id}"): "strict_bearer_required",
+    ("PUT", "/v1/memory/profiles/{profile_id}"): "strict_bearer_required",
+    ("DELETE", "/v1/memory/profiles/{profile_id}"): "strict_bearer_required",
+    ("GET", "/v1/sessions/{session_id}/working-memory"): "strict_bearer_required",
+    ("DELETE", "/v1/sessions/{session_id}/working-memory"): "strict_bearer_required",
+    ("PUT", "/v1/sessions/{session_id}/constraints"): "strict_bearer_required",
+    ("POST", "/v1/sessions/{session_id}/recap"): "strict_bearer_required",
+    ("GET", "/v1/kb/status"): "api_token",
+    ("GET", "/v1/kb/versions"): "api_token",
+    ("POST", "/v1/kb/diff"): "api_token",
+    ("POST", "/v1/kb/documents"): "api_token",
+    ("POST", "/v1/kb/deprecate"): "api_token",
+    ("POST", "/v1/kb/rollback"): "api_token",
+    ("GET", "/v1/kb/jobs/{job_id}"): "api_token",
+    ("POST", "/v1/kb/jobs/{job_id}/resume"): "api_token",
+    ("POST", "/v1/feedback"): "api_token",
+    ("GET", "/v1/ops/summary"): "strict_bearer_required",
+    ("GET", "/v1/ops/audit"): "strict_bearer_required",
+    ("POST", "/v1/ops/feedback/promote"): "strict_bearer_required",
+    ("GET", "/v1/ops/gc/preview"): "strict_bearer_required",
+    ("POST", "/v1/ops/gc"): "strict_bearer_required",
+    ("GET", "/v1/ops/samples"): "strict_bearer_required",
+    ("POST", "/v1/ops/samples/export"): "strict_bearer_required",
+    ("GET", "/v1/ops/gates"): "strict_bearer_required",
+    ("POST", "/v1/ops/gates/evaluate"): "strict_bearer_required",
+    ("GET", "/v1/ops/rollout"): "strict_bearer_required",
+    ("POST", "/v1/ops/rollout/start"): "strict_bearer_required",
+    ("POST", "/v1/ops/rollout/evaluate"): "strict_bearer_required",
+    ("POST", "/v1/ops/rollout/promote"): "strict_bearer_required",
+    ("POST", "/v1/ops/rollout/rollback"): "strict_bearer_required",
+}
+_VALID_AUTH_TIERS = {"public", "api_token", "strict_bearer_required"}
+_OPENAPI_DOC_PATHS = {"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"}
+
+
+def validate_route_auth_policy(app: FastAPI) -> dict:
+    """CI route auth gate: verify every FastAPI route is explicitly governed."""
+    discovered: set[tuple[str, str]] = set()
+    for route in app.routes:
+        path = getattr(route, "path", None)
+        methods = getattr(route, "methods", None)
+        if not path or not methods or path in _OPENAPI_DOC_PATHS:
+            continue
+        for method in methods:
+            if method in {"HEAD", "OPTIONS"}:
+                continue
+            discovered.add((method.upper(), path))
+
+    missing = sorted(discovered - set(ROUTE_AUTH_POLICY))
+    orphaned = sorted(set(ROUTE_AUTH_POLICY) - discovered)
+    violations: list[str] = []
+    for key, tier in sorted(ROUTE_AUTH_POLICY.items()):
+        method, path = key
+        if tier not in _VALID_AUTH_TIERS:
+            violations.append(f"非法鉴权等级 {key}: {tier}")
+        if tier == "public" and path not in {"/healthz", "/readyz"}:
+            violations.append(f"非健康检查路由禁止设为 public: {method} {path}")
+        sensitive = (
+            path.startswith(("/v1/ops/", "/v1/memory/"))
+            or path.endswith(("/working-memory", "/constraints", "/recap"))
+        )
+        if sensitive and tier != "strict_bearer_required":
+            violations.append(f"敏感管理/记忆路由必须为 strict_bearer_required: {method} {path}")
+
+    if missing:
+        violations.extend(f"未在 ROUTE_AUTH_POLICY 登记的新路由: {m} {p}" for m, p in missing)
+    if orphaned:
+        violations.extend(f"ROUTE_AUTH_POLICY 中存在冗余路由: {m} {p}" for m, p in orphaned)
+    if violations:
+        raise ValueError("CI 路由鉴权门禁未通过：" + "；".join(violations))
+    return {
+        "checked_routes": len(discovered),
+        "strict_bearer_routes": sum(1 for tier in ROUTE_AUTH_POLICY.values() if tier == "strict_bearer_required"),
+        "api_token_routes": sum(1 for tier in ROUTE_AUTH_POLICY.values() if tier == "api_token"),
+        "public_routes": sum(1 for tier in ROUTE_AUTH_POLICY.values() if tier == "public"),
+    }
 
 
 class _Input(BaseModel):
@@ -127,6 +217,27 @@ class RollbackInput(_Input):
     kb_version_id: str = Field(min_length=1, max_length=80)
 
 
+class DiffInput(_Input):
+    mode: Literal["snapshot_diff", "restatement_scan"] = "snapshot_diff"
+    base_kb_version: str | None = Field(default=None, max_length=80)
+    target_kb_version: str | None = Field(default=None, max_length=80)
+    as_of_date: date | None = None
+    company: str | None = Field(default=None, max_length=120)
+    metric_code: str | None = Field(default=None, max_length=64)
+    statement_scope: Literal["consolidated", "parent"] | None = None
+    period_year: int | None = Field(default=None, ge=2000, le=2099)
+    changed_only: bool = True
+    with_analysis: bool = False
+    dry_run: bool = False
+    retrieval_mode: Literal["bm25", "auto", "hybrid", "dense"] = "bm25"
+
+    @model_validator(mode="after")
+    def validate_versions(self):
+        if self.mode == "snapshot_diff" and not self.base_kb_version:
+            raise ValueError("snapshot_diff requires base_kb_version")
+        return self
+
+
 class SampleInput(_Input):
     window_hours: float = Field(default=24, gt=0, le=8784)
     limit: int = Field(default=50, ge=1, le=1000)
@@ -154,6 +265,14 @@ class ReviewInput(_Input):
 
 class ReasonInput(_Input):
     reason: str = Field(min_length=1, max_length=500)
+
+
+class PromoteFeedbackInput(_Input):
+    feedback_id: str = Field(min_length=1, max_length=80)
+    expected_status: list[Literal["answered", "partial", "not_found"]] = Field(min_length=1)
+    expected_retrieval_tokens: list[str] = Field(default_factory=list)
+    summary: str = Field(default="看板一键晋升回归题", min_length=1, max_length=500)
+    stage: str | None = Field(default=None, max_length=40)
 
 
 class SlidingWindow:
@@ -214,10 +333,17 @@ class _UploadLimit:
         await self.app(scope, bounded_receive, send)
 
 
-def _open_client():
-    return OpenAIChatClient(OpenAIChatConfig(api_key=os.getenv("DEEPSEEK_API_KEY", ""),
-                                            base_url=FLASH_BASE_URL, model=default_deepseek_model(),
-                                            temperature=0.0, max_retries=0))
+def _open_client(http_client=None):
+    return OpenAIChatClient(
+        OpenAIChatConfig(
+            api_key=os.getenv("DEEPSEEK_API_KEY", ""),
+            base_url=FLASH_BASE_URL,
+            model=default_deepseek_model(),
+            temperature=0.0,
+            max_retries=0,
+        ),
+        http_client=http_client,
+    )
 
 
 def _event(event, payload):
@@ -294,6 +420,8 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
     traces = Path(trace_dir or sessions.path.parent / "traces").resolve()
     ops = OpsRuntime(index_dir, ops_db=ops_db, feedback=feedback, thresholds=ops_thresholds,
                      eval_paths=ops_eval_paths, rate_card=rate_card)
+    audit = AuditWriter(ops.telemetry.path)
+    http_pool = create_shared_http_client()
     meter = ThreadPoolExecutor(max_workers=1, thread_name_prefix="financial-telemetry")
     retrievers = pool if pool is not None else RetrieverPool()
     kb = KnowledgeBase(index_dir)
@@ -303,6 +431,9 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
     allowed = ("Bearer " + token).encode() if token else None
     limiter = SlidingWindow(rate_limit_per_minute)
     streams = set()
+
+    def default_client_factory():
+        return _open_client(http_client=http_pool)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -317,12 +448,38 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
                 try:
                     await run_in_threadpool(retrievers.close_all)
                 finally:
-                    await run_in_threadpool(meter.shutdown)
+                    try:
+                        await run_in_threadpool(http_pool.close)
+                    finally:
+                        await run_in_threadpool(meter.shutdown)
 
     app = FastAPI(title="Financial Report RAG", lifespan=lifespan)
     app.state.retriever_pool = retrievers
     app.state.ops = ops
+    app.state.audit = audit
+    app.state.http_pool = http_pool
     app.add_middleware(_UploadLimit, max_bytes=jobs.max_upload_bytes)
+
+    def _record_security_async(status_code, request_id, actor, method, path, action, detail):
+        try:
+            audit.record_security_event(
+                status_code=status_code, request_id=request_id, actor=actor,
+                method=method, path=path, action=action, detail=detail,
+            )
+        except Exception as exc:
+            _LOGGER.warning("Security audit write failed: %s", type(exc).__name__)
+
+    def _audit_mutation(request: Request, action: str, *, resource_id: str | None = None,
+                        before=None, after=None, status_code: int = 200, detail: str = ""):
+        actor = "bearer" if allowed else (request.client.host if request.client else "anonymous")
+        try:
+            audit.record_mutation(
+                action=action, status_code=status_code, request_id=getattr(request.state, "request_id", None),
+                actor=actor, method=request.method, path=request.url.path,
+                resource_id=resource_id, before=before, after=after, detail=detail,
+            )
+        except Exception as exc:
+            _LOGGER.warning("Mutation audit write failed: %s", type(exc).__name__)
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
@@ -331,6 +488,7 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
                            and (not token or token not in incoming))
         request_id = incoming if safe_request_id else str(uuid4())
         request.state.request_id = request_id
+        actor = "bearer" if allowed else (request.client.host if request.client else "unknown")
         if request.url.path.startswith("/v1/"):
             supplied = request.headers.get("authorization", "").encode()
             path = request.url.path.rstrip("/")
@@ -338,11 +496,16 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
                        path.startswith("/v1/sessions/") and
                        path.rsplit("/", 1)[-1] in {"working-memory", "constraints", "recap"})
             if (guarded and not allowed) or (allowed and not hmac.compare_digest(supplied, allowed)):
+                meter.submit(_record_security_async, 401, request_id,
+                             request.client.host if request.client else "anonymous",
+                             request.method, request.url.path, "auth_rejected",
+                             "strict_bearer_missing" if (guarded and not allowed) else "invalid_bearer_token")
                 return JSONResponse(_error_body(request_id, "unauthorized"), status_code=401,
                                     headers={"X-Request-ID": request_id, "WWW-Authenticate": "Bearer"})
-            client = "bearer" if allowed else request.client.host if request.client else "unknown"
-            retry = limiter.retry_after(client)
+            retry = limiter.retry_after(actor)
             if retry:
+                meter.submit(_record_security_async, 429, request_id, actor,
+                             request.method, request.url.path, "rate_limited", f"retry_after={retry}s")
                 return JSONResponse(_error_body(request_id, "rate_limited"), status_code=429,
                                     headers={"X-Request-ID": request_id, "Retry-After": str(retry)})
         try:
@@ -425,10 +588,10 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
                 with retriever.routing_options(retrieval_mode=payload.retrieval_mode, rerank_mode=payload.rerank_mode):
                     result, execution = answer_question(
                         lambda: retriever, question, payload.question_type, index_identity=identity,
-                        client_factory=client_factory or _open_client, dry_run=payload.dry_run, as_of_date=as_of,
+                        client_factory=client_factory or default_client_factory, dry_run=payload.dry_run, as_of_date=as_of,
                         agent_mode=payload.agent_mode, max_agent_steps=payload.max_agent_steps,
                         session_id=session_id if use_session else None, progress=progress, answer_engine="grounded",
-                        rollout_bucket=bucket, context_mode=mode, memory_context=context)
+                        rollout_bucket=bucket, context_mode=mode, memory_context=context, request_id=request_id)
         except ContextModeError:
             _reject(422, "invalid_request")
         except (OSError, ValueError, RuntimeError, KeyError):
@@ -552,20 +715,35 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
         return profile
 
     @app.put("/v1/memory/profiles/{profile_id}")
-    def update_profile(profile_id: _ProfileID, payload: ProfileInput):
+    def update_profile(profile_id: _ProfileID, payload: ProfileInput, request: Request):
         require_profile_id(profile_id)
         updates = payload.model_dump(exclude_unset=True)
         reject_embedded_token(json.dumps(updates, ensure_ascii=False))
+        before = ProfileMemoryStore._audit_summary(profiles().get_profile(profile_id))
         try:
-            return profiles().upsert_profile(profile_id, updates)
+            updated = profiles().upsert_profile(
+                profile_id, updates,
+                audit_context={"request_id": request.state.request_id, "actor": "bearer",
+                               "method": "PUT", "path": request.url.path, "action": "profile.upsert"},
+            )
         except ValueError:
             _reject(422, "invalid_request")
+        _audit_mutation(request, "profile.upsert", resource_id=profile_id,
+                        before=before, after=ProfileMemoryStore._audit_summary(updated))
+        return updated
 
     @app.delete("/v1/memory/profiles/{profile_id}", status_code=204)
-    def forget_profile(profile_id: _ProfileID):
+    def forget_profile(profile_id: _ProfileID, request: Request):
         require_profile_id(profile_id)
-        if not profiles().delete_profile(profile_id):
+        before = ProfileMemoryStore._audit_summary(profiles().get_profile(profile_id))
+        if not profiles().delete_profile(
+            profile_id,
+            audit_context={"request_id": request.state.request_id, "actor": "bearer",
+                           "method": "DELETE", "path": request.url.path, "action": "profile.delete"},
+        ):
             _reject(404, "not_found")
+        _audit_mutation(request, "profile.delete", resource_id=profile_id,
+                        before=before, after=None, status_code=204, detail="profile_forgotten")
         return Response(status_code=204)
 
     def memory_state(session_id, kb_version, as_of_date):
@@ -643,6 +821,55 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
         require_kb()
         return kb.versions()
 
+    @app.post("/v1/kb/diff")
+    def kb_diff(payload: DiffInput, request: Request):
+        require_kb()
+        as_of = payload.as_of_date.isoformat() if payload.as_of_date else None
+        options = {
+            "as_of_date": as_of,
+            "company": payload.company,
+            "metric_code": payload.metric_code,
+            "statement_scope": payload.statement_scope,
+            "period_year": payload.period_year,
+            "changed_only": payload.changed_only,
+            "with_analysis": payload.with_analysis,
+            "dry_run": payload.dry_run,
+            "retrieval_mode": payload.retrieval_mode,
+        }
+        client = None
+        if payload.with_analysis and not payload.dry_run:
+            try:
+                client = (client_factory or default_client_factory)()
+            except Exception:
+                _reject(503, "answer_failed")
+        try:
+            if payload.with_analysis:
+                with retrievers.acquire(kb.root, payload.target_kb_version) as (retriever, _):
+                    if payload.mode == "restatement_scan":
+                        result = scan_snapshot_restatements(
+                            kb.root, kb_version=payload.target_kb_version,
+                            llm_client=client, retriever=retriever, **options,
+                        )
+                    else:
+                        result = diff_kb_snapshots(
+                            kb.root, base_kb_version=payload.base_kb_version,
+                            target_kb_version=payload.target_kb_version,
+                            llm_client=client, retriever=retriever, **options,
+                        )
+            else:
+                if payload.mode == "restatement_scan":
+                    result = scan_snapshot_restatements(kb.root, kb_version=payload.target_kb_version, **options)
+                else:
+                    result = diff_kb_snapshots(
+                        kb.root, base_kb_version=payload.base_kb_version,
+                        target_kb_version=payload.target_kb_version, **options,
+                    )
+        except ValueError:
+            _reject(422, "invalid_request")
+        except (OSError, RuntimeError):
+            _reject(503, "index_unavailable")
+        return _safe_snapshot({"request_id": request.state.request_id, **result})
+
     @app.post("/v1/kb/documents", status_code=202)
     def upload_document(file: UploadFile, operation: Literal["add", "correct"] = Form("add"),
                         filing_date: date | None = Form(None), report_version: str | None = Form(None),
@@ -716,6 +943,34 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
     @app.get("/v1/ops/summary")
     def ops_summary(window_hours: float = Query(24, gt=0, le=8784), kb_version_id: str | None = None):
         return manage(ops.summary, window_hours=window_hours, kb_version_id=kb_version_id)
+
+    @app.get("/v1/ops/audit")
+    def ops_audit(limit: int = Query(50, ge=1, le=500),
+                  category: Literal["security", "mutation"] | None = None,
+                  status_code: int | None = Query(None, ge=100, le=599),
+                  request_id: str | None = Query(None, max_length=80)):
+        meter.submit(lambda: None).result()
+        return manage(audit.list_events, limit=limit, category=category,
+                      status_code=status_code, request_id=request_id)
+
+    @app.post("/v1/ops/feedback/promote")
+    def ops_promote_feedback(payload: PromoteFeedbackInput, request: Request):
+        def _promote():
+            item = feedback.get(payload.feedback_id)
+            if item["status"] == "open":
+                stage = payload.stage or item.get("pipeline_stage_hint") or "answer"
+                feedback.triage(payload.feedback_id, category=item["triage_category"],
+                                stage=stage, summary=payload.summary)
+            expectations = {
+                "expected_status": payload.expected_status,
+                "expected_retrieval_tokens": payload.expected_retrieval_tokens,
+            }
+            case = feedback.promote(payload.feedback_id, expectations)
+            _audit_mutation(request, "feedback.promote", resource_id=payload.feedback_id,
+                            before={"status": item["status"]}, after={"question_id": case["question_id"]})
+            return case
+
+        return manage(_promote)
 
     def gc(*, dry_run, retain_recent, protect_referenced):
         require_kb()

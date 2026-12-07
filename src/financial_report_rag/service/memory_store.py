@@ -12,6 +12,7 @@ from uuid import uuid4
 from ..evaluation.feedback_loop import _clean_feedback
 from ..facts.query_plan import METRIC_LABELS, _ALIASES
 from ..pipeline_trace import current_trace_stages
+from .audit import AuditWriter
 
 
 _PROFILE_ID = re.compile(r"[A-Za-z0-9_.-]{1,80}")
@@ -130,7 +131,19 @@ class ProfileMemoryStore:
             row = db.execute("SELECT * FROM profiles WHERE profile_id=?", (validate_profile_id(profile_id),)).fetchone()
             return self._decode(row)
 
-    def upsert_profile(self, profile_id, updates=None, *, add=None, remove=None, **fields):
+    @staticmethod
+    def _audit_summary(record: dict | None) -> dict | None:
+        if record is None:
+            return None
+        return {
+            "watchlist_count": len(record.get("watchlist_companies") or []),
+            "default_metrics": list(record.get("default_metrics") or []),
+            "default_statement_scope": record.get("default_statement_scope"),
+            "default_display_unit": record.get("default_display_unit"),
+            "explicit_notes_count": len(record.get("explicit_notes") or []),
+        }
+
+    def upsert_profile(self, profile_id, updates=None, *, add=None, remove=None, audit_context=None, **fields):
         profile_id = validate_profile_id(profile_id)
         if updates is not None and not isinstance(updates, dict):
             raise ValueError("profile 偏好必须为对象")
@@ -139,7 +152,8 @@ class ProfileMemoryStore:
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT record FROM profiles WHERE profile_id=?", (profile_id,)).fetchone()
-            record = {**_DEFAULT_PROFILE, **(json.loads(row["record"]) if row else {}), **changes}
+            before = json.loads(row["record"]) if row else None
+            record = {**_DEFAULT_PROFILE, **(before or {}), **changes}
             for field, removed in removals.items():
                 record[field] = [value for value in record[field] if value not in removed]
             for field, added in additions.items():
@@ -149,11 +163,52 @@ class ProfileMemoryStore:
                 INSERT INTO profiles VALUES (?, ?, ?)
                 ON CONFLICT(profile_id) DO UPDATE SET record=excluded.record, updated_at=excluded.updated_at
             """, (profile_id, json.dumps(record, ensure_ascii=False), updated_at))
+            if audit_context is not None:
+                AuditWriter.write_in_transaction(
+                    db,
+                    category="mutation",
+                    action=audit_context.get("action", "profile.upsert"),
+                    status_code=audit_context.get("status_code", 200),
+                    request_id=audit_context.get("request_id"),
+                    actor=audit_context.get("actor", "system"),
+                    method=audit_context.get("method", "PUT"),
+                    path=audit_context.get("path", f"/v1/memory/profiles/{profile_id}"),
+                    resource_id=profile_id,
+                    before=self._audit_summary(before),
+                    after=self._audit_summary(record),
+                    detail=audit_context.get("detail", ""),
+                )
         return {"profile_id": profile_id, **record, "updated_at": updated_at}
 
-    def delete_profile(self, profile_id):
+    def delete_profile(self, profile_id, *, audit_context=None):
+        profile_id = validate_profile_id(profile_id)
         with self._db() as db:
-            deleted = db.execute("DELETE FROM profiles WHERE profile_id=?", (validate_profile_id(profile_id),)).rowcount == 1
+            row = db.execute("SELECT record FROM profiles WHERE profile_id=?", (profile_id,)).fetchone()
+            before = json.loads(row["record"]) if row else None
+            deleted = db.execute("DELETE FROM profiles WHERE profile_id=?", (profile_id,)).rowcount == 1
+            if deleted:
+                AuditWriter.ensure_table(db)
+                # Preserve audit trail while honoring physical erasure of forgotten profile content.
+                db.execute(
+                    "UPDATE audit_events SET before_json = NULL, after_json = NULL, detail = 'erased_by_forget' "
+                    "WHERE resource_id = ?",
+                    (profile_id,),
+                )
+                if audit_context is not None:
+                    AuditWriter.write_in_transaction(
+                        db,
+                        category="mutation",
+                        action=audit_context.get("action", "profile.delete"),
+                        status_code=audit_context.get("status_code", 204),
+                        request_id=audit_context.get("request_id"),
+                        actor=audit_context.get("actor", "system"),
+                        method=audit_context.get("method", "DELETE"),
+                        path=audit_context.get("path", f"/v1/memory/profiles/{profile_id}"),
+                        resource_id=profile_id,
+                        before=self._audit_summary(before),
+                        after=None,
+                        detail=audit_context.get("detail", "profile_forgotten"),
+                    )
             db.commit()
             if deleted:
                 db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
