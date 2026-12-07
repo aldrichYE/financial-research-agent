@@ -28,12 +28,14 @@ if str(SRC) not in sys.path:
 
 from financial_report_rag.evaluation.feedback_loop import TRIAGE_CATEGORIES, FeedbackStore  # noqa: E402
 from financial_report_rag.facts.query_plan import METRIC_LABELS  # noqa: E402
+from financial_report_rag.facts.version_diff import diff_kb_snapshots, scan_snapshot_restatements  # noqa: E402
 from financial_report_rag.governance.runtime import OpsRuntime  # noqa: E402
 from financial_report_rag.generation.answer_service import FLASH_BASE_URL, answer_question, default_deepseek_model  # noqa: E402
 from financial_report_rag.generation.llm_client import DEFAULT_MAX_TOKENS, OpenAIChatClient, OpenAIChatConfig  # noqa: E402
 from financial_report_rag.ingestion.kb_lifecycle import KnowledgeBase  # noqa: E402
 from financial_report_rag.retrieval.index_identity import default_index_dir, read_index_identity  # noqa: E402
 from financial_report_rag.retrieval.query_service import persist_query_record  # noqa: E402
+from financial_report_rag.service.audit import AuditWriter  # noqa: E402
 from financial_report_rag.service.context_mode import CONTEXT_MODES, ContextModeError, recap_session_findings  # noqa: E402
 from financial_report_rag.service.memory_store import (  # noqa: E402
     ProfileMemoryStore, SessionWorkingMemory, evaluate_findings, validate_constraints, validate_profile_id,
@@ -580,6 +582,89 @@ def render_kb_management(kb):
         job_id = st.selectbox("待恢复任务", pending, key="kb_resume_job")
         if st.button("恢复入库", key="kb_resume"):
             _kb_action(kb.resume, job_id)
+    _render_kb_diff(kb=kb, versions=versions)
+
+
+def _render_kb_diff(*, kb=None, api=None, versions=None):
+    st.subheader("版本与重述比对")
+    version_ids = [row["kb_version_id"] for row in (versions or [])]
+    mode = st.radio(
+        "比对模式",
+        ["restatement_scan", "snapshot_diff"],
+        format_func=lambda item: "单快照重述扫描" if item == "restatement_scan" else "跨快照版本比对",
+        horizontal=True,
+        key="kb_diff_mode",
+    )
+    base_version, target_version = None, (version_ids[0] if version_ids else None)
+    if version_ids:
+        if mode == "snapshot_diff":
+            col_base, col_target = st.columns(2)
+            base_version = col_base.selectbox(
+                "基线快照", version_ids, index=min(1, len(version_ids) - 1), key="kb_diff_base",
+            )
+            target_version = col_target.selectbox("目标快照", version_ids, index=0, key="kb_diff_target")
+        else:
+            target_version = st.selectbox("扫描快照", version_ids, index=0, key="kb_diff_scan_target")
+    with_analysis = st.checkbox("附带阶段二抗幻觉语义研判（需配置模型密钥，离线可勾选 dry-run）", key="kb_diff_analysis")
+    dry_run = st.checkbox("阶段二 dry-run（只检索原文不调模型）", value=True, key="kb_diff_dry_run")
+    if st.button("执行双阶段比对", key="kb_diff_run", disabled=not version_ids):
+        try:
+            if api is not None:
+                payload = {"mode": mode, "target_kb_version": target_version,
+                           "with_analysis": with_analysis, "dry_run": dry_run}
+                if mode == "snapshot_diff":
+                    payload["base_kb_version"] = base_version
+                diff_result = api("POST", "/v1/kb/diff", **payload)
+            elif mode == "restatement_scan":
+                diff_result = scan_snapshot_restatements(
+                    kb.root, kb_version=target_version, with_analysis=with_analysis, dry_run=dry_run,
+                )
+            else:
+                diff_result = diff_kb_snapshots(
+                    kb.root, base_kb_version=base_version, target_kb_version=target_version,
+                    with_analysis=with_analysis, dry_run=dry_run,
+                )
+            st.session_state["kb_diff_result"] = diff_result
+        except (ValueError, OSError, sqlite3.Error, httpx.HTTPError) as exc:
+            st.error(f"版本比对失败：{exc}")
+    diff_result = st.session_state.get("kb_diff_result")
+    if not diff_result:
+        return
+    summary = diff_result.get("summary") or {}
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("数值变动", summary.get("modified", 0))
+    c2.metric("新增观测", summary.get("added", 0))
+    c3.metric("移除观测", summary.get("removed", 0))
+    c4.metric("未变动", summary.get("unchanged", 0))
+    rows = [
+        {
+            "公司": item["company"],
+            "指标": item["metric_label"],
+            "年份": item["period_year"],
+            "口径": item["statement_scope_label"],
+            "变更类型": item["change_type"],
+            "基期(元)": (item["base"] or {}).get("normalized_value_yuan"),
+            "目标(元)": (item["target"] or {}).get("normalized_value_yuan"),
+            "差值(元)": item.get("delta_yuan"),
+            "变动幅度": f"{item['pct_change']}%" if item.get("pct_change") is not None else (
+                item.get("pct_change_unavailable_reason") or "—"),
+            "目标页码": (item["target"] or {}).get("physical_page"),
+        }
+        for item in diff_result.get("diff_items", [])
+    ]
+    if rows:
+        st.dataframe(rows, hide_index=True)
+    else:
+        st.info("所选范围内未发现财务指标变动。")
+    analysis = diff_result.get("semantic_analysis")
+    if analysis:
+        st.caption(f"阶段二语义研判状态：{analysis.get('status')} · 模型调用次数：{analysis.get('generation_requests', 0)}")
+        if analysis.get("executive_summary"):
+            st.write(analysis["executive_summary"])
+        for assessment in analysis.get("item_assessments", []):
+            st.markdown(f"- **{assessment['diff_id']}**（`{assessment['cause_status']}`）：{assessment['explanation']}")
+            for cite in assessment.get("verified_citations", []):
+                st.caption(f"  [{cite['ref_id']}] {cite['doc_id']} 第{cite['pages']}页：「{cite['quote']}」")
 
 
 class APIRequestError(ValueError):
@@ -887,6 +972,35 @@ def render_ops(ops, api=None, kb=None):
                    "错误率": values["error_rate"], "降级率": values["fallback_rate"],
                    "告警": values["slo"]["status"]} for key, values in versions.items()], hide_index=True)
 
+    stage_timing = summary.get("stage_latency_ms") or {}
+    if stage_timing:
+        st.subheader("分阶段耗时（ms）")
+        st.dataframe([
+            {
+                "阶段": stage,
+                "均值 ms": None if vals.get("mean") is None else round(vals["mean"], 2),
+                "P95 ms": None if vals.get("p95") is None else round(vals["p95"], 2),
+            }
+            for stage, vals in stage_timing.items()
+        ], hide_index=True)
+
+    funnel = summary.get("funnel")
+    if funnel:
+        st.subheader("查询转化漏斗与高频排行")
+        fcols = st.columns(5)
+        fcols[0].metric("总查询", funnel.get("total_requests", 0))
+        fcols[1].metric("命中证据", funnel.get("evidence_hit", 0))
+        fcols[2].metric("核验通过", funnel.get("verified_answered", 0))
+        fcols[3].metric("拒答/未命中", funnel.get("refused_not_found", 0))
+        fcols[4].metric("正向反馈", funnel.get("positive_feedback", 0))
+        q_left, q_right = st.columns(2)
+        with q_left:
+            st.caption("高频 Query 排行")
+            st.dataframe(summary.get("top_queries") or [], hide_index=True)
+        with q_right:
+            st.caption("高频拒答 / 未命中 Query 排行")
+            st.dataframe(summary.get("top_refused_queries") or [], hide_index=True)
+
     st.subheader("回归待审样本")
     samples = (call("GET", f"samples?window_hours={window}", None) if api else
                call("GET", "samples", ops.samples, window_hours=window))
@@ -896,6 +1010,41 @@ def render_ops(ops, api=None, kb=None):
                     call("POST", "samples/export", ops.samples, export=True, window_hours=window))
         if exported is not None:
             st.caption(f"已入池 {exported['exported']} 条")
+
+    promotable = [row["feedback_id"] for row in (samples or []) if row.get("feedback_id")]
+    if promotable:
+        with st.form("ops_promote_feedback"):
+            fb_id = st.selectbox("选择反馈样本晋升回归评测集", promotable, key="ops_promote_fb_id")
+            exp_status = st.multiselect("预期回答状态", ["answered", "partial", "not_found"], default=["answered"])
+            exp_tokens = st.text_input("预期证据关键词（逗号分隔，可选）")
+            fb_summary = st.text_input("根因摘要", value="看板一键晋升回归题")
+            if st.form_submit_button("一键晋升回归评测用例"):
+                tokens_list = [tok.strip() for tok in exp_tokens.split(",") if tok.strip()]
+                if api is not None:
+                    promoted = call("POST", "feedback/promote", None, feedback_id=fb_id,
+                                    expected_status=exp_status, expected_retrieval_tokens=tokens_list,
+                                    summary=fb_summary)
+                else:
+                    def _local_promote():
+                        item = ops.feedback.get(fb_id)
+                        if item["status"] == "open":
+                            ops.feedback.triage(fb_id, category=item["triage_category"],
+                                                stage=item.get("pipeline_stage_hint") or "answer",
+                                                summary=fb_summary)
+                        return ops.feedback.promote(fb_id, {"expected_status": exp_status,
+                                                            "expected_retrieval_tokens": tokens_list})
+                    promoted = call("POST", "feedback/promote", _local_promote)
+                if promoted is not None:
+                    st.success(f"已晋升为回归题：{promoted['question_id']}")
+
+    st.subheader("安全与变更审计日志")
+    audit_rows = (call("GET", "audit?limit=30", None) if api else
+                  call("GET", "audit", lambda: AuditWriter(ops.telemetry.path).list_events(limit=30)))
+    st.dataframe([
+        {key: row.get(key) for key in ("created_at", "category", "action", "status_code",
+                                       "request_id", "actor", "method", "path", "resource_id", "detail")}
+        for row in (audit_rows or [])
+    ], hide_index=True)
 
     st.subheader("发布门禁与灰度")
     gates = call("GET", "gates", ops.gates.list if ops else None) or []
@@ -1055,6 +1204,7 @@ def main() -> None:
                 state = api("GET", "/v1/kb/status")
                 st.caption(f"生效版本 {state['current']['kb_version_id']}")
                 st.dataframe(state["documents"], hide_index=True)
+                _render_kb_diff(api=api, versions=api("GET", "/v1/kb/versions"))
             else:
                 st.info("所选服务未提供受管知识库。")
         except (ValueError, OSError, httpx.HTTPError):

@@ -136,6 +136,9 @@ class OpsTelemetryStore:
         bucket = prep.get("rollout_bucket")
         backend = prep.get("vector_backend")
         status = result.get("status")
+        boundary = stages["boundary"]["output"]
+        truncation = stages["truncation"]["output"]
+        has_evidence = bool(truncation.get("selected_ids") or result.get("references") or result.get("fact_layer"))
         return {
             "run_id": run_id, "request_id": _safe_identifier(request_id), "entrypoint": entrypoint,
             "session_id": _safe_identifier(prep.get("session_id")),
@@ -143,6 +146,8 @@ class OpsTelemetryStore:
             "rollout_bucket": bucket if bucket in _BUCKETS else "default",
             "vector_backend": backend if backend in {"faiss", "qdrant", "bm25"} else None,
             "status": status if status in _STATUS else "dry_run",
+            "coverage_code": _safe_identifier(boundary.get("code")),
+            "evidence_hit": has_evidence,
             "dry_run": bool(stages["answer"]["input"].get("dry_run")),
             "retrieval_mode_requested": requested if requested in _MODES else None,
             "retrieval_mode_actual": actual if actual in _MODES else None,
@@ -187,16 +192,80 @@ class OpsTelemetryStore:
         events = self.runs(window_hours, kb_version_id=kb_version_id, **scope)
         feedback = feedback_store.list() if feedback_store is not None else []
         rated = {item["run_id"] for item in feedback}
+        positive = {item["run_id"] for item in feedback if item["rating"] == "positive"}
         negative = {item["run_id"] for item in feedback if item["rating"] == "negative"}
         by_version = defaultdict(list)
         for row in events:
             by_version[row["kb_version_id"] or "unmanaged"].append(row)
         return {"window_hours": window_hours, "kb_version_id": kb_version_id,
-                **_aggregate(events, rated, negative),
-                "by_kb_version": {key: _aggregate(rows, rated, negative) for key, rows in sorted(by_version.items())}}
+                **_aggregate(events, rated, negative, positive),
+                "by_kb_version": {key: _aggregate(rows, rated, negative, positive)
+                                  for key, rows in sorted(by_version.items())}}
 
 
-def _aggregate(events, rated, negative):
+def _trace_query(trace_path: str | None) -> str:
+    if not trace_path:
+        return ""
+    try:
+        path = Path(trace_path)
+        if not path.is_file():
+            return ""
+        data = json.loads(path.read_text(encoding="utf-8"))
+        stages = current_trace_stages(data)
+        raw = stages["prepare"]["input"].get("query") or stages["prepare"]["output"].get("query") or ""
+        return str(_clean_feedback(" ".join(str(raw).split())))[:200]
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+
+
+def _query_rankings(events):
+    stats = defaultdict(lambda: {"count": 0, "answered": 0, "refused": 0, "error": 0,
+                                 "latencies": [], "coverage_codes": Counter()})
+    for row in events:
+        query = _trace_query(row.get("trace_path"))
+        if not query:
+            continue
+        item = stats[query]
+        item["count"] += 1
+        st = row.get("status")
+        if st in {"answered", "partial"}:
+            item["answered"] += 1
+        elif st == "not_found":
+            item["refused"] += 1
+        elif st == "error":
+            item["error"] += 1
+        if row.get("total_latency_ms") is not None:
+            item["latencies"].append(row["total_latency_ms"])
+        if row.get("coverage_code"):
+            item["coverage_codes"][row["coverage_code"]] += 1
+
+    def format_entry(query, item):
+        avg_ms = round(sum(item["latencies"]) / len(item["latencies"]), 2) if item["latencies"] else None
+        return {
+            "query": query,
+            "count": item["count"],
+            "answered": item["answered"],
+            "refused": item["refused"],
+            "error": item["error"],
+            "avg_latency_ms": avg_ms,
+            "top_coverage_code": item["coverage_codes"].most_common(1)[0][0] if item["coverage_codes"] else None,
+        }
+
+    top_queries = [
+        format_entry(q, item)
+        for q, item in sorted(stats.items(), key=lambda pair: (-pair[1]["count"], pair[0]))[:10]
+    ]
+    top_refused = [
+        format_entry(q, item)
+        for q, item in sorted(
+            ((q, item) for q, item in stats.items() if item["refused"] > 0),
+            key=lambda pair: (-pair[1]["refused"], -pair[1]["count"], pair[0]),
+        )[:10]
+    ]
+    return top_queries, top_refused
+
+
+def _aggregate(events, rated, negative, positive=frozenset()):
     count = len(events)
     status = Counter(row["status"] for row in events)
     ids = {row["run_id"] for row in events}
@@ -211,9 +280,28 @@ def _aggregate(events, rated, negative):
     for stage in STAGES:
         values = [row["stage_elapsed_ms"][stage] for row in events if row["stage_elapsed_ms"][stage] is not None]
         timing[stage] = {"mean": sum(values) / len(values) if values else None, "p95": percentile(values, .95)}
+    evidence_hits = sum(
+        1 for row in events
+        if row.get("evidence_hit") or (row.get("evidence_hit") is None and row.get("status") in {"answered", "partial"})
+    )
+    verified_answered = status["answered"] + status["partial"]
+    positive_count = len(ids & positive)
+    top_queries, top_refused = _query_rankings(events)
+    funnel = {
+        "total_requests": count,
+        "evidence_hit": evidence_hits,
+        "verified_answered": verified_answered,
+        "refused_not_found": status["not_found"],
+        "error": status["error"],
+        "positive_feedback": positive_count,
+        "negative_feedback": len(ids & negative),
+        "evidence_hit_rate": round(evidence_hits / count, 4) if count else 0.0,
+        "verified_answer_rate": round(verified_answered / count, 4) if count else 0.0,
+    }
     return {"requests": count, "statuses": dict(status), "rated_requests": len(ids & rated),
             "negative_feedback_requests": len(ids & negative), **rates,
             "latency_ms": {f"p{p}": percentile(elapsed, p / 100) for p in (50, 95, 99)}, "stage_latency_ms": timing,
+            "funnel": funnel, "top_queries": top_queries, "top_refused_queries": top_refused,
             "tokens": {field: sum(row[field] or 0 for row in events) for field in TOKEN_FIELDS},
             "estimated_cost_cny": float(sum(Decimal(str(row["estimated_cost_cny"])) for row in events)),
             "cost_basis": "estimated_rate_card",

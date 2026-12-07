@@ -121,7 +121,8 @@ def evidence_for_scoring(result, execution):
 
 
 def build_pipeline_trace(*, query, requested_type, actual_type, identity, question_id, dry_run, summary_config,
-                         result, execution, observed, classify_ms, answer_ms, session_id=None, session_rewrite=None, rollout_bucket=None):
+                         result, execution, observed, classify_ms, answer_ms, session_id=None, session_rewrite=None,
+                         rollout_bucket=None, request_id=None):
     pin = snapshot_trace_fields(identity)
     if rollout_bucket is not None:
         pin["rollout_bucket"] = rollout_bucket
@@ -258,6 +259,8 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
               ms=observed.get("prepare_ms"), inputs={"query": query},
               output={"query": query.strip() if fact_layer is not None else normalized,
                       "index_identity": identity, "coverage": coverage, **pin, **session, **governance, **memory,
+                      **({"request_id": request_id} if request_id else {}),
+                      **({"typo_corrections": observed["typo_corrections"]} if observed.get("typo_corrections") else {}),
                       **({"exact_cache": fact_layer["exact_cache"]} if fact_layer and "exact_cache" in fact_layer else {}),
                       "embedding": {"model": identity.get("model"), "dimension": identity.get("dimension"),
                                     "text_version": identity.get("text_version")}}),
@@ -325,8 +328,10 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
               inputs={"prediction": stage8_prediction}, output=runtime),
     ]
     return _safe_snapshot({"schema": PIPELINE_TRACE_SCHEMA, "run_id": str(uuid4()),
+                           **({"request_id": request_id} if request_id else {}),
                            "created_at": datetime.now(timezone.utc).isoformat(), "question_id": question_id,
-                           "metadata": {**pin, **session}, **pin, "stages": stages,
+                           "metadata": {**pin, **session, **({"request_id": request_id} if request_id else {})},
+                           **pin, "stages": stages,
                            **({"fact_layer": fact_layer} if fact_layer is not None else {})})
 
 

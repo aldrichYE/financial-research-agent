@@ -165,7 +165,8 @@ curl -fsS -X POST http://127.0.0.1:8000/v1/kb/documents \
 curl -fsS "http://127.0.0.1:8000/v1/kb/jobs/$JOB_ID"
 ```
 
-- `/v1/qa` 同步返回结果。`/v1/qa/stream` 先发送阶段事件，核验后发送 `delta`，最后发送与同步契约一致的 `final` 和 `done`。Dry-run 和拒答可直接发送最终状态。可用 `X-Request-ID` 与结果中的 `run_id` 对照跟踪。
+- `/v1/qa` 同步返回结果。`/v1/qa/stream` 先发送阶段事件，核验后发送 `delta`，最后发送与同步契约一致的 `final` 和 `done`。`X-Request-ID` 贯穿 FastAPI 中间件、十阶段 Trace JSON、`ops.sqlite` 与下游 LLM 请求头；服务内复用共享 `httpx.Client` 连接池并在优雅停机时回收，`OpenAIChatClient.generate_stream` 支持流式读取。
+- 路由鉴权由 `ROUTE_AUTH_POLICY` 显式声明并接入离线 CI 路由鉴权门禁；401/429 安全拒访独立落库 `audit_events`，关键变更写入前后快照（Profile 变更与 SQLite 事务同提交/同回滚），可通过受鉴权 `GET /v1/ops/audit` 查阅。
 - 上传 PDF 后即返回 HTTP 202 及 `job_id`。发布前读请求继续使用旧快照。失败任务可用 `POST /v1/kb/jobs/{job_id}/resume` 恢复。更正上传填写 `operation=correct`、`supersedes_doc_id`、`filing_date`、`report_version`。
 - 默认监听回环。本机配置 `FINANCIAL_RAG_API_TOKEN` 后，所有 `/v1/*` 请求携带 `Authorization: Bearer <token>`。绑定非回环地址必须设置 Token；携带 Token 的远端 UI 请求使用 HTTPS。`--rate-limit-per-minute` 配置滑动窗口，超限返回 429 和 `Retry-After`。
 - API 串行调度受管 KB 写入。默认每个作业在独立 Python 子进程构建快照，退出时回收构建内存，服务优雅停机时等待队列收尾。嵌入应用可用 `create_app(execution_mode="thread")` 在同进程执行测试替身。会话使用 SQLite，持有同一服务 Token 的客户端共享会话与管理权限。
@@ -210,7 +211,7 @@ python scripts/generation/generate_answers.py --index-dir "$KB" --as-of-date 202
 
 ## v3.0 运行治理与发布
 
-问答继续走同一套财报原文检索、N1a 与 Decimal 核验。API、Streamlit 本机直调和生成 CLI 会把运行指标写入 SQLite WAL，地址由 `FINANCIAL_RAG_OPS_DB` 或 `--ops-db` 指定，默认 `work/governance/ops.sqlite`。Streamlit「运行治理」页可查看分位延迟、窗口告警、版本对比、待审样本和灰度状态。远端页面通过鉴权后的 `/v1/ops/*` 访问同一账本。
+问答继续走同一套财报原文检索、N1a 与 Decimal 核验（入站先执行确定性金融错别字纠错并记录在 Trace `prepare` 阶段）。API、Streamlit 本机直调和生成 CLI 会把运行指标写入 SQLite WAL，地址由 `FINANCIAL_RAG_OPS_DB` 或 `--ops-db` 指定，默认 `work/governance/ops.sqlite`。Streamlit「运行治理」页可查看总延迟分位数、分阶段耗时、查询转化漏斗、高频与高频拒答 Query 排行、窗口告警、版本对比、安全与变更审计日志、待审样本（含一键晋升回归评测用例）和灰度状态。远端页面通过鉴权后的 `/v1/ops/*` 访问同一账本。
 
 ```bash
 export FINANCIAL_RAG_OPS_DB="$PWD/work/governance/ops.sqlite"
@@ -277,6 +278,27 @@ python scripts/generation/generate_answers.py --index-dir "$NEW_KB" \
 ```
 
 计划只允许登记的公司、期间、科目和计算，数字通过参数化只读查询与 Python `Decimal` 计算签发。解释类问题用同一个快照和 `as_of_date` 检索已选公司，分别展示可追溯数字、已核验原文与缺口。Streamlit、CLI JSONL 和 FastAPI（含 SSE 最终负载）使用同一 `fact_layer` 结果。设置 `--dry-run` 和 BM25 可以取结构化结果并预览解释证据。未识别的问法或旧快照仍走文档问答。
+
+### 财报重述与跨版本双阶段抗幻觉比对
+
+受管 KB 支持基于 `facts.sqlite` 的两阶段版本比对：阶段一用规则与 Python `Decimal` 对两个快照（或单快照内的更正/重述及跨年对比列重述）做精确差分，保留双方文档、版本、物理页和原文行；阶段二可选检索目标公司附注/正文片段并由 LLM 做语义归因，所有归因引用须通过原文逐字锚定核验，绝不改写阶段一数值。
+
+```bash
+# 1) 扫描单快照内的更正重述与跨年对比列重述（完全离线、零 LLM 调用）
+python scripts/retrieval/manage_kb.py --kb-root "$KB" diff --restatements --json
+
+# 2) 跨快照版本比对（含候选快照）；加 --with-analysis 开启阶段二语义研判（--dry-run 仅预览检索片段）
+python scripts/retrieval/manage_kb.py --kb-root "$KB" diff \
+  --base-version "$BASE_KB_VERSION" --target-version "$TARGET_KB_VERSION" \
+  --with-analysis --dry-run --json
+
+# 3) FastAPI 端点（沿用 Bearer 鉴权、限流与 X-Request-ID）
+curl -fsS -X POST http://127.0.0.1:8000/v1/kb/diff \
+  -H 'Content-Type: application/json' \
+  -d '{"mode":"restatement_scan","with_analysis":true,"dry_run":true}'
+```
+
+Streamlit 的「知识库管理」标签页同步提供「版本与重述比对」交互面板，本机直调与 FastAPI 服务模式均共用同一正式实现。
 
 ## 冻结评测
 
