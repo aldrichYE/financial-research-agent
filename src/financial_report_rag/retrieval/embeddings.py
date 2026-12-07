@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -31,6 +33,18 @@ L2_NORMALIZATION = "explicit_l2_float32"
 _OLLAMA_DEFAULT = "http://127.0.0.1:11434"
 _LOCAL_MODEL = "BAAI/bge-large-zh-v1.5"
 _LOCAL_INSTRUCTION = "为这个句子生成表示以用于检索相关文章："
+_QUERY_RECEIPTS = ContextVar("embedding_query_receipts", default=None)
+
+
+@contextmanager
+def capture_embedding_requests():
+    """Collect only calls made during this evidence retrieval."""
+    receipts = []
+    token = _QUERY_RECEIPTS.set(receipts)
+    try:
+        yield receipts
+    finally:
+        _QUERY_RECEIPTS.reset(token)
 
 
 class CloudEmbeddingError(ValueError):
@@ -239,7 +253,9 @@ class FlagEmbeddingModel:
 
     @property
     def requests(self):
-        # Streamlit sessions share a cached retriever but run in different threads.
+        if (receipts := _QUERY_RECEIPTS.get()) is not None:
+            return receipts
+        # One-off callers (index builds, diagnostics) still own their history.
         if not hasattr(self._request_log, "receipts"):
             self._request_log.receipts = []
         return self._request_log.receipts

@@ -27,7 +27,7 @@ from time import perf_counter, process_time, sleep
 from types import SimpleNamespace
 from uuid import uuid4
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(os.environ.get("FINANCIAL_RAG_CAPACITY_CODE_ROOT") or Path(__file__).resolve().parents[2]).resolve()
 sys.path.insert(0, str(ROOT / "src"))
 
 FACT = "比亚迪2024年合并营业收入是多少？"
@@ -40,14 +40,20 @@ CAPACITY_ROUTE = "/v1/ops/_capacity_instrumentation"
 TERMINAL_JOB = {"published", "prepared", "failed", "noop_duplicate"}
 ISSUERS = ("比亚迪", "长安汽车", "上海汽车集团")
 CONCURRENCIES = (1, 4, 8, 16)
+WRITER_REPORTS = "writer-reports"
 
 
 def allow_only_loopback(events):
     """Apply before loading providers. Include a receipt for denied attempts."""
+    name_events = {"socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr", "socket.getnameinfo"}
+    address_events = {"socket.bind", "socket.connect", "socket.sendto", "socket.sendmsg"}
+
     def audit(event, args):
-        if event not in {"socket.bind", "socket.connect", "socket.getaddrinfo", "socket.gethostbyname", "socket.sendto"}:
+        if event not in name_events and event not in address_events:
             return
-        address = args[0] if event in {"socket.getaddrinfo", "socket.gethostbyname"} else args[1]
+        address = args[0] if event in name_events else args[1]
+        if address is None and event == "socket.sendmsg":  # Connected socket checked at connect time.
+            return
         host = address[0] if isinstance(address, tuple) else address
         if host == "localhost":
             return
@@ -59,6 +65,40 @@ def allow_only_loopback(events):
         events.append(event)
         raise RuntimeError("Capacity harness blocked a non-loopback network operation")
     sys.addaudithook(audit)
+
+
+def peak_rss_mib():
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return rss / (2**20 if sys.platform == "darwin" else 2**10)
+
+
+def use_offline_ingest_vectors():
+    from financial_report_rag.ingestion import hybrid_index
+    from financial_report_rag.retrieval.deterministic_vectors import DeterministicVectors
+
+    fill_vectors = hybrid_index._fill_vectors
+
+    def offline_fill(db, jobs, config, report, *, model_factory=None):
+        return fill_vectors(db, jobs, config, report,
+                            model_factory=lambda cfg: DeterministicVectors(cfg.dimension))
+
+    hybrid_index._fill_vectors = offline_fill
+
+
+def run_offline_writer(report, launcher_args):
+    """Guard the separate interpreter before invoking the production worker."""
+    blocked = []
+    started = perf_counter()
+    allow_only_loopback(blocked)
+    try:
+        use_offline_ingest_vectors()
+        sys.argv = ["financial_report_rag.service.job_worker", *launcher_args]
+        runpy.run_module("financial_report_rag.service.job_worker", run_name="__main__", alter_sys=True)
+    finally:
+        # The supervisor waits for this process before the harness reads the report.
+        report.write_text(json.dumps({"pid": os.getpid(), "parent_pid": os.getppid(), "peak_rss_mib": peak_rss_mib(),
+                                      "cpu_seconds": process_time(), "elapsed_seconds": perf_counter() - started,
+                                      "blocked_network_attempts": len(blocked)}, indent=2) + "\n", encoding="utf-8")
 
 
 class FixtureAnswer:
@@ -108,10 +148,9 @@ class Metrics:
         return measured
 
     def snapshot(self):
-        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         with self.lock:
-            return {"observations_ms": dict(self.data), "cpu_seconds": process_time(),
-                    "peak_rss_mib": rss / (2**20 if sys.platform == "darwin" else 2**10),
+            return {"pid": os.getpid(), "observations_ms": dict(self.data), "cpu_seconds": process_time(),
+                    "peak_rss_mib": peak_rss_mib(),
                     "blocked_network_attempts": len(self.blocked)}
 
 
@@ -135,18 +174,23 @@ class MeasuredEvidenceLock:
         self.metrics.observe("evidence_lock_hold", held)
 
 
-def serve(launcher_args):
+def serve(launcher_args, writer_reports):
     """Invoke the production launcher with process-local offline providers and counters."""
     blocked = []
     allow_only_loopback(blocked)
     metrics = Metrics(blocked)
-    from financial_report_rag.ingestion import hybrid_index
+    from financial_report_rag.facts import answer_path
     from financial_report_rag.retrieval.bm25_store import BM25Store
     from financial_report_rag.retrieval.deterministic_vectors import DeterministicVectors
     from financial_report_rag.retrieval.routed_retriever import RoutedRetriever
     from financial_report_rag.service import api
+    from financial_report_rag.service.job_runner import JobRunner
     from financial_report_rag.service.retriever_pool import RetrieverPool
     from financial_report_rag.retrieval.vector_backends import FaissVectorStore, QdrantVectorStore
+
+    # Keep the v3.1 document workload comparable. Current releases can
+    # answer these exact questions with SQL before reaching retrieval.
+    answer_path.run_fact_query = lambda *_args, **_options: None
 
     class BenchRetriever(RoutedRetriever):
         def __init__(self, config):
@@ -163,13 +207,18 @@ def serve(launcher_args):
         store.search = metrics.wrap(store.search, "vector_search")
     BM25Store.search = metrics.wrap(BM25Store.search, "bm25_search")
     BM25Store._search_channel = metrics.wrap(BM25Store._search_channel, "bm25_search")
-    fill_vectors = hybrid_index._fill_vectors
+    use_offline_ingest_vectors()
+    worker_command = getattr(JobRunner, "_subprocess_command", None)
+    if worker_command is not None:
+        writer_reports.mkdir()
 
-    def offline_fill(db, jobs, config, report, *, model_factory=None):
-        return fill_vectors(db, jobs, config, report,
-                            model_factory=lambda cfg: DeterministicVectors(cfg.dimension))
+        def guarded_worker_command(runner, job_id):
+            command = worker_command(runner, job_id)
+            worker_args = command[command.index("financial_report_rag.service.job_worker") + 1:]
+            return [command[0], "-B", str(Path(__file__).resolve()), "_write",
+                    str(writer_reports / f"{job_id}.json"), *worker_args]
 
-    hybrid_index._fill_vectors = offline_fill
+        JobRunner._subprocess_command = guarded_worker_command
     create_app = api.create_app
 
     def instrumented_app(**kwargs):
@@ -178,7 +227,7 @@ def serve(launcher_args):
 
         @app.get(CAPACITY_ROUTE)
         def instrumented_stats():
-            return {**metrics.snapshot(), "pool": pool.stats()}
+            return {**metrics.snapshot(), "pool": pool.stats(), "subprocess_writer": worker_command is not None}
 
         return app
 
@@ -193,6 +242,7 @@ def local_environment(token):
     keys = ("PATH", "HOME", "USER", "TMPDIR", "LANG", "LC_ALL", "SYSTEMROOT")
     return {**{key: os.environ[key] for key in keys if key in os.environ},
             "FINANCIAL_RAG_API_TOKEN": token, "PYTHONDONTWRITEBYTECODE": "1",
+            "FINANCIAL_RAG_CAPACITY_CODE_ROOT": str(ROOT),
             "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "VECLIB_MAXIMUM_THREADS": "1"}
 
 
@@ -206,7 +256,7 @@ def local_service(backend_dir, scenario, *, rate_limit=0):
         lease.bind(("127.0.0.1", 0))
         port = lease.getsockname()[1]
     token = uuid4().hex
-    launch = [sys.executable, "-B", str(Path(__file__).resolve()), "_serve",
+    launch = [sys.executable, "-B", str(Path(__file__).resolve()), "_serve", str(data / WRITER_REPORTS),
               "--host", "127.0.0.1", "--port", str(port), "--index-dir", str(backend_dir / "kb"),
               "--session-db", str(data / "sessions.sqlite"), "--ops-db", str(data / "ops.sqlite"),
               "--feedback-dir", str(data / "feedback"), "--rate-limit-per-minute", str(rate_limit)]
@@ -339,7 +389,7 @@ def upload_fixture(path):
         doc.save(path)
 
 
-def run_mixed(client, run_dir, concurrency, fixture_path):
+def run_mixed(client, run_dir, concurrency, fixture_path, *, publication_timeout=120):
     before = stats(client)
     active = Event()
     stop = Event()
@@ -366,7 +416,7 @@ def run_mixed(client, run_dir, concurrency, fixture_path):
                                       data={"filing_date": "2023-03-28"}).raise_for_status()
             acknowledged = perf_counter()
             job = receipt.json()
-            while perf_counter() - acknowledged < 120:
+            while perf_counter() - acknowledged < publication_timeout:
                 job = client.get(f"/v1/kb/jobs/{job['job_id']}").raise_for_status().json()
                 if job["status"] in TERMINAL_JOB:
                     break
@@ -382,6 +432,8 @@ def run_mixed(client, run_dir, concurrency, fixture_path):
                and ok_read(row, "hybrid") and row.get("kb_version_id") != job.get("kb_version_id")]
     return {**metrics, "kb_write": {"operation": "async_add", "http_status": receipt.status_code,
             "ack_latency_ms": (acknowledged - submitted_at) * 1000, "publish_observed_ms": (terminal_at - submitted_at) * 1000,
+            "publication_timeout_seconds": publication_timeout,
+            "terminal_status_observed": job["status"] in TERMINAL_JOB,
             "job": job, "successful_prior_version_reads_during_write": len(overlap),
             "next_read_sees_published_version": (job.get("kb_version_id") == version_check.get("kb_version_id")
                                                   and ok_read(version_check, "hybrid"))}}
@@ -395,7 +447,7 @@ def limiter_probe(backend_dir):
                 "request_id": responses[-1].headers.get("X-Request-ID")}
 
 
-def benchmark_backend(output, index, backend, operations):
+def benchmark_backend(output, index, backend, operations, *, mixed_only=False):
     from financial_report_rag.ingestion.kb_lifecycle import KnowledgeBase
     from financial_report_rag.retrieval.index_identity import read_index_identity
 
@@ -420,21 +472,26 @@ def benchmark_backend(output, index, backend, operations):
             print(json.dumps(first, ensure_ascii=False), file=sys.stderr)
             raise RuntimeError(f"{backend} 首次混合检索或引文烟测失败")
         matrix = []
-        for mode in ("bm25", "hybrid"):
+        for mode in (("hybrid",) if mixed_only else ("bm25", "hybrid")):
             warm = [row for i in range(4) for row in run_work_item(client, i, mode)]
             if not all(ok_read(row, mode) for row in warm):
                 print(json.dumps(warm, ensure_ascii=False), file=sys.stderr)
                 raise RuntimeError(f"{backend}/{mode} 问句、会话、越期或引文预热验收失败")
-            for concurrency in CONCURRENCIES:
-                measure = run_read_phase(client, run_dir, mode, concurrency, operations)
-                print(f"{backend} {mode} x{concurrency} {measure['effective_rps']:.2f} QA/s "
-                      f"p95 {measure['qa_latencies_ms']['p95']:.1f}ms", flush=True)
-                matrix.append(measure)
+            if not mixed_only:
+                for concurrency in CONCURRENCIES:
+                    measure = run_read_phase(client, run_dir, mode, concurrency, operations)
+                    print(f"{backend} {mode} x{concurrency} {measure['effective_rps']:.2f} QA/s "
+                          f"p95 {measure['qa_latencies_ms']['p95']:.1f}ms", flush=True)
+                    matrix.append(measure)
         mixed = run_mixed(client, run_dir, 8, fixture_path)
         final = stats(client)
     with sqlite3.connect((run_dir / "ops.sqlite").as_uri() + "?mode=ro", uri=True) as db:
         telemetry_rows, = db.execute("SELECT count(*) FROM runs").fetchone()
     trace_count = sum(1 for _ in (run_dir / "traces").glob("*.json"))
+    job_id = mixed["kb_write"]["job"]["job_id"]
+    report = run_dir / WRITER_REPORTS / f"{job_id}.json"
+    worker = json.loads(report.read_text(encoding="utf-8")) if report.is_file() else None
+    mixed["kb_write"]["worker_process"] = worker
     print(f"{backend} hybrid + async add {mixed['effective_rps']:.2f} QA/s, "
           f"{mixed['kb_write']['successful_prior_version_reads_during_write']} reads overlapped publication", flush=True)
     return {"backend": backend, "index_identity": {key: identity[key] for key in (
@@ -444,7 +501,10 @@ def benchmark_backend(output, index, backend, operations):
                            "pool": ready["pool_stats"], "peak_rss_mib": cold["peak_rss_mib"],
                            "retriever_init_ms": distribution(cold["observations_ms"].get("retriever_init", [])),
                            "vector_open_ms": distribution(cold["observations_ms"].get("vector_open", []))},
-            "read_only": matrix, "read_write": mixed, "benchmark_blocked_egress_attempts": final["blocked_network_attempts"],
+            "read_only": matrix, "read_write": mixed, "server_pid": final["pid"],
+            "subprocess_writer": final["subprocess_writer"],
+            "benchmark_blocked_egress_attempts": (final["blocked_network_attempts"]
+                                                  + (worker or {}).get("blocked_network_attempts", 0)),
             "telemetry_rows": telemetry_rows, "trace_count": trace_count}
 
 
@@ -456,30 +516,37 @@ def environment():
         ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
     deps = {name: importlib.metadata.version(name) for name in
             ("fastapi", "uvicorn", "faiss-cpu", "qdrant-client", "numpy", "httpx")}
-    code = ("scripts/evaluation/benchmark_capacity.py", "scripts/service/run_api.py",
-            "src/financial_report_rag/service/api.py", "src/financial_report_rag/service/retriever_pool.py")
+    code = ("scripts/service/run_api.py", "src/financial_report_rag/service/api.py",
+            "src/financial_report_rag/service/retriever_pool.py", "src/financial_report_rag/retrieval/query_service.py",
+            "src/financial_report_rag/retrieval/routed_retriever.py", "src/financial_report_rag/service/job_runner.py",
+            "src/financial_report_rag/service/job_worker.py")
     return {"os": platform.platform(), "architecture": platform.machine(), "logical_cores": os.cpu_count(),
             "physical_memory_bytes": ram, "python": platform.python_version(), "dependencies": deps, "server_workers": 1,
             "numeric_library_threads": 1, "http_protocol": "HTTP/1.1 loopback keep-alive",
             "steady_state_rate_limit": 0, "connection_pool_max": 24,
             "benchmark_git_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
-            "executed_source_sha256": {file: sha256((ROOT / file).read_bytes()).hexdigest() for file in code}}
+            "instrumentation_sha256": sha256(Path(__file__).read_bytes()).hexdigest(),
+            "executed_source_sha256": {file: sha256((ROOT / file).read_bytes()).hexdigest()
+                                       for file in code if (ROOT / file).is_file()}}
 
 
 def attribution(results):
     rows = []
     for data in results:
+        if not data["read_only"]:
+            continue
         for mode in ("bm25", "hybrid"):
             single, _, _, saturated = (row for row in data["read_only"] if row["mode"] == mode)
             timings = saturated["instrumentation_ms"]
-            wait = timings["evidence_lock_wait"]["p95"]
-            hold = timings["evidence_lock_hold"]["p95"]
+            wait = timings.get("evidence_lock_wait", {}).get("p95", 0)
+            hold = timings.get("evidence_lock_hold", {}).get("p95", 0)
             scale = saturated["effective_rps"] / single["effective_rps"] if single["effective_rps"] else 0
             bm25 = timings.get("bm25_search", {}).get("sum", 0)
             vector = timings.get("vector_search", {}).get("sum", 0)
             queue_limited = wait > hold and scale < 2
             rows.append({"backend": data["backend"], "mode": mode, "throughput_scale_16_to_1": scale,
                          "lock_wait_p95_ms_at_16": wait, "lock_hold_p95_ms_at_16": hold,
+                         "lock_acquisitions_at_16": timings.get("evidence_lock_hold", {}).get("samples", 0),
                          "bm25_search_sum_ms_at_16": bm25, "vector_search_sum_ms_at_16": vector,
                          "first_observed_bottleneck": "single shared retriever evidence lock" if queue_limited else
                                                       "no shared-lock saturation conclusion at measured load",
@@ -499,23 +566,32 @@ def passed(result):
         and data["read_write"]["kb_write"]["next_read_sees_published_version"]
         and data["telemetry_rows"] == data["trace_count"]
         and data["benchmark_blocked_egress_attempts"] == 0 for data in result["backends"])
+    worker_ok = all(
+        not data["subprocess_writer"] or (
+            (worker := data["read_write"]["kb_write"]["worker_process"]) is not None
+            and worker["pid"] != data["server_pid"] == worker["parent_pid"]
+        ) for data in result["backends"])
     limiter = result["controlled_rate_limit_probe"]
-    return (backend_ok and write_ok and limiter["http_statuses"] == [200, 200, 429]
+    return (backend_ok and write_ok and worker_ok and limiter["http_statuses"] == [200, 200, 429]
             and bool(limiter["retry_after"]) and result["parent_blocked_egress_attempts"] == 0)
 
 
 def report_md(result):
     env = result["environment"]
     tail = "40 个样本的 p99 等于当档最大值。" if result["workload"]["operations_per_lane"] == 32 else ""
-    lines = ["# v3.1 本机容量与瓶颈基线", "",
+    lines = ["# 本机文档检索容量与瓶颈", "",
              f"{result['measured_at']} · {env['os']} · {env['logical_cores']} 逻辑核 · "
              f"{env['physical_memory_bytes'] / 2**30:.0f} GiB · Python {env['python']}", "",
              "单进程 FastAPI/Uvicorn，HTTP/1.1 回环长连接，每后端导入同一份真实年报 6,460 块及既有 1,024 维向量。"
-             "生成使用确定性证据摘录，Hybrid 查询与新增演练块使用确定性测试向量，精排关闭，出站仅允许回环。"
+             "容量进程禁用 SQL 快路，保留 v3.1 文档检索工作负载。生成使用确定性证据摘录，"
+             "Hybrid 查询与新增演练块使用确定性测试向量，精排关闭，出站仅允许回环。"
              "这些向量用于执行真实索引检索和入库路径。该测试衡量容量，Hybrid 相关性、外网延迟和付费模型质量需独立验证。", "",
-             f"各档 {result['workload']['operations_per_lane']} 个工作项。单公司查数、双公司对比、"
+             ("仅复跑 8 并发读写混合档。" if result["workload"]["mixed_only"] else
+              f"各档 {result['workload']['operations_per_lane']} 个工作项。")
+             + "单公司查数、双公司对比、"
              "两轮会话、越期守卫各占四分之一。吞吐分母含会话初始化，分子按实际成功 QA 请求计，延迟统计仅 QA。"
-             f"p99 使用最近秩并保留样本量。{tail}RSS 是该服务进程观测至当前档的累计峰值。"
+             f"p99 使用最近秩并保留样本量。{tail if not result['workload']['mixed_only'] else ''}"
+             "RSS 是服务进程至当前档的累计峰值，写入子进程单独列出峰值。"
              "混合读写时，多轮会话的追问显式沿用首问快照。", "",
              "| 后端 | 模式 | 并发 | QA 数 | 有效 req/s | 客户端 p50/p95/p99 ms | 准备/检索/回答 p95 ms | 错误 / 429 | RSS 峰值 MiB | 池命中 |",
              "|---|---|---:|---:|---:|---|---|---|---:|---:|"]
@@ -531,12 +607,16 @@ def report_md(result):
     lines.extend(("", "## 冷启动、写入与限流", ""))
     for backend in result["backends"]:
         cold, write = backend["cold_start"], backend["read_write"]["kb_write"]
+        publication = "观察到发布" if write["job"]["status"] == "published" else "后台作业观察耗时"
         lines.append(f"- {backend['backend']} · 首次 `/readyz` {cold['time_to_ready_ms']:.0f} ms，首次 Hybrid "
                      f"问答 {cold['first_hybrid_qa_ms']:.0f} ms，向量冷打开 {cold['vector_open_ms']['p95']:.0f} ms。"
-                     f"异步上传 HTTP {write['http_status']}，应答 {write['ack_latency_ms']:.0f} ms，观察到发布 "
+                     f"异步上传 HTTP {write['http_status']}，应答 {write['ack_latency_ms']:.0f} ms，{publication} "
                      f"{write['publish_observed_ms']:.0f} ms，写入窗口内成功的旧版读请求 "
                      f"{write['successful_prior_version_reads_during_write']} 条，发布后新请求看到新版本为 "
                      f"{write['next_read_sees_published_version']}。")
+        if worker := write["worker_process"]:
+            lines.append(f"- {backend['backend']} · 写入 PID {worker['pid']}，服务 PID {backend['server_pid']}，"
+                         f"单独峰值 {worker['peak_rss_mib']:.1f} MiB，出站阻断次数 {worker['blocked_network_attempts']}。")
     probe = result["controlled_rate_limit_probe"]
     lines.extend((f"- 独立限流探针 · 每分钟 2 次，依次得到 {probe['http_statuses']}，"
                   f"`Retry-After={probe['retry_after']}`。压测主阶段关限流以测容量。",
@@ -567,15 +647,26 @@ def optional_cloud_probe(output):
 
 
 def main():
+    global ROOT
     if len(sys.argv) > 1 and sys.argv[1] == "_serve":
-        serve(sys.argv[2:])
+        serve(sys.argv[3:], Path(sys.argv[2]))
+        return 0
+    if len(sys.argv) > 1 and sys.argv[1] == "_write":
+        run_offline_writer(Path(sys.argv[2]), sys.argv[3:])
         return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--index-dir", type=Path, required=True, help="独立已建成的真实 6,460 块混合索引")
     parser.add_argument("--output-dir", type=Path, required=True, help="新建的独立基线目录")
     parser.add_argument("--operations", type=int, default=32, help="每档工作项数，至少 16 且为 4 的倍数")
+    parser.add_argument("--mixed-only", action="store_true", help="仅复跑 8 并发 Hybrid 与异步入库混合档。")
+    parser.add_argument("--code-root", type=Path, help="可选的本地对照代码检出目录，使用同一测量工具。")
     parser.add_argument("--with-cloud-probe", action="store_true", help="另跑显式云端探针，不计入容量流量，至多 2 次")
     args = parser.parse_args()
+    if args.code_root is not None:
+        ROOT = args.code_root.resolve()
+        if not (ROOT / "scripts/service/run_api.py").is_file():
+            parser.error("--code-root 缺少正式 API 启动器")
+        sys.path[0] = str(ROOT / "src")
     index, output = args.index_dir.resolve(), args.output_dir.resolve()
     if args.operations < 16 or args.operations % 4:
         parser.error("--operations 须至少为 16 且为 4 的倍数")
@@ -588,12 +679,14 @@ def main():
               "args": [str(Path(__file__).resolve()), *sys.argv[1:]],
               "environment": environment(), "source_index_dir": str(index),
               "source_index_manifest_sha256": sha256((index / "index_manifest.json").read_bytes()).hexdigest(),
-              "cloud_requests": 0, "workload": {"operations_per_lane": args.operations, "concurrency": CONCURRENCIES,
-                  "modes": ["bm25", "hybrid"], "read_write_concurrency": 8,
+              "cloud_requests": 0, "workload": {"operations_per_lane": args.operations, "mixed_only": args.mixed_only,
+                  "concurrency": [] if args.mixed_only else CONCURRENCIES,
+                  "modes": ["hybrid"] if args.mixed_only else ["bm25", "hybrid"], "read_write_concurrency": 8,
                   "generation": "deterministic_evidence_excerpt", "hybrid_query_embedding": "deterministic_surrogate",
-                  "new_document_embedding": "deterministic_surrogate", "rerank": "off",
+                  "new_document_embedding": "deterministic_surrogate", "rerank": "off", "structured_fact_shortcut": False,
                   "questions": [FACT, COMPARE, SESSION_FIRST, FOLLOWUP, OUTSIDE]},
-              "backends": [benchmark_backend(output, index, backend, args.operations) for backend in ("qdrant", "faiss")]}
+              "backends": [benchmark_backend(output, index, backend, args.operations, mixed_only=args.mixed_only)
+                           for backend in ("qdrant", "faiss")]}
     result["controlled_rate_limit_probe"] = limiter_probe(output / "faiss")
     result["parent_blocked_egress_attempts"] = len(blocked)
     result["attribution"] = attribution(result["backends"])

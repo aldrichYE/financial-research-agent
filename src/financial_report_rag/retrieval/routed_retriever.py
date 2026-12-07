@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import json
 import os
@@ -11,6 +11,7 @@ import time
 from dataclasses import asdict, dataclass, field, replace
 from itertools import zip_longest
 from pathlib import Path
+from threading import Lock
 from typing import Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -337,6 +338,11 @@ class RoutedRetriever:
         self.documents = registered_documents(self.metadata)
         self.embedder = None
         self.vector_store = None
+        self._vector_lock = Lock()
+        self._embedder_lock = Lock()
+        self._local_encode_lock = Lock()
+        self._local_rerank_lock = Lock()
+        self._validated_vector_dimension = None
         self.bm25_store = BM25Store.load(self.bm25_path)
         self.parent_store = ParentDocumentStore(self.metadata, structured=self._is_cloud_index() or bool(self.kb_version_id))
         self._reranker: CrossEncoderReranker | None = None
@@ -656,11 +662,17 @@ class RoutedRetriever:
             if dimension is not None:
                 self._open_vector_store(dimension)
             if self.embedder is None:
-                self.embedder = self._load_embedder()
-            query_vector = self.embedder.encode_queries([query])
+                with self._embedder_lock:
+                    if self.embedder is None:
+                        self.embedder = self._load_embedder()
+            embedder = self.embedder
+            local_model = isinstance(embedder, FlagEmbeddingModel) and embedder.model is not None
+            with self._local_encode_lock if local_model else nullcontext():
+                query_vector = embedder.encode_queries([query])
             if dimension is not None and query_vector.shape != (1, dimension):
                 raise CloudEmbeddingError("查询向量维度与索引登记不一致")
-            self._open_vector_store(dimension)
+            if dimension is None:  # Legacy undeclared dimensions open after their encoder.
+                self._open_vector_store(None)
             return self.vector_store.search(query_vector, top_k, filters)
         except VectorStoreUnavailableError:
             raise
@@ -669,16 +681,32 @@ class RoutedRetriever:
 
     def _open_vector_store(self, dimension):
         if self.vector_store is None:
-            self.vector_store = open_vector_store(self.index_dir, self.manifest, chunks=self.metadata,
-                                                  index_type=self.config.index_type)
-        if dimension is not None and (self.vector_store.dimension != dimension
-                                      or self.vector_store.count() != len(self.metadata)):
+            with self._vector_lock:
+                if self.vector_store is None:
+                    store = open_vector_store(self.index_dir, self.manifest, chunks=self.metadata,
+                                              index_type=self.config.index_type)
+                    try:
+                        self._validate_vector_store(store, dimension)
+                    except BaseException:
+                        store.close()
+                        raise
+                    immutable_local = (self.manifest.get("vector_store") or {}).get("storage_mode") != "remote"
+                    if immutable_local:
+                        self._validated_vector_dimension = dimension
+                    self.vector_store = store
+                    return
+        if dimension is not None and dimension != self._validated_vector_dimension:
+            self._validate_vector_store(self.vector_store, dimension)
+
+    def _validate_vector_store(self, store, dimension):
+        if dimension is not None and (store.dimension != dimension or store.count() != len(self.metadata)):
             raise CloudEmbeddingError(f"{self.vector_backend.upper()} 维度或行数与索引登记不一致")
 
     def close(self):
         if self.vector_store is not None:
             self.vector_store.close()
             self.vector_store = None
+            self._validated_vector_dimension = None
 
     def _embedding_backend_label(self) -> str:
         try:
@@ -728,11 +756,8 @@ class RoutedRetriever:
         """仅对 compare 问题执行二阶段 rerank。"""
         if normalize_question_type(question_type) != "compare":
             return []
-        return self.reranker.rerank(
-            query,
-            hybrid_results,
-            top_k=self.route_config.compare_top_k,
-        )
+        with self._local_rerank_lock:
+            return self.reranker.rerank(query, hybrid_results, top_k=self.route_config.compare_top_k)
 
     def expand_compare_candidates(
         self,

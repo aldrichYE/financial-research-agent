@@ -278,7 +278,7 @@ def _projection(result, execution, request_id, rewrite, session_id):
 
 
 def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=None, trace_dir=None, api_token=None,
-               rate_limit_per_minute=120, pool=None, job_runner=None, client_factory=None,
+               rate_limit_per_minute=120, pool=None, job_runner=None, client_factory=None, execution_mode=None,
                max_upload_bytes=50 * 1024 * 1024, ops_db=None, ops_thresholds=None,
                ops_eval_paths=None, rate_card=None):
     """Compose the services using an explicit index or the normal local index discovery."""
@@ -297,7 +297,8 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
     meter = ThreadPoolExecutor(max_workers=1, thread_name_prefix="financial-telemetry")
     retrievers = pool if pool is not None else RetrieverPool()
     kb = KnowledgeBase(index_dir)
-    jobs = job_runner if job_runner is not None else JobRunner(kb, max_upload_bytes=max_upload_bytes)
+    jobs = job_runner if job_runner is not None else JobRunner(
+        kb, execution_mode=execution_mode, max_upload_bytes=max_upload_bytes)
     token = api_token if api_token is not None else os.getenv("FINANCIAL_RAG_API_TOKEN", "")
     allowed = ("Bearer " + token).encode() if token else None
     limiter = SlidingWindow(rate_limit_per_minute)

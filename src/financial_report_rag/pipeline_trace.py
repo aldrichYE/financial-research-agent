@@ -258,6 +258,7 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
               ms=observed.get("prepare_ms"), inputs={"query": query},
               output={"query": query.strip() if fact_layer is not None else normalized,
                       "index_identity": identity, "coverage": coverage, **pin, **session, **governance, **memory,
+                      **({"exact_cache": fact_layer["exact_cache"]} if fact_layer and "exact_cache" in fact_layer else {}),
                       "embedding": {"model": identity.get("model"), "dimension": identity.get("dimension"),
                                     "text_version": identity.get("text_version")}}),
         _node("rewrite", "executed" if expanded is not None else "skipped", "rewrite.structured_financial.v2" if plan else "rewrite.bm25_synonym.v1",
