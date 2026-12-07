@@ -10,7 +10,6 @@ import sqlite3
 from uuid import uuid4
 
 from ..evaluation.feedback_loop import _clean_feedback
-from ..pipeline_trace import _safe_snapshot
 
 
 AUDIT_TABLE_SQL = """
@@ -42,7 +41,7 @@ def _now() -> str:
 def _serialize_snapshot(value) -> str | None:
     if value is None:
         return None
-    cleaned = _clean_feedback(_safe_snapshot(value))
+    cleaned = _clean_feedback(value)
     return json.dumps(cleaned, ensure_ascii=False, allow_nan=False, sort_keys=True)
 
 
@@ -65,7 +64,10 @@ class AuditWriter:
 
     @staticmethod
     def ensure_table(connection: sqlite3.Connection) -> None:
-        connection.executescript(AUDIT_TABLE_SQL)
+        # executescript commits an existing transaction before running the DDL.
+        for statement in AUDIT_TABLE_SQL.split(";"):
+            if statement.strip():
+                connection.execute(statement)
 
     @contextmanager
     def _db(self):
@@ -89,11 +91,13 @@ class AuditWriter:
         before=None,
         after=None,
         detail: str = "",
+        ensure_schema: bool = True,
     ) -> dict:
         """Insert one audit row inside the caller's open SQLite transaction (Unit of Work)."""
         if category not in {"security", "mutation"}:
             raise ValueError("无效的审计类别")
-        cls.ensure_table(connection)
+        if ensure_schema:
+            cls.ensure_table(connection)
         row = {
             "event_id": uuid4().hex,
             "created_at": _now(),
@@ -146,6 +150,7 @@ class AuditWriter:
                 method=method,
                 path=path,
                 detail=detail,
+                ensure_schema=False,
             )
 
     def record_mutation(
@@ -177,6 +182,7 @@ class AuditWriter:
                 before=before,
                 after=after,
                 detail=detail,
+                ensure_schema=False,
             )
 
     def list_events(

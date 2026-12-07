@@ -8,6 +8,7 @@ import os
 
 import httpx
 
+from ..request_context import check_request_connected, request_id_headers
 
 DEFAULT_MAX_TOKENS = 2400
 
@@ -101,8 +102,8 @@ class OpenAIChatClient:
             options["response_format"] = response_format
         if extra_body is not None:
             options["extra_body"] = extra_body
-        if request_id:
-            options["extra_headers"] = {"X-Request-ID": str(request_id)}
+        if headers := request_id_headers(request_id):
+            options["extra_headers"] = headers
         return options
 
     def generate(self, messages: list[dict[str, str]], *, request_id: str | None = None) -> str:
@@ -120,6 +121,7 @@ class OpenAIChatClient:
         request_id: str | None = None,
     ):
         """Expose the provider receipt for callers that need structured output or usage."""
+        check_request_connected()
         options = self._request_options(
             response_format=response_format,
             extra_body=extra_body,

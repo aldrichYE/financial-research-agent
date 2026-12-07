@@ -22,6 +22,8 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 import numpy as np
 
+from ..request_context import check_request_connected, request_id_headers, wait_before_retry
+
 
 CLOUD_BACKEND = "openai-compatible"
 CLOUD_MODEL = "text-embedding-v4"
@@ -263,7 +265,8 @@ class FlagEmbeddingModel:
     def _cloud_request(self, payload):
         request = Request(self.config.endpoint + "/embeddings",
                           data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                          headers={"Content-Type": "application/json", "Authorization": f"Bearer {self._api_key}"})
+                          headers={"Content-Type": "application/json", "Authorization": f"Bearer {self._api_key}",
+                                   **request_id_headers()})
         with build_opener(_NoEmbeddingRedirect()).open(request, timeout=self.config.timeout) as response:
             return json.load(response)
 
@@ -283,6 +286,7 @@ class FlagEmbeddingModel:
             started = time.perf_counter()
             try:
                 for attempt in range(config.max_retries + 1):
+                    check_request_connected()
                     receipt["attempts"] = attempt + 1
                     delay = config.retry_backoff_seconds * 2 ** attempt
                     try:
@@ -310,7 +314,7 @@ class FlagEmbeddingModel:
                         break
                     if not retry or attempt == config.max_retries:
                         raise error from None
-                    time.sleep(delay)
+                    wait_before_retry(delay, time.sleep)
             finally:
                 receipt["elapsed_seconds"] = time.perf_counter() - started
         return np.concatenate(batches)

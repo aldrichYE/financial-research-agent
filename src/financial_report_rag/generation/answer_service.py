@@ -9,6 +9,7 @@ import sqlite3
 import time
 
 from financial_report_rag.pipeline_trace import build_pipeline_trace
+from financial_report_rag.request_context import RequestDisconnected, check_request_connected
 from financial_report_rag.retrieval.evidence import assess_query_coverage
 from financial_report_rag.retrieval.query_service import run_evidence_query
 from financial_report_rag.retrieval.routed_retriever import EmbeddingUnavailableError, retrieval_error_detail
@@ -401,6 +402,7 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
         result["answer"] = "当前为 dry-run，仅展示检索证据与提示词。"
         return result
 
+    check_request_connected()
     try:
         client = client_factory()
         options = {"response_format": {"type": "json_object"}}
@@ -412,6 +414,8 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
         started = time.perf_counter()
         result["generation_requests"] = 1
         response = client.generate_response(result["messages"], **options)
+    except RequestDisconnected:
+        raise
     except MissingAPIKeyError as exc:
         return _error(result, "generation", "未配置 API Key，请设置对应环境变量（如 DEEPSEEK_API_KEY）或通过参数传入。", exc)
     except Exception as exc:
@@ -419,6 +423,7 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
     finally:
         if result["generation_requests"]:
             result["generation_seconds"] = time.perf_counter() - started
+    check_request_connected()
     try:
         usage = getattr(response, "usage", None)
         if usage is not None:
@@ -464,6 +469,7 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
     from ..retrieval.routed_retriever import RoutedRetriever, RoutedRetrieverConfig
     from ..service.context_mode import display_amounts, resolve_context
 
+    check_request_connected()
     validate_agent_options(agent_mode, max_agent_steps)
     index_identity = index_identity or {}
     if index_dir is not None:
@@ -509,6 +515,7 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
                                     rollout_bucket=rollout_bucket, request_id=request_id)
 
     def finish(result, execution, answer_ms=None):
+        check_request_connected()
         with_display(result)
         trace = snapshot(query, result, execution, observation, answer_ms)
         result.update(run_id=trace["run_id"], pipeline_trace=trace)
@@ -518,7 +525,7 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
         def search(followup, coverage, observed):
             return run_evidence_query(retriever, followup, question_type, index_identity=index_identity,
                                       question_id=question_id, context_config=context_config, observation=observed,
-                                      _fixed_coverage=coverage)
+                                      request_id=request_id, _fixed_coverage=coverage)
 
         def answer(merged):
             return with_display(answer_from_evidence(query, question_type, merged, client_factory=client_factory,
@@ -585,10 +592,13 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
                 execution = run_evidence_query(retriever, target["query"], "fact", index_identity=index_identity,
                                                question_id=question_id, context_config=context_config,
                                                observation=observation, as_of_date=cutoff,
-                                               version_registry=version_registry, _fixed_coverage=coverage)
+                                               version_registry=version_registry, request_id=request_id,
+                                               _fixed_coverage=coverage)
                 narrative = answer_from_evidence(target["query"], "fact", execution, client_factory=client_factory,
                                                  dry_run=dry_run, answer_engine="grounded", request_id=request_id)
                 unavailable = bool(narrative.get("error"))
+            except RequestDisconnected:
+                raise
             except (Exception, SystemExit):
                 # Retrieval and prose generation are optional once the audited numbers are available.
                 unavailable = True
@@ -610,7 +620,9 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
         classify_ms = (time.perf_counter() - classify_started) * 1000
         execution = run_evidence_query(retriever, query, question_type, index_identity=index_identity,
                                        question_id=question_id, context_config=context_config, observation=observation,
-                                       as_of_date=as_of_date, version_registry=version_registry)
+                                       as_of_date=as_of_date, version_registry=version_registry, request_id=request_id)
+    except RequestDisconnected:
+        raise
     except (Exception, SystemExit) as exc:
         result = _error(_base_result(query, question_type, index_identity), "retrieval",
                         "所选索引检索或证据回读失败。", exc)
