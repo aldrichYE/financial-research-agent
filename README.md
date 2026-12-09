@@ -172,6 +172,43 @@ curl -fsS "http://127.0.0.1:8000/v1/kb/jobs/$JOB_ID"
 - 默认监听回环。本机配置 `FINANCIAL_RAG_API_TOKEN` 后，所有 `/v1/*` 请求携带 `Authorization: Bearer <token>`。绑定非回环地址必须设置 Token；携带 Token 的远端 UI 请求使用 HTTPS。`--rate-limit-per-minute` 配置滑动窗口，超限返回 429 和 `Retry-After`。
 - API 串行调度受管 KB 写入。默认每个作业在独立 Python 子进程构建快照，退出时回收构建内存，服务优雅停机时等待队列收尾。嵌入应用可用 `create_app(execution_mode="thread")` 在同进程执行测试替身。会话使用 SQLite，持有同一服务 Token 的客户端共享会话与管理权限。
 
+## 只读 MCP Server
+
+使用项目已有的 Python 环境启动。索引目录或受管 KB 根目录在进程启动时固定，也可沿用 `FINANCIAL_RAG_INDEX_DIR` 和项目默认索引发现规则。受管 KB 的查询在单次调用内固定快照。支持 MCP `2025-03-26` 与 `2024-11-05` 的 [stdio 传输](https://modelcontextprotocol.io/specification/2025-03-26/basic/transports#stdio)。
+
+```bash
+python scripts/service/run_mcp.py --index-dir /absolute/path/to/index-or-kb --offline-only --self-check
+python scripts/service/run_mcp.py --index-dir /absolute/path/to/index-or-kb --offline-only
+```
+
+`--self-check` 校验所选索引并打印一行 JSON 就绪信息，然后退出。`--offline-only` 将问答强制设为 `dry_run` 并使用本地 BM25，可查询原文和执行确定性计算。默认检索模式为 `bm25`，默认图谱模式为 `off`，可通过 `--retrieval-mode` 和 `--graph-mode` 在启动时设置。开启生成时，进程从环境读取 `DEEPSEEK_API_KEY` 和可选的 `DEEPSEEK_MODEL`。
+
+| 工具 | 用途 |
+| --- | --- |
+| `list_kb_coverage` | 查看索引身份、公司、报告期、图谱、事实层与版本。资源 `financial-rag://kb/coverage` 提供相同的默认视图。 |
+| `get_report_evidence` | 用离线 BM25 获取经范围检查的原文、来源文件名和物理页。 |
+| `lookup_audited_facts` | 从受管快照读取已审计事实并执行 Decimal 计算。 |
+| `query_financial_report` | 使用正式问答链路，返回核验后的事实、计算、引用和流水线摘要。 |
+| `diff_report_versions` | 同时指定 `from_version` 与 `to_version` 比较两个快照，或用 `kb_version` 扫描快照中的重述。 |
+
+MCP 客户端的 stdio 配置示例。将路径换成本机 Python 环境、脚本以及索引或 KB 的绝对路径。
+
+```json
+{
+  "mcpServers": {
+    "financial-report-rag": {
+      "command": "/absolute/path/to/financial_research_assistant/.venv/bin/python",
+      "args": [
+        "/absolute/path/to/financial_research_assistant/scripts/service/run_mcp.py",
+        "--index-dir",
+        "/absolute/path/to/index-or-kb",
+        "--offline-only"
+      ]
+    }
+  }
+}
+```
+
 ## v4.1 上下文模式与研究白板
 
 在 Streamlit 侧栏选择「上下文模式」，在问答区展开「记忆与研究白板」管理偏好、会话约束与已核验发现。
