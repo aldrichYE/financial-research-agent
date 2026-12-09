@@ -153,7 +153,8 @@ def _finding_turns(findings, directory):
 
 
 def _history_turns(history, pin, cutoff):
-    for turn in list(history)[-3:]:
+    recent = list(history)[-3:]
+    for index, turn in enumerate(recent):
         original = turn.get("original_query")
         if turn.get("kb_version_id") != pin or turn.get("as_of_date") != cutoff or not isinstance(original, str):
             continue
@@ -161,7 +162,8 @@ def _history_turns(history, pin, cutoff):
             original, _ = _cutoff(original, cutoff)
         except ValueError:
             continue
-        yield {"turn_id": turn.get("turn_id"), "original_query": original, "status": turn.get("status")}
+        yield {"turn_id": turn.get("turn_id"), "original_query": original, "status": turn.get("status"),
+               "clarification": turn.get("clarification") if index == len(recent) - 1 else None}
 
 
 def _beyond_inventory(query, rows):
@@ -252,14 +254,19 @@ def resolve_context(query, mode, *, memory=None, identity=None, as_of_date=None,
     rewrite = contextualize_query(original if shortcut else body, (), documents=rows)
     if shortcut is None:
         directory = _directory(rows)
-        query_for_rewrite, display = _apply_slots(body, memory, rows, directory, choose, receipt, active)
+        history = list(_history_turns(memory.get("history", ()), pin, cutoff)) if active else []
+        completed = contextualize_query(body, history[-1:], documents=rows) if (
+            history and history[-1].get("clarification")) else None
+        follow_up = completed and completed.get("clarification_completed")
+        query_for_rewrite, display = _apply_slots(completed["standalone_query"] if follow_up else body,
+                                                 memory, rows, directory, choose, receipt, active)
         if query_for_rewrite is None:
             message = "当前快照中没有可唯一识别的关注公司，请指定库内公司。"
             shortcut = {"code": "memory_watchlist_unresolved", "status": "not_found", "answer": message,
                         "missing": [message], "references": []}
         else:
-            history = _history_turns(memory.get("history", ()), pin, cutoff) if active else ()
-            rewrite = contextualize_query(query_for_rewrite, history, documents=rows)
+            rewrite = ({**completed, "standalone_query": query_for_rewrite} if follow_up else
+                       contextualize_query(query_for_rewrite, history, documents=rows))
             if not rewrite["rewritten"] and (_POINTER.search(body) or _FOLLOWUP.search(body)) and valid:
                 turns = _finding_turns((item for item in valid if not item.get("profile_derived")), directory)
                 rewrite = contextualize_query(query_for_rewrite, turns, documents=rows)

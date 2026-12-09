@@ -15,10 +15,20 @@ from .deterministic_vectors import DeterministicVectors
 from .embeddings import FlagEmbeddingModel, capture_embedding_requests
 from .index_identity import read_index_identity, snapshot_trace_fields
 from .evidence import assess_query_coverage, configure_context_for_index
+from .query_rewrite import analyze_broad_query, bind_broad_coverage
 from .routed_retriever import RoutedRetrievalOutput, RoutedRetriever, normalize_question_type
 
 
 _ADAPTER_LOCK_INITIALIZATION = threading.Lock()
+
+
+def assess_retriever_coverage(retriever, query, *, as_of_date=None, version_registry=None):
+    if isinstance(retriever, RoutedRetriever):
+        return retriever.assess_coverage(query, as_of_date=as_of_date, version_registry=version_registry)
+    return assess_query_coverage(query, getattr(retriever, "metadata", []),
+                                 inventory=getattr(retriever, "documents", None),
+                                 as_of_date=as_of_date, version_registry=version_registry,
+                                 version_metadata=getattr(retriever, "version_metadata", None))
 
 
 def run_evidence_query(retriever, query: str, question_type: str = "fact", *, index_identity: dict | None = None, retrieve=None,
@@ -56,13 +66,9 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
     prepare_started = time.perf_counter()
     if _fixed_coverage is not None:
         coverage = _fixed_coverage
-    elif isinstance(retriever, RoutedRetriever):
-        coverage = retriever.assess_coverage(query, as_of_date=as_of_date, version_registry=version_registry)
     else:
-        coverage = assess_query_coverage(query, getattr(retriever, "metadata", []),
-                                         inventory=getattr(retriever, "documents", None),
-                                         as_of_date=as_of_date, version_registry=version_registry,
-                                         version_metadata=getattr(retriever, "version_metadata", None))
+        coverage = assess_retriever_coverage(retriever, query, as_of_date=as_of_date, version_registry=version_registry)
+        coverage = bind_broad_coverage(coverage, analyze_broad_query(query, coverage, question_type=question_type))
     if observation is None:
         observation = {}
     observation.update(query=query, mode_requested=mode, graph_mode_requested=graph_mode, coverage=coverage,
@@ -100,8 +106,9 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
                 observation["retrieval_ms"] = (time.perf_counter() - retrieval_started) * 1000
                 observation["embedding_usage"] = _embedding_usage(retriever, requests())
         native = index_identity.get("fact_chunk_count", 0) > 0
+        default_contexts = max(8, 2 * len(company_slots)) if coverage.get("broad_query") else 8
         config = configure_context_for_index(retriever.index_dir, context_config or ContextFormatConfig(
-            max_contexts=8, max_chars_per_context=0 if native else 1800,
+            max_contexts=default_contexts, max_chars_per_context=0 if native else 1800,
             max_total_chars=0 if native else 9000, token_budget=4096 if native else None))
     check_request_connected()
     retrieval_trace = getattr(routed, "trace", {})

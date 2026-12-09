@@ -196,6 +196,8 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
     additions = (expanded[len(sanitized):].split()
                  if isinstance(sanitized, str) and isinstance(expanded, str) and expanded.startswith(sanitized) else [])
     plan = raw.get("rewrite_plan")
+    broad_query = observed.get("broad_query") or raw.get("broad_query")
+    clarification = result.get("clarification")
     fact_layer = result.get("fact_layer")
     document_query = (fact_layer or {}).get("dual_engine", {}).get("query")
     eligible = [{"chunk": c["chunk"], "rank": c["rank"], "score": c["score"],
@@ -230,6 +232,8 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
               bool(actual_type == "fact" and result.get("answer_engine") == "legacy" and result.get("messages"))}
     if memory:
         answer.update({key: result[key] for key in ("recap", "display_amounts") if key in result})
+    if clarification:
+        answer["clarification"] = clarification
     stage8_prediction = {**answer, **exposed, "question_id": question_id, "retrieval_mode_requested": requested,
                          "retrieval_calls": observed.get("retrieval_calls", 0), "embedding_usage": usage}
     parent_ids = _ids(parents)
@@ -274,6 +278,7 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
               ms=classify_ms, inputs={"question_type_requested": requested_type},
               output={"question_type_requested": requested_type, "question_type_actual": actual_type,
                       "classification_reason": ("explicit" if requested_type != "auto" else
+                                                "auto_broad_overview" if broad_query else
                                                 "auto_multi_company" if actual_type == "compare" else
                                                 "auto_default_fact" if actual_type == "fact" else None),
                       "query_statement_scope": coverage["query_statement_scope"]}),
@@ -332,6 +337,7 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
                            "created_at": datetime.now(timezone.utc).isoformat(), "question_id": question_id,
                            "metadata": {**pin, **session, **({"request_id": request_id} if request_id else {})},
                            **pin, "stages": stages,
+                           **({"broad_query": broad_query} if broad_query else {}),
                            **({"fact_layer": fact_layer} if fact_layer is not None else {})})
 
 

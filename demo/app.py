@@ -154,6 +154,8 @@ def apply_page_style() -> None:
 def sample_questions() -> dict[str, tuple[str, str]]:
     """提供可以一键填入的演示问题。"""
     return {
+        "宽泛总览": ("auto", "分析一下比亚迪2024年的整体经营和财务表现"),
+        "模糊反问": ("auto", "帮我查一下营收"),
         "单项事实": ("auto", "比亚迪2023年营收有多少？请按年报数字报到元。"),
         "确定性计算": ("auto", "长安汽车2024年研发人员数量比2023年增加多少人？同比增长率是多少？"),
         "跨公司对比": ("auto", "比亚迪和上汽集团2025年末总资产分别是多少元？请按合并口径对比。"),
@@ -361,6 +363,45 @@ def render_agent_loop(trace):
         st.json(loop["totals"], expanded=False)
 
 
+def _fill_question(question, question_type="auto"):
+    st.session_state["query"] = question
+    st.session_state["question_type"] = question_type
+
+
+def render_query_guidance(result):
+    clarification = result.get("clarification") or {}
+    broad = result.get("broad_query")
+    if clarification.get("needed"):
+        st.info("问题缺少关键细节，请补充后再查")
+        st.markdown(clarification["prompt"])
+        suggestions = clarification["suggested_queries"]
+    elif broad:
+        labels = {
+            "broad_profitability": "业绩与盈利", "broad_cashflow_balance": "现金流与资产负债",
+            "broad_business_mda": "主营业务与研发", "broad_risk_outlook": "风险与展望",
+        }
+        dimensions = dict.fromkeys(labels[sub["purpose"]] for sub in broad["expanded_subqueries"])
+        with st.expander("总览检索范围"):
+            if dimensions:
+                st.write("检索维度：" + "、".join(dimensions))
+            for company, periods in broad["report_periods"].items():
+                st.write(f"{company} · {'、'.join(periods)}")
+            for note in [*broad["assumed_defaults"], broad["coverage_note"]]:
+                if note:
+                    st.caption(note)
+        suggestions = result.get("follow_up_suggestions", [])
+    else:
+        suggestions = []
+        for note in result.get("assumed_defaults", []):
+            st.caption(note)
+    if suggestions:
+        st.caption("点击填入问题，再开始问答")
+        for index, query in enumerate(suggestions):
+            st.button(query, key=f"query-suggestion-{result['run_id']}-{index}",
+                      on_click=_fill_question, args=(query,))
+    return bool(clarification.get("needed"))
+
+
 def render_result(result: dict) -> None:
     """渲染一次问答结果。"""
     render_proposal_receipt(result)
@@ -370,6 +411,8 @@ def render_result(result: dict) -> None:
         st.caption(f"灰度分流 · {result['rollout_bucket']}")
     render_pipeline_trace(result.get("pipeline_trace"))
     render_agent_loop(result.get("pipeline_trace"))
+    if render_query_guidance(result):
+        return
     if result.get("recap") is not None:
         render_recap(result["recap"])
         return
@@ -1201,11 +1244,12 @@ def render_api_result(result, api):
         st.caption(f"钉死版本：{result['kb_version_id']} · 向量后端：{result['vector_backend']}")
     if result.get("rollout_bucket") in {"stable", "canary", "pinned"}:
         st.caption(f"灰度分流 · {result['rollout_bucket']}")
+    clarification = render_query_guidance(result)
     if result.get("error"):
         st.error(result["error"]["message"])
     elif result.get("recap") is not None:
         render_recap(result["recap"])
-    else:
+    elif not clarification:
         st.markdown(result["answer"])
         if result.get("fact_layer") is not None:
             render_financial_sources(result["fact_layer"])
@@ -1531,21 +1575,21 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
     st.subheader("示例问题")
     cols = st.columns(len(samples))
     for col, (label, (sample_type, sample_query)) in zip(cols, samples.items()):
-        if col.button(label, width="stretch"):
-            st.session_state["question_type"] = sample_type
-            st.session_state["query"] = sample_query
+        col.button(label, width="stretch", on_click=_fill_question, args=(sample_query, sample_type))
 
     st.subheader("输入问题")
     question_types = ["auto", "fact", "compare", "summary"]
+    st.session_state.setdefault("question_type", "auto")
+    st.session_state.setdefault("query", samples["单项事实"][1])
     question_type = st.radio(
         "问题类型",
         options=question_types,
         horizontal=True,
-        index=question_types.index(st.session_state.get("question_type", "auto")),
+        key="question_type",
     )
     query = st.text_area(
         "问题",
-        value=st.session_state.get("query", samples["单项事实"][1]),
+        key="query",
         height=90,
     )
     run = st.button("开始问答", key="run_answer", type="primary", width="stretch",

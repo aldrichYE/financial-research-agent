@@ -8,17 +8,18 @@ import re
 import sqlite3
 import time
 
+from financial_report_rag.data.company_identity import CompanyDirectory
 from financial_report_rag.pipeline_trace import _safe_snapshot, build_pipeline_trace
 from financial_report_rag.request_context import RequestDisconnected, check_request_connected
-from financial_report_rag.retrieval.evidence import assess_query_coverage
-from financial_report_rag.retrieval.query_service import run_evidence_query
+from financial_report_rag.retrieval.query_service import assess_retriever_coverage, run_evidence_query
 from financial_report_rag.retrieval.routed_retriever import (
     EmbeddingUnavailableError, GraphUnavailableError, graph_receipt, retrieval_error_detail,
 )
 from financial_report_rag.retrieval.snapshot_leases import lease_managed_answer
 from .calculator import calculate, parse_decimal
-from .citation_verifier import CitationVerifier, literal_text_is_present, reference_number
-from .fact_answer import FACT_PROTOCOL, NUMBER, compact, company_key, metric_text, metric_years, ref_number, validate_facts
+from .citation_verifier import CitationVerifier, _anchored_numbers, literal_text_is_present, reference_number
+from .fact_answer import (FACT_PROTOCOL, NUMBER, UNIT, canonical_unit, compact, company_key, metric_text,
+                          metric_years, ref_number, validate_facts)
 from .context_formatter import render_context_text
 from .llm_client import MissingAPIKeyError
 from .prompt_builder import (SYSTEM_PROMPT, build_answer_messages, build_grounded_answer_messages,
@@ -247,6 +248,123 @@ def _plain_markdown(text):
 
 
 _NON_UNIT_LABELS = {"原文短语", "短语", "文本", "无", "不适用"}
+_FACT_SCOPES = {"合并": "consolidated", "母公司": "parent"}
+_STATEMENT_HEADING = re.compile(
+    r"(?m)^[ \t#]*(?:[(（]?[一二三四五六七八九十0-9]+[)）、.．][ \t]*)?(合并|母公司)[ \t]*"
+    r"(?:资产负债表|利润表|现金流量表|(?:所有者|股东)权益变动表)(?:[（(]续[）)])?[ \t:：]*$")
+_ANNUAL_FACT_PERIOD = re.compile(r"((?:19|20)[0-9]{2})(?:年(?:度)?)?")
+_FACT_UNIT = rf"(?:{UNIT.pattern}|(?:万|亿)?(?:辆|股|人|名|户|台|套|件|千瓦时))(?:/[股人辆件])?"
+_DECLARED_FACT_UNIT = re.compile(rf"单位(?:均)?(?:为:?|:)\(?({_FACT_UNIT})")
+_INLINE_FACT_UNIT = re.compile(rf"(?<=[0-9(|])({_FACT_UNIT})(?=$|[)|、,。;:!?])")
+_CAPTION_PREFIX = re.compile(r"^(?:(?:其中|减|加):|[(]?[一二三四五六七八九十0-9]+[)）、.])+")
+_TABLE_HEADER_CAPTIONS = {"项目", "科目", "指标", "财务指标", "项目名称", "会计科目"}
+
+
+def _supports_fact_period(period, source, documents):
+    period = compact(period)
+    registered = [pair for doc in documents for pair in doc.get("periods", [])]
+    if annual := _ANNUAL_FACT_PERIOD.fullmatch(period):
+        year = annual[1]
+        return (any(first.startswith(year + "-") and last.startswith(year + "-") for first, last in registered)
+                or any(re.search(rf"(?<![0-9]){year}(?:年|[-./][0-9])", compact(line))
+                       or (_table_cells(line)[:1] and _table_cells(line)[0] in _TABLE_HEADER_CAPTIONS
+                           and year in _table_cells(line)[1:]) for line in source.splitlines()))
+    return (literal_text_is_present(period, compact(source))
+            or any(period in {last, f"{first}至{last}"} or last.endswith("-12-31") and period == f"{last[:4]}年末"
+                   for first, last in registered))
+
+
+def _table_cells(line):
+    line = compact(line)
+    return line[1:-1].split("|") if line.startswith("|") and line.endswith("|") else []
+
+
+def _fact_units(quoted_lines, preceding, rows, value):
+    inline = compact(quoted_lines)
+    units = _INLINE_FACT_UNIT.findall(inline) + _DECLARED_FACT_UNIT.findall(inline)
+    if units:
+        return units
+
+    try:
+        amount = parse_decimal(value)
+    except ValueError:
+        amount = None
+    for line in reversed(preceding.splitlines()):
+        if _STATEMENT_HEADING.fullmatch(line):
+            break
+        if units := _DECLARED_FACT_UNIT.findall(compact(line)):
+            return units
+        cells = _table_cells(line)
+        if amount is None or not cells or cells[0] not in _TABLE_HEADER_CAPTIONS:
+            continue
+        # A percent in the growth column's heading does not describe the
+        # monetary values in the adjacent year columns.
+        units = [unit for row in rows if len(row) == len(cells)
+                 for heading, cell in zip(cells[1:], row[1:], strict=True)
+                 if any(number == amount for number in _anchored_numbers(cell, cell))
+                 for unit in _INLINE_FACT_UNIT.findall(heading)]
+        if units:
+            return units
+    return []
+
+
+def _verify_broad_fact(fact, context, chunk, documents, directory):
+    company = fact["company"]
+    owners = {owner for doc in documents for owner in doc.get("companies", [])}
+    if company and owners and not any(directory.same_company(company, owner) for owner in owners):
+        raise ValueError("所报公司与引用文档登记的公司不一致")
+
+    quote, source = fact["quote"], context.text
+    if fact["period"] and not _supports_fact_period(fact["period"], source, documents):
+        raise ValueError("引用资料缺少所报期间的依据")
+
+    # Include the rest of the quoted line so a numeric-only quote can bind to
+    # its row caption and a unit printed in that row.
+    before, _, after = source.partition(quote)
+    preceding, _, line_start = before.rpartition("\n")
+    quoted_lines = line_start + quote + after.partition("\n")[0]
+    headings = list(_STATEMENT_HEADING.finditer(preceding + "\n" + quoted_lines))
+    if scope := _FACT_SCOPES.get(fact["scope"]):
+        metadata_scope = context.effective_statement_scope or chunk.get("effective_statement_scope")
+        if metadata_scope not in _FACT_SCOPES.values():
+            metadata_scope = chunk.get("statement_scope")
+        named_heading = _STATEMENT_HEADING.fullmatch(context.statement_name or "")
+        heading = headings[-1] if headings else named_heading
+        if (metadata_scope in _FACT_SCOPES.values() and metadata_scope != scope
+                or heading and _FACT_SCOPES[heading[1]] != scope):
+            raise ValueError("所报口径与引用资料的报表口径不一致")
+
+    label = metric_text(fact["label"])
+    rows = [cells for line in quoted_lines.splitlines() if (cells := _table_cells(line))]
+    captions = {metric_text(re.sub(rf"\(({_FACT_UNIT})\)$", "", _CAPTION_PREFIX.sub("", compact(row))))
+                for row, *_ in rows}
+    if not label or (label not in captions if rows else label not in metric_text(quoted_lines)):
+        raise ValueError("引用原文或对应行中找不到所报指标")
+
+    if fact["unit"] and fact["unit"] not in _NON_UNIT_LABELS:
+        units = {canonical_unit(item) for item in _fact_units(quoted_lines, preceding, rows, fact["value"])}
+        unit = canonical_unit(fact["unit"])
+        if unit not in units and "人民币" + unit not in units:
+            raise ValueError("所报单位或量级与引用资料不一致")
+
+
+def _broad_fact_verifier(formatted, coverage):
+    documents = coverage.get("documents", [])
+    directory = CompanyDirectory(documents)
+    contexts = {context.index: context for context in formatted.contexts}
+    selected = {reference_number(candidate["reference"]["ref_id"]): candidate["chunk"]
+                for candidate in formatted.trace.get("candidates", []) if candidate["decision"] == "selected"}
+
+    def verify(fact):
+        ref = fact["ref"]
+        context, chunk = contexts[ref], selected.get(ref, {})
+        doc_id = context.doc_id or chunk.get("doc_id")
+        cited = [doc for doc in documents if doc.get("doc_id") == doc_id] if doc_id else []
+        if not doc_id:
+            cited = [doc for doc in documents if context.source in doc.get("sources", [])]
+        _verify_broad_fact(fact, context, chunk, cited, directory)
+
+    return verify
 
 
 def _render_grounded(result):
@@ -273,7 +391,7 @@ def _render_grounded(result):
     return "\n\n".join(f"### {title}\n\n" + "\n".join(lines) for title, lines in sections if lines)
 
 
-def _apply_grounded_answer(result, data, query, sources, references):
+def _apply_grounded_answer(result, data, query, sources, references, *, verify_fact_metadata=None):
     if not isinstance(data, dict) or data.get("status") not in ("answered", "partial", "insufficient"):
         raise ValueError("回答缺少有效的状态字段")
     sections = {key: data.get(key, []) for key in ("facts", "calculations", "analysis", "missing")}
@@ -298,6 +416,8 @@ def _apply_grounded_answer(result, data, query, sources, references):
                 if not isinstance(item, dict):
                     raise ValueError("条目格式无效")
                 grounded, refs = handler(item, verifier)
+                if key == "facts" and verify_fact_metadata is not None:
+                    verify_fact_metadata(grounded)
             except ValueError as exc:
                 gaps.append(f"{label}未获核验。{exc}。")
                 continue
@@ -337,7 +457,8 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
     requested_graph = record.get("graph_mode_requested", "off")
     if requested_graph != "off":
         result.update(graph_mode_requested=requested_graph, graph_retrieval=record.get("graph_retrieval"))
-    legacy = (answer_engine or os.getenv("FINANCIAL_RAG_ANSWER_ENGINE")) == "legacy"
+    broad = coverage.get("broad_query")
+    legacy = not broad and (answer_engine or os.getenv("FINANCIAL_RAG_ANSWER_ENGINE")) == "legacy"
     result["answer_engine"] = "legacy" if legacy else "grounded"
     result["scope"]["sources"] = [{k: ref.get(k) for k in ("ref_id", "source", "pages")} for ref in fmt.references]
     if not coverage.get("allow_context", True):
@@ -386,7 +507,7 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
             "\n" + FACT_PROTOCOL + "\n比较题仅提供可分别验证的事实。每条事实增加 company 字段，"
             "必须指向明确标明来源公司的资料。没有证据的对象列为缺口，不输出比较结论。"
         )
-    elif question_type == "summary" and summary_config:
+    elif question_type == "summary" and summary_config and not broad:
         context = build_summary_evidence_pack(query, fmt, summary_config)
         if legacy:
             result["messages"] = build_summary_evidence_messages(query, context)
@@ -403,7 +524,7 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
         result["messages"] = build_answer_messages(query, question_type, fmt.text)
         result["messages"][0]["content"] += "\n" + FACT_PROTOCOL
     else:
-        result["messages"] = build_grounded_answer_messages(query, fmt.text)
+        result["messages"] = build_grounded_answer_messages(query, fmt.text, broad_query=broad)
     if dry_run:
         result["answer"] = "当前为 dry-run，仅展示检索证据与提示词。"
         return result
@@ -441,7 +562,14 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
             raise ValueError("模型输出被截断或未正常结束")
         data = json.loads(choice.message.content)
         if not legacy:
-            _apply_grounded_answer(result, data, query, sources, fmt.references)
+            verify_fact_metadata = _broad_fact_verifier(fmt, coverage) if broad else None
+            _apply_grounded_answer(result, data, query, sources, fmt.references,
+                                   verify_fact_metadata=verify_fact_metadata)
+            if broad and broad["missing_coverage"]:
+                result["missing"] = list(dict.fromkeys([*result["missing"], *broad["missing_coverage"]]))
+                if result["status"] == "answered":
+                    result["status"] = "partial"
+                result["answer"] = _render_grounded(result)
             return result
         lines, refs, facts, gaps = validate_facts(
             data, query, sources, fmt.references, comparison=question_type == "compare"
@@ -471,7 +599,7 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
     from ..agent.bounded_agent import run_bounded_agent, validate_agent_options
     from ..facts.answer_path import compose_fact_answer, explanation_coverage, run_fact_query
     from ..retrieval.index_identity import read_index_identity, snapshot_trace_fields
-    from ..retrieval.query_rewrite import correct_financial_typos
+    from ..retrieval.query_rewrite import analyze_broad_query, bind_broad_coverage, correct_financial_typos
     from ..retrieval.routed_retriever import RoutedRetriever, RoutedRetrieverConfig
     from ..service.context_mode import display_amounts, resolve_context
 
@@ -566,6 +694,24 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
             result, execution = run_bounded_agent(
                 result, execution, query=query, agent_mode=agent_mode, max_agent_steps=max_agent_steps,
                 dry_run=dry_run, search=search, answer=answer, snapshot=snapshot)
+        if broad := observation.get("broad_query"):
+            result["broad_query"] = broad
+            result["follow_up_suggestions"] = broad["follow_up_suggestions"]
+            if result["status"] in {"answered", "partial"}:
+                footer = [*broad["assumed_defaults"]]
+                if broad["coverage_note"]:
+                    footer.append(broad["coverage_note"])
+                if broad["assumed_defaults"] and broad["report_periods"]:
+                    periods = "；".join(f"{company} {'、'.join(years)}"
+                                       for company, years in broad["report_periods"].items())
+                    footer.append(f"本次检索绑定报告：{periods}。")
+                if footer:
+                    result["answer_scope_note"] = "\n".join(footer)
+                    result["answer"] += "\n\n" + result["answer_scope_note"]
+        if defaults := observation.get("default_scope"):
+            result["assumed_defaults"] = defaults["assumed_defaults"]
+            if defaults["follow_up_suggestions"]:
+                result["follow_up_suggestions"] = defaults["follow_up_suggestions"]
         result.update(snapshot_trace_fields(index_identity))
         if rollout_bucket is not None:
             result["rollout_bucket"] = rollout_bucket
@@ -638,19 +784,46 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
         return finish(result, execution, structured["elapsed_ms"] + (time.perf_counter() - elapsed) * 1000)
     try:
         retriever = make_retriever()
+        classify_started = time.perf_counter()
+        coverage = assess_retriever_coverage(retriever, query.strip(), as_of_date=as_of_date,
+                                             version_registry=version_registry)
+        analysis = analyze_broad_query(query, coverage, question_type=question_type)
+        if question_type == "auto":
+            if analysis.mode == "broad_overview":
+                question_type = "compare" if len(analysis.companies) >= 2 else "summary"
+            else:
+                question_type = "compare" if len(coverage.get("matched_company_doc_ids", {})) >= 2 else "fact"
+        classify_ms = (time.perf_counter() - classify_started) * 1000
+        if clarification := analysis.clarification:
+            coverage = {**coverage, "allow_context": False, "code": clarification["code"],
+                        "message": clarification["prompt"]}
+            config = getattr(retriever, "config", None)
+            observation.update(query=query.strip(), coverage=coverage, prepare_ms=classify_ms,
+                               mode_requested=getattr(config, "retrieval_mode", None),
+                               graph_mode_requested=getattr(config, "graph_mode", graph_mode_requested))
+            answer = clarification["prompt"]
+            if clarification["suggested_queries"]:
+                answer += "\n\n可直接查询的示例\n" + "\n".join(f"- {item}" for item in clarification["suggested_queries"])
+            result = _unavailable(_base_result(query, question_type, index_identity), answer)
+            result.update(clarification=clarification, missing=[clarification["reason"]])
+            if progress:
+                progress("retrieval", "skipped")
+                progress("rerank", "skipped")
+                progress("answer", "skipped")
+            return finish(result, None)
+        coverage = bind_broad_coverage(coverage, analysis)
+        if analysis.mode == "broad_overview":
+            observation["broad_query"] = coverage["broad_query"]
+        elif analysis.mode == "default_scoped":
+            observation["default_scope"] = analysis.metadata()
         if agent_mode == "auto" and hasattr(retriever, "_is_cloud_index") and (
                 retriever.config.retrieval_mode != "bm25" and not retriever._is_cloud_index()
                 and not getattr(retriever, "kb_version_id", None)):
             raise EmbeddingUnavailableError("受控补检只支持 BM25 或已登记的云端混合索引")
-        classify_started = time.perf_counter()
-        if question_type == "auto":
-            coverage = assess_query_coverage(query, getattr(retriever, "metadata", []),
-                                             inventory=getattr(retriever, "documents", None))
-            question_type = "compare" if len(coverage.get("matched_company_doc_ids", {})) >= 2 else "fact"
-        classify_ms = (time.perf_counter() - classify_started) * 1000
         execution = run_evidence_query(retriever, query, question_type, index_identity=index_identity,
                                        question_id=question_id, context_config=context_config, observation=observation,
-                                       as_of_date=as_of_date, version_registry=version_registry, request_id=request_id)
+                                       as_of_date=as_of_date, version_registry=version_registry, request_id=request_id,
+                                       _fixed_coverage=coverage)
     except RequestDisconnected:
         raise
     except (Exception, SystemExit) as exc:

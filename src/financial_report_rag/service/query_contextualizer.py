@@ -4,6 +4,7 @@ import re
 from ..data.company_identity import CompanyDirectory, _verified_aliases, normalize_name
 from ..retrieval.bm25_store import _ACCOUNT_CAPTIONS
 from ..retrieval.evidence import _report_year_mentions
+from ..retrieval.query_rewrite import broad_slot_residue, extract_broad_slots
 
 _METRICS = tuple(sorted({*("净利润", "营业成本", "毛利率", "投资收益", "员工人数", "研发投入", "现金流量净额"),
                          *(term for group in _ACCOUNT_CAPTIONS for part in group for term in part)},
@@ -50,6 +51,58 @@ def _extract(text, directory):
     return slots, leftovers.strip()
 
 
+def _complete_clarification(query, directory, result, turn):
+    card = turn.get("clarification") or {}
+    if card.get("needed") is not True:
+        return None
+    slots, residue = extract_broad_slots(query)
+    matched = directory.match_query(query, target=next(iter(result["resolved_slots"]["metric"]), ""))
+    if matched.status == "ambiguous":
+        return None
+    text = normalize_name(query)
+    aliases = {}
+    for company in matched.companies:
+        candidates = sorted(directory.aliases_for(company), key=lambda s: (-len(s), s))
+        for alias in candidates:
+            if alias in text:
+                aliases[company] = (text.index(alias), alias)
+                break
+    ordered = sorted(aliases, key=aliases.get)
+    slots["company"] = ordered
+    # The reply is already sufficient to stand alone.
+    if ordered and slots["year"] and (slots["metric"] or slots["broad_topic"]):
+        return None
+    residue = normalize_name(residue)
+    for company in ordered:
+        for alias in sorted(directory.aliases_for(company), key=lambda s: (-len(s), s)):
+            residue = residue.replace(alias, " ")
+    if broad_slot_residue(residue) or not any(slots.values()):
+        return None
+    # Preserve the prior request when this is a slot-only reply. The follow-up
+    # can change a specific metric to an overview (or the other way around).
+    previous = card.get("partial_slots") or {}
+    inherited = {name: previous[name] for name in slots if not slots[name] and previous.get(name)}
+    if slots["metric"]:
+        inherited.pop("broad_topic", None)
+    if slots["broad_topic"]:
+        inherited.pop("metric", None)
+    combined = {**slots, **inherited}
+    subject = "与".join(aliases.get(company, (0, company))[1] for company in combined["company"])
+    scope = "与".join(combined["scope"])
+    anchor = f"{subject}{'、'.join(combined['year'])}{scope}"
+    if combined["metric"]:
+        verb = "有何差异？" if len(combined["company"]) > 1 else "是多少？"
+        standalone = f"{anchor}{'、'.join(combined['metric'])}{verb}"
+    elif combined["broad_topic"] or combined["company"]:
+        standalone = f"分析{anchor}的{combined['broad_topic'] or '整体财务与经营表现'}"
+    else:
+        standalone = f"{anchor}财报"
+    return {**result, "rewritten": standalone != query, "clarification_completed": True,
+            "standalone_query": standalone, "inherited_slots": inherited,
+            "history_turns_used": [turn["turn_id"]] if turn.get("turn_id") else [],
+            "resolved_slots": combined}
+
+
 def contextualize_query(question, history, max_turns=3, *, documents=None):
     """No model output is read. An ambiguous or free-form question stays intact."""
     query = question.strip()
@@ -57,13 +110,16 @@ def contextualize_query(question, history, max_turns=3, *, documents=None):
     slots, residue = _extract(query, directory)
     result = {"rewritten": False, "original_query": query, "standalone_query": query,
               "inherited_slots": {}, "history_turns_used": [], "resolved_slots": slots}
+    recent = list(history)[-max_turns:] if max_turns > 0 else []
+    if recent and (recent[-1].get("clarification") or {}).get("needed") is True:
+        return _complete_clarification(query, directory, result, recent[-1]) or result
     pointer = _POINTER.search(query)
     if (max_turns <= 0 or slots["company"] or len(slots["metric"]) > 1
             or not (pointer or slots["year"] or slots["scope"] or slots["metric"])
             or _FILLER.sub("", residue).strip()):
         return result
 
-    for turn in reversed(list(history)[-max_turns:]):
+    for turn in reversed(recent):
         prior = turn.get("standalone_query") or turn.get("original_query") or ""
         if turn.get("status") in {"error", "not_found"} or not isinstance(prior, str):
             continue

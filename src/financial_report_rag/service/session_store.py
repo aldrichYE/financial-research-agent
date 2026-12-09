@@ -12,7 +12,7 @@ from .memory_store import _WORKING_SCHEMA, _require_session, _save_finding, _upd
 
 
 _TURN_FIELDS = ("original_query", "standalone_query", "session_rewrite", "resolved_slots", "as_of_date",
-                "kb_version_id", "run_id", "status", "answer", "references", "trace_path")
+                "kb_version_id", "run_id", "status", "answer", "references", "trace_path", "clarification")
 
 
 class SessionConflict(ValueError):
@@ -74,7 +74,7 @@ class SessionStore:
                 rows = db.execute(turn_cols + " ORDER BY sequence", (session_id,)).fetchall()
             else:
                 rows = db.execute(turn_cols + " ORDER BY sequence DESC LIMIT ?", (session_id, recent)).fetchall()[::-1]
-            return {**dict(session), "turns": [{"turn_id": row["turn_id"], "created_at": row["created_at"],
+            return {**dict(session), "turns": [{"turn_id": row["turn_id"], "created_at": row["created_at"], "clarification": None,
                                                **json.loads(row["record"])} for row in rows]}
 
     def append_turn(self, session_id, *, expected_latest=..., _finding=None, _constraint_updates=None, **record):
@@ -116,4 +116,5 @@ def persist_session_turn(store, session, rewrite, result, *, as_of_date, trace_p
                              original_query=rewrite["original_query"], standalone_query=rewrite["standalone_query"],
                              session_rewrite=rewrite, resolved_slots=rewrite["resolved_slots"], as_of_date=as_of_date,
                              kb_version_id=result.get("kb_version_id"), run_id=result["run_id"], status=result["status"],
-                             answer=result["answer"], references=result["references"], trace_path=str(trace_path))
+                             answer=result["answer"], references=result["references"], trace_path=str(trace_path),
+                             clarification=result.get("clarification"))

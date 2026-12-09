@@ -29,7 +29,7 @@ from .hybrid_retriever import HybridSearchResult
 from .hybrid_retriever import FusionMethod, fuse_results
 from .hybrid_retriever import result_key
 from .parent_document import ParentDocumentStore, SearchLikeResult, expand_results_to_parents, parse_pages, structure_rejection
-from .query_rewrite import plan_query
+from .query_rewrite import analyze_broad_query, bind_broad_coverage, plan_query
 from .report_governance import ReportGovernanceError, index_version_metadata
 from .reranker import CloudRerankError, CloudReranker, CrossEncoderReranker, RerankConfig, RerankResult
 from .vector_backends import VectorStoreUnavailableError, open_vector_store
@@ -223,6 +223,35 @@ def _general_candidates(store, dense, scope, lexical_queries, parent_store):
     ])
     dense = _scoped_results(dense, 4, scope)
     return fuse_results(dense, _annotate_hits(lexical, parent_store), top_k=4, method="rrf")
+
+
+_BROAD_ASPECT_TERMS = {
+    "broad_profitability": re.compile(r"营业(?:总)?收入|归属.{0,20}净利润|毛利率|盈利能力"),
+    "broad_cashflow_balance": re.compile(r"经营活动.{0,8}现金流量净额|资产总计|负债合计|资产负债率"),
+    "broad_business_mda": re.compile(r"主营业务|分行业|分产品|研发(?:投入|费用|人员|项目)|核心竞争力|经营模式"),
+    "broad_risk_outlook": re.compile(r"面[对临].{0,8}风险|可能.{0,8}风险|风险因素|未来发展|发展战略|发展展望"),
+}
+
+
+def _broad_candidates(store, subqueries, scope, limit, report_weights, statement_scope, eligible):
+    """Interleave numeric and narrative aspects before filling the rest of a slot."""
+    tables, prose = [], []
+    for subquery in subqueries:
+        numeric = subquery.purpose in {"broad_profitability", "broad_cashflow_balance"}
+        search = store.search_tables if numeric else store.search_prose
+        signal = _BROAD_ASPECT_TERMS[subquery.purpose]
+        hits = []
+        for hit in search(subquery.query, top_k=len(store.chunks), allowed_doc_ids=scope):
+            text = re.sub(r"\s+", "", hit.chunk.get("text") or "")
+            if terms := set(signal.findall(text)):
+                hits.append(replace(hit, score=hit.score * (1 + 0.25 * len(terms))))
+        ranked = _rank_report_candidates(eligible(hits), limit, report_weights, statement_scope if numeric else None)
+        (tables if numeric else prose).append(ranked)
+    table_hits = _unique_candidates(_interleave(tables))
+    prose_hits = _unique_candidates(_interleave(prose))
+    candidates = _unique_candidates(_interleave((table_hits, prose_hits)))
+    return [HybridSearchResult(hit.score, rank, hit.chunk, bm25_score=hit.score, bm25_rank=hit.rank)
+            for rank, hit in enumerate(candidates, 1)]
 
 
 def _semantic_slots(slots, quotas, targets, candidate_scores, protected_keys, statement_scope):
@@ -431,6 +460,8 @@ class RoutedRetriever:
             if CompanyDirectory(deprecated).match_query(query).companies:
                 return {**coverage, "allow_context": False, "code": "no_effective_report_version",
                         "message": "所问公司在当前快照中没有有效财报。"}
+        if analyze_broad_query(query, coverage).mode in {"clarification_needed", "broad_overview"}:
+            return coverage
         if owner := _DATED_ISSUER.match(query.strip()):
             issuer = owner["issuer"]
             if issuer not in {"报告期", "本公司", "该公司", "截至", "比较", "对比", "披露", "查询"}:
@@ -445,6 +476,8 @@ class RoutedRetriever:
         kind = normalize_question_type(question_type)
         scope = _coverage if _coverage is not None else self.assess_coverage(
             query, as_of_date=as_of_date, version_registry=version_registry)
+        if _coverage is None:
+            scope = bind_broad_coverage(scope, analyze_broad_query(query, scope, question_type=kind))
         if not scope["allow_context"]:
             return RoutedRetrievalOutput.skipped_for_coverage(query, kind, self.config.retrieval_mode, scope,
                                                                  self.config.graph_mode)
@@ -458,7 +491,7 @@ class RoutedRetriever:
         matched = scope.get("matched_doc_ids")
         if matched is not None:
             allowed_doc_ids = set(matched) if allowed_doc_ids is None else allowed_doc_ids & set(matched)
-        if company_doc_ids is None and kind == "compare":
+        if company_doc_ids is None and (kind == "compare" or scope.get("broad_query")):
             company_doc_ids = scope.get("matched_company_doc_ids", {})
         groups = {company: set(ids) if allowed_doc_ids is None else set(ids) & allowed_doc_ids
                   for company, ids in (company_doc_ids or {}).items()}
@@ -479,11 +512,16 @@ class RoutedRetriever:
             # Check required local resources before a strict request can call the embedding backend.
             raise GraphUnavailableError(_MISSING_GRAPH)
         grouped = len(groups) >= 2
+        broad = coverage.get("broad_query")
+        route_config = self.route_config
+        if broad and grouped:
+            route_config = replace(route_config, compare_top_k=max(route_config.compare_top_k, 2 * len(groups)),
+                                   compare_entity_top_k=max(route_config.compare_entity_top_k, 2))
         scopes = list(groups.values()) if grouped else [allowed_doc_ids]
-        candidate_top_k = max_candidate_top_k(self.route_config)
-        slot_top_k = self.route_config.compare_entity_top_k if grouped else candidate_top_k
-        target_top_k = {"fact": self.route_config.fact_top_k, "compare": self.route_config.compare_top_k,
-                        "summary": self.route_config.summary_top_k}[kind]
+        candidate_top_k = max_candidate_top_k(route_config)
+        slot_top_k = route_config.compare_entity_top_k if grouped else candidate_top_k
+        target_top_k = {"fact": route_config.fact_top_k, "compare": route_config.compare_top_k,
+                        "summary": route_config.summary_top_k}[kind]
         slot_targets = [min(slot_top_k, (target_top_k + len(scopes) - 1 - position) // len(scopes))
                         for position in range(len(scopes))]
         metadata = getattr(self, "metadata", [])
@@ -499,11 +537,12 @@ class RoutedRetriever:
         advanced = cloud and actual == "hybrid" and dual_channel
         route_ms = (time.perf_counter() - route_started) * 1000
         rewrite_started = time.perf_counter()
-        plan = plan_query(query, coverage, kind) if advanced else None
+        plan = plan_query(query, coverage, kind) if advanced or broad else None
         sanitized_query = (None if actual in {"dense", "skipped"} else
                            remove_uncovered_years(query, coverage["uncovered_years"]))
-        bm25_query = plan.bm25_query if plan else (expand_bm25_query(sanitized_query)
-                                                   if sanitized_query is not None else None)
+        bm25_query = None
+        if sanitized_query is not None:
+            bm25_query = plan.bm25_query if plan else expand_bm25_query(sanitized_query)
         rewrite_ms = (time.perf_counter() - rewrite_started) * 1000 if sanitized_query is not None else None
         retrieval_started = time.perf_counter()
         # Do not issue a second embedding for subqueries. They add independent
@@ -515,12 +554,28 @@ class RoutedRetriever:
         if cloud:
             dense = _annotate_hits(dense, self.parent_store)
         blocked = {}
-        def structurally_eligible(hits, *, check=advanced):
+        structure_store = self.parent_store
+        if broad:
+            with self._graph_parent_lock:
+                if self._graph_parent_store is None:
+                    self._graph_parent_store = ParentDocumentStore(metadata, structured=True)
+                structure_store = self._graph_parent_store
+
+        def structurally_eligible(hits, *, check=advanced or bool(broad)):
             if not check:
                 return hits
             kept = []
             for hit in hits:
+                if broad:
+                    hit = replace(hit, chunk=structure_store.annotate_evidence_scope(
+                        structure_store.annotate(hit.chunk)))
                 reason = structure_rejection(hit.chunk, statement_scope, query)
+                if broad:
+                    effective = hit.chunk.get("effective_statement_scope", hit.chunk.get("statement_scope"))
+                    if ((statement_scope == "consolidated_default" and effective == "parent")
+                            or (statement_scope == "parent_explicit" and is_table_chunk(hit.chunk)
+                                and effective != "parent")):
+                        reason = reason or "incompatible_broad_statement_scope"
                 if reason:
                     blocked.setdefault(result_key(hit.chunk), {
                         "chunk_id": hit.chunk.get("chunk_id"), "doc_id": hit.chunk.get("doc_id"),
@@ -553,7 +608,9 @@ class RoutedRetriever:
                 prose = _rank_report_candidates(
                     store.search_prose(bm25_query, top_k=prose_pool, allowed_doc_ids=scope), slot_top_k, report_weights)
                 tables = store.search_tables(bm25_query, top_k=len(store.chunks), allowed_doc_ids=scope)
-                if advanced:
+                if broad:
+                    prose = structurally_eligible(prose)
+                if advanced or broad:
                     tables = structurally_eligible(_annotate_hits(tables, self.parent_store))
                 tables = _rank_report_candidates(tables, slot_top_k, report_weights, statement_scope, table_quota)
                 quota = min(len(tables), table_quota)
@@ -570,7 +627,7 @@ class RoutedRetriever:
         else:
             bm25_top_k = _candidate_pool(store.chunks if store is not None else metadata, slot_top_k, scopes)
             sparse = self.bm25_search(bm25_query, top_k=bm25_top_k) if bm25_top_k else []
-            sparse_slots = [_scoped_results(sparse, slot_top_k, scope) for scope in scopes]
+            sparse_slots = [_scoped_results(structurally_eligible(sparse), slot_top_k, scope) for scope in scopes]
 
         fused_slots = []
         for position, (vector, bm25) in enumerate(zip(dense_slots, sparse_slots, strict=True)):
@@ -599,7 +656,17 @@ class RoutedRetriever:
         targeted_slots = fused_slots
         general_slots = [[] for _ in scopes]
         protected_keys = []
-        if advanced:
+        broad_slots = []
+        if broad and bm25_query is not None and store is not None:
+            companies = list(groups) if grouped else list(groups) or coverage["matched_companies"]
+            for position, scope in enumerate(scopes):
+                lexical = [sub for sub in plan.subqueries if sub.company == companies[position]]
+                check_request_connected()
+                broad_slots.append(_broad_candidates(store, lexical, scope, slot_top_k, report_weights,
+                                                     statement_scope, structurally_eligible))
+            fused_slots = [_unique_candidates([*expanded, *targeted])
+                           for expanded, targeted in zip(broad_slots, targeted_slots, strict=True)]
+        elif advanced:
             companies = list(groups) if grouped else [None]
             for index, (company, scope) in enumerate(zip(companies, scopes, strict=True)):
                 subqueries = [sub.query for sub in plan.subqueries if sub.company in (None, company)]
@@ -622,7 +689,7 @@ class RoutedRetriever:
         trace = {"schema": "financial.routed_query_trace.v1", "query": query, "question_type": kind,
                  "sanitized_bm25_query": sanitized_query,
                  "stage_elapsed_ms": {"route": route_ms, "rewrite": rewrite_ms, "retrieval": retrieval_ms},
-                 "config": asdict(self.config), "route_config": asdict(self.route_config),
+                 "config": asdict(self.config), "route_config": asdict(route_config),
                  "candidate_top_k": candidate_top_k,
                  "retrieval_mode_requested": self.config.retrieval_mode, "retrieval_mode_actual": actual,
                  "fallback_reason": fallback_reason, "graph_retrieval": graph,
@@ -644,10 +711,13 @@ class RoutedRetriever:
                  "table_candidates": trace_results(_interleave(table_slots)),
                  "fused_before_compare": trace_results(fused)}
         trace.update(rewrite_plan=asdict(plan) if plan else None,
-                     general_enabled=advanced,
+                     general_enabled=advanced and not broad,
                      targeted_candidates=trace_results(_interleave(targeted_slots)),
                      general_candidates=trace_results(_interleave(general_slots)),
                      structural_rejections=list(blocked.values()))
+        if broad:
+            trace["broad_query"] = broad
+            trace["broad_candidates"] = trace_results(_interleave(broad_slots))
         if graph["elapsed_ms"] > 0:
             trace["stage_elapsed_ms"]["graph"] = graph["elapsed_ms"]
         rerank = []
@@ -661,7 +731,15 @@ class RoutedRetriever:
                 raise
             trace["cloud_rerank"] = rerank_receipt
             trace["stage_elapsed_ms"]["rerank"] = rerank_receipt.get("elapsed_ms")
-        rerank_compare = kind == "compare" and actual == "hybrid" and not grouped and not cloud
+        if broad_slots:
+            # Preserve one candidate per available aspect at the head of each
+            # company slot, even when semantic or graph ranking favors one type.
+            anchors = _interleave([hits[:min(target, 4)]
+                                   for hits, target in zip(broad_slots, slot_targets, strict=True)])
+            anchor_keys = {result_key(hit.chunk) for hit in anchors}
+            fused = [replace(hit, rank=rank) for rank, hit in enumerate(
+                [*anchors, *(hit for hit in fused if result_key(hit.chunk) not in anchor_keys)], 1)]
+        rerank_compare = kind == "compare" and actual == "hybrid" and not grouped and not cloud and not broad
         if rerank_compare and allowed_doc_ids is None:
             expanded_started = time.perf_counter()
             fused = self.expand_compare_candidates(query, fused)
@@ -672,14 +750,14 @@ class RoutedRetriever:
             trace["stage_elapsed_ms"]["rerank"] = (time.perf_counter() - rerank_started) * 1000
         trace.update(hybrid_results=trace_results(fused), rerank_results=trace_results(rerank))
         protected_tables = []
-        if dual_channel and (kind == "summary" or rerank_compare):
+        if not broad and dual_channel and (kind == "summary" or rerank_compare):
             table_keys = (set().union(*protected_keys) if graph_keys else {
                 result_key(hit.chunk) for tables, quota in zip(table_slots, quotas, strict=True) for hit in tables[:quota]})
             protected_tables = [hit for hit in fused if result_key(hit.chunk) in table_keys]
         parent_started = time.perf_counter()
-        final = route_results(kind, fused, rerank, self.parent_store, self.route_config,
+        final = route_results(kind, fused, rerank, self.parent_store, route_config,
                               trace=trace, compare_without_rerank=not rerank_compare,
-                              protected_tables=protected_tables, graph_keys=graph_keys)
+                              protected_tables=protected_tables, graph_keys=graph_keys, bound_children=bool(broad))
         trace["stage_elapsed_ms"]["retrieval"] += (time.perf_counter() - parent_started) * 1000
         if grouped:
             strategy = f"{actual}_company_slots_parent_window{self.route_config.parent_window_pages}"
@@ -1056,13 +1134,14 @@ def route_results(
     compare_without_rerank: bool = False,
     protected_tables: list[HybridSearchResult] | None = None,
     graph_keys: set | None = None,
+    bound_children: bool = False,
 ) -> list[SearchLikeResult]:
     """根据问题类型返回最终检索结果。"""
     question_type = normalize_question_type(question_type)
     if question_type == "compare":
         selected: list[SearchLikeResult] = (hybrid_results if compare_without_rerank else rerank_results)[: config.compare_top_k]
     elif question_type == "summary":
-        selected = select_source_diverse(
+        selected = hybrid_results[:config.summary_top_k] if bound_children else select_source_diverse(
             hybrid_results[: config.summary_candidate_top_k],
             top_k=config.summary_top_k,
             per_source=config.summary_per_source,
@@ -1076,6 +1155,12 @@ def route_results(
         selected = [replace(hit, rank=rank) for rank, hit in enumerate(selected, start=1)]
     if trace is not None:
         trace["selected_child_results"] = trace_results(selected)
+    if bound_children:
+        # Page/window joins can reintroduce excluded same-page tables and can
+        # consume another company's evidence budget with unranked neighbors.
+        if trace is not None:
+            trace["parent_results"] = trace_results(selected)
+        return selected
     graph_children = []
     if graph_keys:
         # A graph edge authorizes one pinned chunk. A page/window join could
