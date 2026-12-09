@@ -11,6 +11,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import sqlite3
 from threading import Event, Lock
 import time
 from typing import Annotated, Literal
@@ -38,7 +39,11 @@ from ..retrieval.index_identity import default_index_dir, resolve_snapshot
 from .audit import AuditWriter
 from .context_mode import ContextModeError, recap_session_findings, select_context_mode
 from .job_runner import JobRunner, UploadError
-from .memory_store import ProfileMemoryStore, SessionWorkingMemory, evaluate_findings, validate_profile_id
+from .memory_store import (
+    ProfileMemoryStore, SessionWorkingMemory, bookmark_audit_summary, bookmark_source_fields,
+    bookmark_verification_receipt, evaluate_bookmark, evaluate_findings, extract_memory_proposals,
+    make_verified_finding, resolve_bookmark_snapshot, restore_bookmark_to_session, validate_profile_id,
+)
 from .retriever_pool import RetrieverPool
 from .session_store import SessionConflict, SessionStore, persist_session_turn
 
@@ -51,6 +56,7 @@ _MESSAGES = {
     "invalid_filename": "仅接收文件名安全的 PDF。", "invalid_pdf": "上传内容须为 PDF。",
     "upload_too_large": "PDF 大小超过限制。", "kb_unavailable": "请为服务配置已初始化的受管知识库。",
     "index_unavailable": "所选索引或历史快照不可用。", "answer_failed": "本次问答未能完成核验。",
+    "memory_unavailable": "长期记忆存储暂不可用。",
     "job_conflict": "当前任务状态不允许恢复。", "internal_error": "服务未能完成请求。",
     "method_not_allowed": "接口不支持该请求方法。",
     "rollout_conflict": "灰度状态、候选门禁或 SLO 未满足当前操作条件。",
@@ -70,6 +76,21 @@ ROUTE_AUTH_POLICY: dict[tuple[str, str], str] = {
     ("GET", "/v1/memory/profiles/{profile_id}"): "strict_bearer_required",
     ("PUT", "/v1/memory/profiles/{profile_id}"): "strict_bearer_required",
     ("DELETE", "/v1/memory/profiles/{profile_id}"): "strict_bearer_required",
+    ("GET", "/v1/memory/profiles/{profile_id}/proposals"): "strict_bearer_required",
+    ("POST", "/v1/memory/profiles/{profile_id}/proposals"): "strict_bearer_required",
+    ("POST", "/v1/memory/profiles/{profile_id}/proposals/{proposal_id}/confirm"): "strict_bearer_required",
+    ("POST", "/v1/memory/profiles/{profile_id}/proposals/{proposal_id}/reject"): "strict_bearer_required",
+    ("GET", "/v1/memory/profiles/{profile_id}/memories"): "strict_bearer_required",
+    ("PUT", "/v1/memory/profiles/{profile_id}/memories/{memory_id}"): "strict_bearer_required",
+    ("POST", "/v1/memory/profiles/{profile_id}/memories/{memory_id}/revoke"): "strict_bearer_required",
+    ("DELETE", "/v1/memory/profiles/{profile_id}/memories/{memory_id}"): "strict_bearer_required",
+    ("POST", "/v1/memory/profiles/{profile_id}/bookmarks"): "strict_bearer_required",
+    ("GET", "/v1/memory/profiles/{profile_id}/bookmarks"): "strict_bearer_required",
+    ("GET", "/v1/memory/profiles/{profile_id}/bookmarks/{bookmark_id}"): "strict_bearer_required",
+    ("PUT", "/v1/memory/profiles/{profile_id}/bookmarks/{bookmark_id}"): "strict_bearer_required",
+    ("DELETE", "/v1/memory/profiles/{profile_id}/bookmarks/{bookmark_id}"): "strict_bearer_required",
+    ("POST", "/v1/memory/profiles/{profile_id}/bookmarks/{bookmark_id}/restore"): "strict_bearer_required",
+    ("POST", "/v1/memory/profiles/{profile_id}/bookmarks/{bookmark_id}/reverify"): "strict_bearer_required",
     ("GET", "/v1/sessions/{session_id}/working-memory"): "strict_bearer_required",
     ("DELETE", "/v1/sessions/{session_id}/working-memory"): "strict_bearer_required",
     ("PUT", "/v1/sessions/{session_id}/constraints"): "strict_bearer_required",
@@ -185,6 +206,68 @@ class ProfileInput(_Input):
     default_display_unit: Literal["auto", "yuan", "yi_yuan"] | None = None
     default_metrics: list[str] | None = None
     explicit_notes: list[str] | None = None
+
+
+class MemoryValueInput(_Input):
+    value: str | list[str]
+
+
+class MemoryProposalInput(MemoryValueInput):
+    memory_type: str
+    source_session_id: str | None = None
+    source_run_id: str | None = None
+    source_excerpt: str = ""
+
+
+_BookmarkProgress = Literal["open", "in_progress", "needs_recheck", "completed"]
+
+
+class BookmarkCreateInput(_Input):
+    title: str = Field(min_length=1, max_length=160)
+    original_query: str | None = None
+    standalone_query: str | None = None
+    companies: list[str] = Field(default_factory=list)
+    periods: list[Annotated[int, Field(strict=True)]] = Field(default_factory=list)
+    statement_scope: str | None = None
+    metrics: list[str] = Field(default_factory=list)
+    as_of_date: str | None = None
+    kb_version_id: str | None = None
+    index_identity_id: str | None = None
+    research_context: dict | None = None
+    evidence_refs: list[dict] = Field(default_factory=list)
+    verified_summary: list[str] = Field(default_factory=list)
+    user_notes: str = Field(default="", max_length=2000)
+    progress_status: _BookmarkProgress = "open"
+    source_session_id: UUID | None = None
+    source_turn_id: str | None = None
+    source_run_id: str | None = None
+
+    @model_validator(mode="after")
+    def validate_source(self):
+        if (self.source_session_id is None) != (self.source_run_id is None):
+            raise ValueError("source_session_id 与 source_run_id 须一同提供")
+        return self
+
+
+class BookmarkUpdateInput(_Input):
+    title: str | None = None
+    user_notes: str | None = None
+    progress_status: _BookmarkProgress | None = None
+
+
+class BookmarkSnapshotInput(_Input):
+    kb_version: str | None = Field(default=None, max_length=80)
+    as_of_date: date | None = None
+
+
+class BookmarkRestoreInput(BookmarkSnapshotInput):
+    target_session_id: UUID
+
+
+class BookmarkReverifyInput(BookmarkSnapshotInput):
+    target_session_id: UUID | None = None
+    retrieval_mode: Literal["bm25", "auto", "hybrid", "dense"] = "bm25"
+    dry_run: bool = False
 
 
 class ConstraintsInput(_Input):
@@ -587,7 +670,8 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
             require_profile_id(payload.profile_id)
         return mode
 
-    def ask(payload, request_id, progress=None, *, entrypoint="api", mode):
+    def ask(payload, request_id, progress=None, *, entrypoint="api", mode, include_verified_finding=False,
+            query_index_dir=None):
         check_request_connected()
         started = time.perf_counter()
         session_id = str(payload.session_id) if payload.session_id else None
@@ -603,7 +687,7 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
             version, bucket, rollout_id = ops.rollout.route(session_id or request_id, payload.kb_version,
                                                             previous_version=previous)
             check_request_connected()
-            with retrievers.acquire(index_dir, version) as (retriever, identity):
+            with retrievers.acquire(query_index_dir or index_dir, version) as (retriever, identity):
                 question = payload.question.replace(token, "[REDACTED]") if len(token) >= 8 else payload.question
                 as_of = payload.as_of_date.isoformat() if payload.as_of_date else None
                 context = {}
@@ -614,7 +698,8 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
                                    constraints=board.get("session_constraints", {}),
                                    findings=board.get("pinned_findings", []))
                 if mode == "profile_memory":
-                    context.update(profile_id=payload.profile_id, profile=profiles().get_profile(payload.profile_id))
+                    context.update(profile_id=payload.profile_id,
+                                   profile=memory_call(payload.profile_id, "get_effective_profile"))
                 with retriever.routing_options(retrieval_mode=payload.retrieval_mode, rerank_mode=payload.rerank_mode):
                     result, execution = answer_question(
                         lambda: retriever, question, payload.question_type, index_identity=identity,
@@ -640,13 +725,30 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
             meter.submit(save_telemetry, row)
         except (ValueError, RuntimeError, KeyError, TypeError) as exc:
             _LOGGER.warning("Telemetry event dropped: %s", type(exc).__name__)
+        turn = None
         try:
             if use_session and result.get("recap") is None:
-                persist_session_turn(sessions, session, public["session_rewrite"], public,
-                                     as_of_date=result.get("effective_as_of_date", as_of), trace_path=trace_path,
-                                     verified_result=result, record_memory=True)
+                turn = persist_session_turn(sessions, session, public["session_rewrite"], public,
+                                            as_of_date=result.get("effective_as_of_date", as_of), trace_path=trace_path,
+                                            verified_result=result, record_memory=True)
         except (SessionConflict, KeyError):
             _reject(409, "session_conflict")
+        if mode == "profile_memory":
+            proposals = {}
+            for candidate in extract_memory_proposals(question):
+                proposal = memory_call(
+                    payload.profile_id, "propose_memory", **candidate, source_kind="user_utterance",
+                    source_session_id=session_id, source_turn_id=turn["turn_id"] if turn else None,
+                    source_run_id=result["run_id"], source_excerpt=question,
+                    audit_context={"request_id": request_id, "actor": "bearer", "method": "POST",
+                                   "path": "/v1/qa/stream" if entrypoint == "api_stream" else "/v1/qa"},
+                )
+                if proposal["status"] == "pending":
+                    proposals.setdefault(proposal["proposal_id"], proposal)
+            if proposals:
+                public["memory_proposals"] = list(proposals.values())
+        if include_verified_finding:
+            return public, make_verified_finding(result, as_of_date=result.get("effective_as_of_date", as_of))
         return public
 
     def save_telemetry(row):
@@ -751,45 +853,170 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
         except ValueError:
             _reject(422, "invalid_request")
 
+    def memory_call(profile_id, method, *args, **kwargs):
+        require_profile_id(profile_id)
+        try:
+            return getattr(profiles(), method)(profile_id, *args, **kwargs)
+        except KeyError:
+            _reject(404, "not_found")
+        except ValueError:
+            _reject(422, "invalid_request")
+        except (OSError, sqlite3.Error):
+            _reject(503, "memory_unavailable")
+
+    def memory_audit(request, status_code=200):
+        return {"request_id": request.state.request_id, "actor": "bearer", "method": request.method,
+                "path": request.url.path, "status_code": status_code}
+
     @app.get("/v1/memory/profiles/{profile_id}")
     def get_profile(profile_id: _ProfileID):
-        require_profile_id(profile_id)
-        profile = profiles().get_profile(profile_id)
+        profile = memory_call(profile_id, "get_profile")
         if profile is None:
             _reject(404, "not_found")
         return profile
 
     @app.put("/v1/memory/profiles/{profile_id}")
     def update_profile(profile_id: _ProfileID, payload: ProfileInput, request: Request):
-        require_profile_id(profile_id)
         updates = payload.model_dump(exclude_unset=True)
         reject_embedded_token(json.dumps(updates, ensure_ascii=False))
-        before = ProfileMemoryStore._audit_summary(profiles().get_profile(profile_id))
-        try:
-            updated = profiles().upsert_profile(
-                profile_id, updates,
-                audit_context={"request_id": request.state.request_id, "actor": "bearer",
-                               "method": "PUT", "path": request.url.path, "action": "profile.upsert"},
-            )
-        except ValueError:
-            _reject(422, "invalid_request")
+        before = ProfileMemoryStore._audit_summary(memory_call(profile_id, "get_profile"))
+        updated = memory_call(profile_id, "upsert_profile", updates, audit_context=memory_audit(request))
         _audit_mutation(request, "profile.upsert", resource_id=profile_id,
                         before=before, after=ProfileMemoryStore._audit_summary(updated))
         return updated
 
     @app.delete("/v1/memory/profiles/{profile_id}", status_code=204)
     def forget_profile(profile_id: _ProfileID, request: Request):
-        require_profile_id(profile_id)
-        before = ProfileMemoryStore._audit_summary(profiles().get_profile(profile_id))
-        if not profiles().delete_profile(
-            profile_id,
-            audit_context={"request_id": request.state.request_id, "actor": "bearer",
-                           "method": "DELETE", "path": request.url.path, "action": "profile.delete"},
-        ):
+        before = ProfileMemoryStore._audit_summary(memory_call(profile_id, "get_profile"))
+        if not memory_call(profile_id, "delete_profile", audit_context=memory_audit(request, 204)):
             _reject(404, "not_found")
         _audit_mutation(request, "profile.delete", resource_id=profile_id,
                         before=before, after=None, status_code=204, detail="profile_forgotten")
         return Response(status_code=204)
+
+    @app.get("/v1/memory/profiles/{profile_id}/proposals")
+    def list_proposals(profile_id: _ProfileID,
+                       status: Literal["pending", "confirmed", "rejected", "revoked", "deleted"] | None = None):
+        return memory_call(profile_id, "list_proposals", status=status)
+
+    @app.post("/v1/memory/profiles/{profile_id}/proposals", status_code=201)
+    def create_proposal(profile_id: _ProfileID, payload: MemoryProposalInput, request: Request):
+        fields = payload.model_dump()
+        reject_embedded_token(json.dumps(fields, ensure_ascii=False))
+        return memory_call(profile_id, "propose_memory", **fields, audit_context=memory_audit(request, 201))
+
+    @app.post("/v1/memory/profiles/{profile_id}/proposals/{proposal_id}/confirm")
+    def confirm_proposal(profile_id: _ProfileID, proposal_id: str, request: Request):
+        return memory_call(profile_id, "confirm_proposal", proposal_id, audit_context=memory_audit(request))
+
+    @app.post("/v1/memory/profiles/{profile_id}/proposals/{proposal_id}/reject")
+    def reject_proposal(profile_id: _ProfileID, proposal_id: str, request: Request):
+        return memory_call(profile_id, "reject_proposal", proposal_id, audit_context=memory_audit(request))
+
+    @app.get("/v1/memory/profiles/{profile_id}/memories")
+    def list_memories(profile_id: _ProfileID, status: Literal["active", "revoked", "all"] = "active"):
+        return memory_call(profile_id, "list_memories", status=status)
+
+    @app.put("/v1/memory/profiles/{profile_id}/memories/{memory_id}")
+    def update_memory(profile_id: _ProfileID, memory_id: str, payload: MemoryValueInput, request: Request):
+        reject_embedded_token(json.dumps(payload.value, ensure_ascii=False))
+        return memory_call(profile_id, "update_memory", memory_id, value=payload.value,
+                           audit_context=memory_audit(request))
+
+    @app.post("/v1/memory/profiles/{profile_id}/memories/{memory_id}/revoke")
+    def revoke_memory(profile_id: _ProfileID, memory_id: str, request: Request):
+        return memory_call(profile_id, "revoke_memory", memory_id, audit_context=memory_audit(request))
+
+    @app.delete("/v1/memory/profiles/{profile_id}/memories/{memory_id}", status_code=204)
+    def delete_memory(profile_id: _ProfileID, memory_id: str, request: Request):
+        memory_call(profile_id, "delete_memory", memory_id, audit_context=memory_audit(request, 204))
+        return Response(status_code=204)
+
+    def bookmark_snapshot(kb_version, as_of_date):
+        try:
+            (_, root, version), catalog = resolve_bookmark_snapshot(index_dir, kb_version)
+        except (OSError, ValueError, RuntimeError, KeyError):
+            _reject(503, "index_unavailable")
+        return root, {"current_kb_version_id": version, "current_as_of_date": as_of_date, "current_catalog": catalog}
+
+    @app.post("/v1/memory/profiles/{profile_id}/bookmarks", status_code=201)
+    def create_bookmark(profile_id: _ProfileID, payload: BookmarkCreateInput, request: Request):
+        require_profile_id(profile_id)
+        fields = payload.model_dump(mode="json")
+        reject_embedded_token(json.dumps(fields, ensure_ascii=False))
+        if payload.source_session_id is not None:
+            try:
+                fields.update(bookmark_source_fields(working, session_id=str(payload.source_session_id),
+                                                     run_id=payload.source_run_id, index_dir=index_dir))
+            except KeyError:
+                _reject(404, "not_found")
+            except (OSError, ValueError, RuntimeError):
+                _reject(503, "index_unavailable")
+            except sqlite3.Error:
+                _reject(503, "memory_unavailable")
+        return memory_call(profile_id, "create_bookmark", **fields, audit_context=memory_audit(request, 201))
+
+    @app.get("/v1/memory/profiles/{profile_id}/bookmarks")
+    def list_bookmarks(profile_id: _ProfileID, progress_status: _BookmarkProgress | None = None,
+                       kb_version: str | None = Query(None, max_length=80), as_of_date: date | None = None):
+        bookmarks = memory_call(profile_id, "list_bookmarks", progress_status=progress_status)
+        if not bookmarks:
+            return []
+        _, current = bookmark_snapshot(kb_version, as_of_date)
+        return [evaluate_bookmark(bookmark, **current) for bookmark in bookmarks]
+
+    @app.get("/v1/memory/profiles/{profile_id}/bookmarks/{bookmark_id}")
+    def get_bookmark(profile_id: _ProfileID, bookmark_id: str,
+                     kb_version: str | None = Query(None, max_length=80), as_of_date: date | None = None):
+        bookmark = memory_call(profile_id, "get_bookmark", bookmark_id)
+        _, current = bookmark_snapshot(kb_version, as_of_date)
+        return evaluate_bookmark(bookmark, **current)
+
+    @app.put("/v1/memory/profiles/{profile_id}/bookmarks/{bookmark_id}")
+    def update_bookmark(profile_id: _ProfileID, bookmark_id: str, payload: BookmarkUpdateInput, request: Request):
+        changes = payload.model_dump(exclude_unset=True)
+        reject_embedded_token(json.dumps(changes, ensure_ascii=False))
+        return memory_call(profile_id, "update_bookmark", bookmark_id, **changes, audit_context=memory_audit(request))
+
+    @app.delete("/v1/memory/profiles/{profile_id}/bookmarks/{bookmark_id}", status_code=204)
+    def delete_bookmark(profile_id: _ProfileID, bookmark_id: str, request: Request):
+        memory_call(profile_id, "delete_bookmark", bookmark_id, audit_context=memory_audit(request, 204))
+        return Response(status_code=204)
+
+    @app.post("/v1/memory/profiles/{profile_id}/bookmarks/{bookmark_id}/restore")
+    def restore_bookmark(profile_id: _ProfileID, bookmark_id: str, payload: BookmarkRestoreInput, request: Request):
+        memory_call(profile_id, "get_bookmark", bookmark_id)
+        _, current = bookmark_snapshot(payload.kb_version, payload.as_of_date)
+        try:
+            restored = restore_bookmark_to_session(
+                profiles(), working, profile_id=profile_id, bookmark_id=bookmark_id,
+                target_session_id=str(payload.target_session_id), **current,
+            )
+        except KeyError:
+            _reject(404, "not_found")
+        except (OSError, sqlite3.Error):
+            _reject(503, "memory_unavailable")
+        _audit_mutation(request, "bookmark.restore", resource_id=profile_id,
+                        after=bookmark_audit_summary(restored["bookmark"]))
+        return restored
+
+    @app.post("/v1/memory/profiles/{profile_id}/bookmarks/{bookmark_id}/reverify")
+    def reverify_bookmark(profile_id: _ProfileID, bookmark_id: str, payload: BookmarkReverifyInput, request: Request):
+        bookmark = memory_call(profile_id, "get_bookmark", bookmark_id)
+        as_of_date = payload.as_of_date or bookmark["as_of_date"]
+        root, current = bookmark_snapshot(payload.kb_version, as_of_date)
+        question_type = bookmark["research_context"].get("question_type")
+        qa_payload = QAInput(
+            question=bookmark["standalone_query"] or bookmark["original_query"],
+            question_type=question_type if question_type in ("auto", "fact", "compare", "summary") else "auto",
+            session_id=payload.target_session_id, kb_version=current["current_kb_version_id"],
+            as_of_date=as_of_date, retrieval_mode=payload.retrieval_mode, dry_run=payload.dry_run,
+            context_mode="profile_memory", profile_id=profile_id,
+        )
+        verified, finding = ask(qa_payload, request.state.request_id, mode=qa_mode(qa_payload),
+                                include_verified_finding=True, query_index_dir=root)
+        historical = evaluate_bookmark(bookmark, **current)
+        return bookmark_verification_receipt(historical, verified, finding=finding, catalog=current["current_catalog"])
 
     def memory_state(session_id, kb_version, as_of_date):
         session = sessions.get_session(session_id, recent=1)

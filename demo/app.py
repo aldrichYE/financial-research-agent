@@ -7,6 +7,7 @@ import os
 import sys
 import sqlite3
 import time
+from collections import Counter
 from dataclasses import dataclass
 from hashlib import sha256
 from ipaddress import ip_address
@@ -38,7 +39,10 @@ from financial_report_rag.retrieval.query_service import persist_query_record  #
 from financial_report_rag.service.audit import AuditWriter  # noqa: E402
 from financial_report_rag.service.context_mode import CONTEXT_MODES, ContextModeError, recap_session_findings  # noqa: E402
 from financial_report_rag.service.memory_store import (  # noqa: E402
-    ProfileMemoryStore, SessionWorkingMemory, evaluate_findings, validate_constraints, validate_profile_id,
+    BOOKMARK_PROGRESS, ProfileMemoryStore, SessionWorkingMemory, bookmark_source_fields,
+    bookmark_verification_receipt, evaluate_bookmark, evaluate_findings, extract_memory_proposals,
+    make_verified_finding, resolve_bookmark_snapshot, restore_bookmark_to_session, validate_constraints,
+    validate_profile_id,
 )
 from financial_report_rag.service.session_store import SessionConflict, SessionStore, persist_session_turn  # noqa: E402
 
@@ -344,6 +348,7 @@ def render_agent_loop(trace):
 
 def render_result(result: dict) -> None:
     """渲染一次问答结果。"""
+    render_proposal_receipt(result)
     if result.get("index_identity"):
         render_index_identity(result["index_identity"])
     if result.get("rollout_bucket") in {"stable", "canary", "pinned"}:
@@ -714,7 +719,10 @@ def _render_session_panel(api=None, api_key="", *, context_mode="stateless"):
         sessions = store.list_sessions() if store is not None else []
     else:
         sessions = api("GET", "/v1/sessions")
-    names = {item["session_id"]: item["title"] for item in sessions}
+    title_counts = Counter(item["title"] for item in sessions)
+    names = {item["session_id"]: (f"{item['title']} · {item['session_id'][:8]}"
+                                  if title_counts[item["title"]] > 1 else item["title"])
+             for item in sessions}
     with st.expander("多轮会话", expanded=True):
         label = "当前会话"
         session_id = st.selectbox(label, [None, *names], key=f"session_selector_{suffix}",
@@ -759,6 +767,11 @@ def render_memory_audit(data):
         st.json(data.get("memory_applied") or {}, expanded=False)
 
 
+def render_proposal_receipt(result):
+    if proposals := result.get("memory_proposals"):
+        st.caption(f"此问有 {len(proposals)} 项待确认的记忆提议，可在记忆与研究白板中处理。")
+
+
 def render_recap(recap):
     st.caption(f"汇总状态 · {recap['status']}")
     st.markdown(recap["answer"])
@@ -777,13 +790,92 @@ def _refresh_memory_view(message):
     st.rerun()
 
 
-def _render_profile_editor(profile_id, api, namespace):
-    profiles = (ProfileMemoryStore(os.getenv("FINANCIAL_RAG_MEMORY_DB") or ROOT / "work/service/memory.sqlite")
-                if api is None else None)
-    profile_segment = profile_id.replace(".", "%2E") if profile_id in {".", ".."} else profile_id
-    path = f"/v1/memory/profiles/{profile_segment}"
+_MEMORY_LABELS = {"watchlist_companies": "关注公司", "default_statement_scope": "默认口径",
+                  "default_display_unit": "默认展示单位", "default_metrics": "常用指标", "explicit_notes": "研究备注"}
+_SCOPE_LABELS = {None: "跟随本次问答", "consolidated": "合并", "parent": "母公司"}
+_UNIT_LABELS = {"auto": "原始单位", "yuan": "元", "yi_yuan": "亿元"}
+
+
+def _memory_display(memory_type, value):
+    if memory_type == "default_statement_scope":
+        return _SCOPE_LABELS[value]
+    if memory_type == "default_display_unit":
+        return _UNIT_LABELS[value]
+    if memory_type == "default_metrics":
+        return "、".join(METRIC_LABELS[code] for code in value)
+    return "\n".join(value)
+
+
+def _memory_value_editor(memory_type, value, key):
+    if memory_type == "default_statement_scope":
+        scopes = ["consolidated", "parent"]
+        return st.selectbox("记忆值", scopes, index=scopes.index(value), format_func=_SCOPE_LABELS.__getitem__, key=key)
+    if memory_type == "default_display_unit":
+        units = list(_UNIT_LABELS)
+        return st.selectbox("记忆值", units, index=units.index(value), format_func=_UNIT_LABELS.__getitem__, key=key)
+    if memory_type == "default_metrics":
+        return st.multiselect("记忆值", list(METRIC_LABELS), default=value, format_func=METRIC_LABELS.__getitem__, key=key)
+    if memory_type == "watchlist_companies":
+        return _split_companies(st.text_input("记忆值（公司逗号分隔）", ", ".join(value), key=key))
+    return [line.strip() for line in st.text_area("记忆值（每行一条）", "\n".join(value), key=key).splitlines()
+            if line.strip()]
+
+
+def _render_memory_lifecycle(profile_id, profiles, api, path, namespace, proposals, memories):
+    def mutate(method, endpoint, action, item_id, message, **body):
+        if api is None:
+            action(profile_id, item_id, **body, audit_context={"actor": "streamlit", "method": method,
+                                                               "path": endpoint,
+                                                               "status_code": 204 if method == "DELETE" else 200})
+        else:
+            api(method, endpoint, **body)
+        _refresh_memory_view(message)
+
+    pending = [proposal for proposal in proposals if proposal["status"] == "pending"]
+    if pending:
+        st.markdown("**待确认的记忆提议**")
+    for proposal in pending:
+        proposal_id, memory_type = proposal["proposal_id"], proposal["memory_type"]
+        key = f"{namespace}_{proposal_id}"
+        endpoint = f"{path}/proposals/{proposal_id}"
+        st.caption(_MEMORY_LABELS[memory_type])
+        st.text(_memory_display(memory_type, proposal["value"]))
+        confirm, reject = st.columns(2)
+        if confirm.button("确认", key=f"confirm_{key}"):
+            mutate("POST", endpoint + "/confirm", profiles.confirm_proposal if profiles else None,
+                   proposal_id, "已确认长期记忆。")
+        if reject.button("拒绝", key=f"reject_{key}"):
+            mutate("POST", endpoint + "/reject", profiles.reject_proposal if profiles else None,
+                   proposal_id, "已拒绝记忆提议。")
+    if memories:
+        st.markdown("**已确认的长期记忆**")
+    for memory in memories:
+        memory_id, memory_type = memory["memory_id"], memory["memory_type"]
+        endpoint = f"{path}/memories/{memory_id}"
+        key = f"{namespace}_{memory_id}"
+        active = memory["status"] == "active"
+        st.caption(f"{_MEMORY_LABELS[memory_type]} · {'生效' if active else '已撤销'}")
+        if active:
+            with st.form(f"edit_memory_{key}"):
+                value = _memory_value_editor(memory_type, memory["value"], f"value_{key}")
+                update = st.form_submit_button("更新")
+            if update:
+                mutate("PUT", endpoint, profiles.update_memory if profiles else None,
+                       memory_id, "已更新长期记忆。", value=value)
+            if st.button("撤销", key=f"revoke_{key}"):
+                mutate("POST", endpoint + "/revoke", profiles.revoke_memory if profiles else None,
+                       memory_id, "已撤销长期记忆。")
+        else:
+            st.text(_memory_display(memory_type, memory["value"]))
+        if st.button("删除", key=f"delete_{key}"):
+            mutate("DELETE", endpoint, profiles.delete_memory if profiles else None, memory_id, "已删除长期记忆。")
+
+
+def _render_profile_editor(profile_id, profiles, api, path, namespace, has_bookmarks):
     if api is None:
         profile = profiles.get_profile(profile_id)
+        proposals = profiles.list_proposals(profile_id)
+        memories = profiles.list_memories(profile_id, status="all")
     else:
         try:
             profile = api("GET", path)
@@ -791,19 +883,19 @@ def _render_profile_editor(profile_id, api, namespace):
             if error.status_code != 404:
                 raise
             profile = None
+        proposals = api("GET", f"{path}/proposals")
+        memories = api("GET", f"{path}/memories?status=all")
     profile_data = profile or {}
     scope_options = [None, "consolidated", "parent"]
-    scope_labels = {None: "跟随本次问答", "consolidated": "合并", "parent": "母公司"}
-    unit_options = ["auto", "yuan", "yi_yuan"]
-    unit_labels = {"auto": "原始单位", "yuan": "元", "yi_yuan": "亿元"}
+    unit_options = list(_UNIT_LABELS)
     with st.form(f"profile_preferences_{namespace}"):
         st.markdown("**长期偏好**")
         watchlist = st.text_input("关注公司（逗号分隔）", ", ".join(profile_data.get("watchlist_companies", [])))
         scope = st.selectbox("默认口径", scope_options, index=scope_options.index(profile_data.get("default_statement_scope")),
-                             format_func=scope_labels.__getitem__)
+                             format_func=_SCOPE_LABELS.__getitem__)
         unit = st.selectbox("默认展示单位", unit_options,
                             index=unit_options.index(profile_data.get("default_display_unit") or "auto"),
-                            format_func=unit_labels.__getitem__)
+                            format_func=_UNIT_LABELS.__getitem__)
         metrics = st.multiselect("常用指标", list(METRIC_LABELS), default=profile_data.get("default_metrics", []),
                                  format_func=METRIC_LABELS.__getitem__)
         notes = st.text_area("研究偏好备注（每行一条）", "\n".join(profile_data.get("explicit_notes", [])))
@@ -817,12 +909,14 @@ def _render_profile_editor(profile_id, api, namespace):
         else:
             api("PUT", path, **payload)
         _refresh_memory_view("已保存长期偏好。")
-    if st.button("遗忘此 Profile", key=f"forget_profile_{namespace}", disabled=profile is None):
+    if st.button("遗忘此 Profile", key=f"forget_profile_{namespace}",
+                 disabled=profile is None and not proposals and not memories and not has_bookmarks):
         if api is None:
             profiles.delete_profile(profile_id)
         else:
             api("DELETE", path)
-        _refresh_memory_view("已删除此 Profile 的长期偏好。")
+        _refresh_memory_view("已删除此 Profile 的长期偏好与研究书签。")
+    _render_memory_lifecycle(profile_id, profiles, api, path, namespace, proposals, memories)
 
 
 def _render_working_board(session, store, api, *, version, pinned_version, as_of_date):
@@ -888,10 +982,151 @@ def _render_working_board(session, store, api, *, version, pinned_version, as_of
         recap = (recap_session_findings(memory["pinned_findings"], version, cutoff)
                  if api is None else api("POST", f"{path}/recap", **params))
         render_recap(recap)
+    return memory
+
+
+def _reverify_local_bookmark(bookmark, profiles, board, session, resolved, catalog, *, as_of_date,
+                             retrieval_mode, dry_run, model, timeout):
+    directory, _, version = resolved
+    identity = read_index_identity(directory, _resolved=resolved)
+    config = DemoConfig(index_dir=identity["index_dir"], bm25_path=identity["bm25_path"],
+                        index_identity=identity["identity_id"], retrieval_mode=retrieval_mode)
+    session_id = session["session_id"] if session else None
+    memory = {"profile_id": bookmark["profile_id"], "profile": profiles.get_effective_profile(bookmark["profile_id"])}
+    if session_id:
+        state = board.get(session_id)
+        memory.update(history=[turn for turn in session["turns"][-3:] if turn.get("kb_version_id") == version],
+                      constraints=state["session_constraints"], findings=state["pinned_findings"])
+    cutoff = as_of_date or bookmark["as_of_date"]
+    question_type = bookmark["research_context"].get("question_type")
+    if question_type not in ("auto", "fact", "compare", "summary"):
+        question_type = "auto"
+    request_id = uuid4().hex
+    result, _ = answer_question(
+        lambda: load_retriever(config), bookmark["standalone_query"] or bookmark["original_query"], question_type,
+        index_identity=identity, client_factory=lambda: build_client(
+            os.getenv("DEEPSEEK_API_KEY", ""), FLASH_BASE_URL, model, float(timeout), DEFAULT_MAX_TOKENS,
+        ),
+        dry_run=dry_run, as_of_date=cutoff, session_id=session_id, context_mode="profile_memory",
+        memory_context=memory, request_id=request_id,
+    )
+    historical = evaluate_bookmark(bookmark, current_kb_version_id=version,
+                                   current_as_of_date=cutoff, current_catalog=catalog)
+    finding = make_verified_finding(result, as_of_date=result.get("effective_as_of_date", cutoff))
+    return bookmark_verification_receipt(historical, {**result, "request_id": request_id},
+                                         finding=finding, catalog=catalog)
+
+
+def _render_bookmarks(profile_id, profiles, board, api, path, namespace, bookmarks, session, findings, *,
+                      index_dir, resolved, catalog, params, retrieval_mode, dry_run, model, timeout):
+    st.markdown("### 跨会话研究书签")
+    session_id = session["session_id"] if session else None
+    latest = findings[-1] if findings else None
+    choices = ["手动填写"] + (["最近一次已核验问答"] if latest else [])
+    source_choice = st.radio("书签来源", choices, index=len(choices) - 1,
+                             key=f"bookmark_source_{namespace}_{session_id}_{bool(latest)}")
+    use_run = source_choice == "最近一次已核验问答"
+    current_version = params.get("kb_version") or resolved[2]
+    cutoff = params.get("as_of_date")
+    with st.form(f"bookmark_create_{namespace}"):
+        title = st.text_input("书签标题", max_chars=160)
+        notes = st.text_area("新书签备注", max_chars=2000)
+        if use_run:
+            st.caption(f"已核验运行 {latest['run_id']} · {latest['kb_version_id']}")
+            source = {"source_session_id": session_id, "source_run_id": latest["run_id"]}
+        else:
+            original_query = st.text_area("书签研究问题", max_chars=4000)
+            with st.expander("书签研究范围"):
+                companies = st.text_input("书签公司（逗号分隔）")
+                periods = st.text_input("书签年份（逗号分隔）")
+                metrics = st.text_input("书签指标（逗号分隔）")
+                scope = st.selectbox("书签报表口径", [None, "consolidated", "parent"],
+                                     format_func=_SCOPE_LABELS.__getitem__)
+                unit = st.selectbox("书签展示单位", [None, *_UNIT_LABELS],
+                                    format_func=lambda value: _UNIT_LABELS.get(value, "未指定"))
+                version = current_version or st.text_input("书签知识库版本", max_chars=80)
+            source = {"original_query": original_query, "companies": _split_companies(companies),
+                      "metrics": _split_companies(metrics), "statement_scope": scope, "kb_version_id": version,
+                      "as_of_date": cutoff, "research_context": {"display_unit": unit} if unit else {}}
+        create = st.form_submit_button("保存书签")
+    audit = {"actor": "streamlit", "method": "POST", "path": "demo/bookmarks"}
+    if create:
+        if not use_run:
+            source["periods"] = [int(year) for year in _split_companies(periods)]
+        if api is not None:
+            api("POST", path, title=title, user_notes=notes, **source)
+        else:
+            if use_run:
+                source = bookmark_source_fields(board, session_id=session_id, run_id=latest["run_id"], index_dir=index_dir)
+            profiles.create_bookmark(profile_id, title=title, user_notes=notes, **source, audit_context=audit)
+        _refresh_memory_view("已保存研究书签。")
+    if not bookmarks:
+        st.caption("暂无研究书签。")
+    for bookmark in bookmarks:
+        bookmark_id = bookmark["bookmark_id"]
+        key = f"{namespace}_{bookmark_id}"
+        item_path = f"{path}/{bookmark_id}"
+        st.text(bookmark["title"])
+        if bookmark["requires_reverification"]:
+            st.warning("stale · 需要重新核验 · " + "、".join(bookmark["stale_reasons"]))
+        else:
+            st.caption("valid")
+        st.caption(f"历史快照 {bookmark['kb_version_id']} · 截止时点 {bookmark['as_of_date'] or '不限'}")
+        if summary := bookmark["verified_summary"]:
+            st.text("\n".join(summary))
+        with st.form(f"bookmark_edit_{key}"):
+            edit_title = st.text_input("修改书签标题", bookmark["title"], max_chars=160)
+            edit_notes = st.text_area("书签备注", bookmark["user_notes"], max_chars=2000)
+            progress = st.selectbox("书签进度", BOOKMARK_PROGRESS,
+                                    index=BOOKMARK_PROGRESS.index(bookmark["progress_status"]))
+            update = st.form_submit_button("更新书签")
+        if update:
+            updates = {"title": edit_title, "user_notes": edit_notes, "progress_status": progress}
+            if api is not None:
+                api("PUT", item_path, **updates)
+            else:
+                profiles.update_bookmark(profile_id, bookmark_id, **updates, audit_context={**audit, "method": "PUT"})
+            _refresh_memory_view("已更新研究书签。")
+        restore_col, verify_col, delete_col = st.columns(3)
+        if restore_col.button("恢复研究现场", key=f"bookmark_restore_{key}", disabled=session_id is None):
+            if api is not None:
+                restored = api("POST", f"{item_path}/restore", target_session_id=session_id, **params)
+            else:
+                restored = restore_bookmark_to_session(
+                    profiles, board, profile_id=profile_id, bookmark_id=bookmark_id, target_session_id=session_id,
+                    current_kb_version_id=resolved[2], current_as_of_date=cutoff, current_catalog=catalog,
+                    audit_context=audit,
+                )
+            message = "已恢复研究现场，证据仍为历史快照。"
+            if restored["bookmark"]["requires_reverification"]:
+                message += "书签已过期，需要重新核验。"
+            _refresh_memory_view(message)
+        if verify_col.button("重新检索核验", key=f"bookmark_reverify_{key}"):
+            with st.spinner("正在重新检索及核对证据..."):
+                if api is not None:
+                    receipt = api("POST", f"{item_path}/reverify", target_session_id=session_id,
+                                  retrieval_mode=retrieval_mode, dry_run=dry_run, **params)
+                else:
+                    receipt = _reverify_local_bookmark(
+                        bookmark, profiles, board, session, resolved, catalog, as_of_date=cutoff,
+                        retrieval_mode=retrieval_mode, dry_run=dry_run, model=model, timeout=timeout,
+                    )
+            verification = receipt["verification_result"]
+            st.markdown("**本次核验结果**")
+            if receipt["changed_from_snapshot"]:
+                st.info("本次核验的数值或证据与历史快照有变化。")
+            st.markdown(verification["answer"])
+            render_references(verification["references"] or verification.get("context_references", []))
+        if delete_col.button("删除书签", key=f"bookmark_delete_{key}"):
+            if api is not None:
+                api("DELETE", item_path)
+            else:
+                profiles.delete_bookmark(profile_id, bookmark_id, audit_context={**audit, "method": "DELETE"})
+            _refresh_memory_view("已删除研究书签。")
 
 
 def render_memory_panel(context_mode, profile_id, session, store, api, *, suffix,
-                        version, pinned_version, as_of_date):
+                        version, pinned_version, as_of_date, index_dir, retrieval_mode, dry_run, model, timeout):
     with st.expander("记忆与研究白板"):
         if message := st.session_state.pop("memory_flash", None):
             st.success(message)
@@ -901,17 +1136,40 @@ def render_memory_panel(context_mode, profile_id, session, store, api, *, suffix
         if context_mode == "profile_memory":
             if profile_id:
                 namespace = sha256(f"{suffix}:{profile_id}".encode()).hexdigest()[:12]
-                _render_profile_editor(profile_id, api, namespace)
+                profile_segment = profile_id.replace(".", "%2E") if profile_id in {".", ".."} else profile_id
+                path = f"/v1/memory/profiles/{profile_segment}"
+                params = {key: value for key, value in (("kb_version", pinned_version), ("as_of_date", as_of_date))
+                          if value is not None}
+                if api is None:
+                    profiles = ProfileMemoryStore(
+                        os.getenv("FINANCIAL_RAG_MEMORY_DB") or ROOT / "work/service/memory.sqlite")
+                    resolved, catalog = resolve_bookmark_snapshot(index_dir, pinned_version)
+                    bookmarks = [evaluate_bookmark(row, current_kb_version_id=resolved[2],
+                                                   current_as_of_date=as_of_date, current_catalog=catalog)
+                                 for row in profiles.list_bookmarks(profile_id)]
+                else:
+                    profiles, catalog = None, None
+                    resolved = (None, None, version)
+                    query = f"?{urlencode(params)}" if params else ""
+                    bookmarks = api("GET", f"{path}/bookmarks{query}")
+                _render_profile_editor(profile_id, profiles, api, path, namespace, bool(bookmarks))
             else:
                 st.info("请在侧栏填写 Profile ID。")
+        memory = {}
         if session is not None:
-            _render_working_board(session, store, api, version=version,
-                                  pinned_version=pinned_version, as_of_date=as_of_date)
+            memory = _render_working_board(session, store, api, version=version,
+                                           pinned_version=pinned_version, as_of_date=as_of_date)
         else:
             st.caption("选择或创建会话以使用研究白板。")
+        if context_mode == "profile_memory" and profile_id:
+            board = SessionWorkingMemory(store) if store is not None and api is None else None
+            _render_bookmarks(profile_id, profiles, board, api, f"{path}/bookmarks", namespace, bookmarks, session,
+                              memory.get("pinned_findings", []), index_dir=index_dir, resolved=resolved, catalog=catalog,
+                              params=params, retrieval_mode=retrieval_mode, dry_run=dry_run, model=model, timeout=timeout)
 
 
 def render_api_result(result, api):
+    render_proposal_receipt(result)
     show_session_rewrite(result.get("session_rewrite"))
     if result.get("kb_version_id"):
         st.caption(f"钉死版本：{result['kb_version_id']} · 向量后端：{result['vector_backend']}")
@@ -1098,7 +1356,7 @@ def main() -> None:
         unsafe_allow_html=True,
     )
 
-    identity, api, api_key, pinned_version = None, None, "", None
+    identity, api, api_key, pinned_version, selected_path = None, None, "", None, None
     with st.sidebar:
         st.header("运行配置")
         transport = st.selectbox("问答连接", ["本机直调", "FastAPI 服务"], key="qa_transport")
@@ -1229,7 +1487,9 @@ def main() -> None:
                 version, _, _ = ops.rollout.route(session["session_id"], pinned_version, previous_version=previous)
             try:
                 render_memory_panel(context_mode, profile_id, session, store, api, suffix=suffix,
-                                    version=version, pinned_version=pinned_version, as_of_date=as_of_date)
+                                    version=version, pinned_version=pinned_version, as_of_date=as_of_date,
+                                    index_dir=selected_path, retrieval_mode=retrieval_mode,
+                                    dry_run=dry_run, model=model, timeout=timeout)
             except (OSError, ValueError, KeyError, sqlite3.Error, httpx.HTTPError):
                 st.warning("记忆操作未完成，请核对截止时点、服务权限与会话状态。")
 
@@ -1336,9 +1596,9 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
             memory.update(history=[turn for turn in session["turns"][-3:]
                                    if turn.get("kb_version_id") == identity.get("kb_version_id")],
                           constraints=state["session_constraints"], findings=state["pinned_findings"])
-        if context_mode == "profile_memory":
+        if context_mode == "profile_memory" and profile_id:
             profiles = ProfileMemoryStore(os.getenv("FINANCIAL_RAG_MEMORY_DB") or ROOT / "work/service/memory.sqlite")
-            memory.update(profile_id=profile_id, profile=profiles.get_profile(profile_id))
+            memory.update(profile_id=profile_id, profile=profiles.get_effective_profile(profile_id))
     except (ValueError, OSError, KeyError, sqlite3.Error):
         st.warning("记忆暂不可用。")
         return
@@ -1376,12 +1636,29 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
         except (ValueError, OSError, sqlite3.Error):
             pass
     rewrite = result.get("session_rewrite")
+    turn = None
     if session and rewrite is not None and result.get("recap") is None:
         try:
-            persist_session_turn(store, session, rewrite, result, as_of_date=result.get("effective_as_of_date"),
-                                 trace_path=record_path, verified_result=result, record_memory=True)
+            turn = persist_session_turn(store, session, rewrite, result, as_of_date=result.get("effective_as_of_date"),
+                                        trace_path=record_path, verified_result=result, record_memory=True)
         except (SessionConflict, KeyError):
             st.warning("会话已更新，本次未写入会话历史。")
+    if context_mode == "profile_memory" and profile_id:
+        proposals = {}
+        try:
+            for candidate in extract_memory_proposals(query):
+                proposal = profiles.propose_memory(
+                    profile_id, **candidate, source_kind="user_utterance", source_session_id=session_id,
+                    source_turn_id=turn["turn_id"] if turn else None, source_run_id=result["run_id"],
+                    source_excerpt=query, audit_context={"request_id": request_id, "actor": "streamlit",
+                                                         "method": "POST", "path": "demo/qa"},
+                )
+                if proposal["status"] == "pending":
+                    proposals.setdefault(proposal["proposal_id"], proposal)
+        except (ValueError, OSError, sqlite3.Error):
+            st.warning("长期记忆提议写入未完成。")
+        if proposals:
+            result["memory_proposals"] = list(proposals.values())
     show_session_rewrite(rewrite)
     result.update(base_index_id=base_index_id, index_identity=identity, formatted=execution["formatted"] if execution else None,
                   coverage=record.get("coverage", {}), candidate_count=record.get("candidate_count_before_eligibility", 0),
