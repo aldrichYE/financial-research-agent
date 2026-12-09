@@ -326,7 +326,7 @@ class BookmarkAPIIntegrationTests(BookmarkFixture, unittest.TestCase):
     def test_strict_bearer_coverage_and_owner_isolation(self):
         self.assertIn("test_v44_cross_session_bookmarks", FORMAL_MODULES)
         with self.client() as client:
-            self.assertEqual(validate_route_auth_policy(client.app)["checked_routes"], 53)
+            self.assertEqual(validate_route_auth_policy(client.app)["checked_routes"], len(ROUTE_AUTH_POLICY))
             bookmark = self.verified_bookmark(client)
             target = self.session(client)
             for method, route in [(m, p) for m, p in ROUTE_AUTH_POLICY if "/bookmarks" in p]:

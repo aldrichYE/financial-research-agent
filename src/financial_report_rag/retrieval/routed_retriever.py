@@ -7,6 +7,7 @@ from contextvars import ContextVar
 import json
 import os
 import re
+import sqlite3
 import time
 from dataclasses import asdict, dataclass, field, replace
 from itertools import zip_longest
@@ -16,8 +17,10 @@ from typing import Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
+from ..data.company_identity import CompanyDirectory
+from ..graph.schema import GRAPH_STORE_NAME
 from ..request_context import RequestDisconnected, check_request_connected
-from .bm25_store import BM25Store, expand_bm25_query
+from .bm25_store import BM25Store, expand_bm25_query, is_table_chunk
 from .embeddings import (CloudEmbeddingError, EmbeddingConfig, FlagEmbeddingModel,
                          cloud_endpoint, embedding_config_from_manifest, is_cloud_embedding)
 from .index_identity import HYBRID_INDEX_SCHEMA, hybrid_embedding_config, resolve_snapshot
@@ -25,7 +28,7 @@ from .evidence import assess_query_coverage, registered_documents, remove_uncove
 from .hybrid_retriever import HybridSearchResult
 from .hybrid_retriever import FusionMethod, fuse_results
 from .hybrid_retriever import result_key
-from .parent_document import ParentDocumentStore, SearchLikeResult, expand_results_to_parents, structure_rejection
+from .parent_document import ParentDocumentStore, SearchLikeResult, expand_results_to_parents, parse_pages, structure_rejection
 from .query_rewrite import plan_query
 from .report_governance import ReportGovernanceError, index_version_metadata
 from .reranker import CloudRerankError, CloudReranker, CrossEncoderReranker, RerankConfig, RerankResult
@@ -77,6 +80,8 @@ class RoutedRetrieverConfig:
     vector_higher_is_better: bool = True
     retrieval_mode: Literal["bm25", "dense", "auto", "hybrid"] = "bm25"
     rerank_mode: Literal["off", "auto", "cloud"] | None = None
+    graph_mode: Literal["off", "auto", "on"] = "off"
+    graph_db_path: str | None = None
 
 
 @dataclass
@@ -92,12 +97,13 @@ class RoutedRetrievalOutput:
     trace: dict = field(default_factory=dict)
 
     @classmethod
-    def skipped_for_coverage(cls, query, question_type, mode, coverage):
+    def skipped_for_coverage(cls, query, question_type, mode, coverage, graph_mode="off"):
         trace = {key: coverage[key] for key in (
             "requested_years", "covered_years", "uncovered_years", "excluded_older_doc_ids", "query_statement_scope")}
         trace.update(query=query, retrieval_mode_requested=mode, retrieval_mode_actual="skipped",
                      fallback_reason=None, skipped_reason=coverage["code"], expanded_bm25_query=None,
-                     dense_candidates=[], bm25_candidates=[], selected_child_results=[])
+                     dense_candidates=[], bm25_candidates=[], selected_child_results=[],
+                     graph_retrieval=graph_receipt(graph_mode, "skipped_coverage"))
         return cls(query, question_type, "coverage_skipped", [], [], [], trace)
 
 
@@ -121,9 +127,18 @@ class EmbeddingUnavailableError(RuntimeError):
     """A retrieval error with an endpoint and diagnostic safe to share."""
 
 
+class GraphUnavailableError(RuntimeError):
+    pass
+
+
+def graph_receipt(mode, status):
+    return {"requested_mode": mode, "status": "off" if mode == "off" else status,
+            "triggers": [], "hops_traversed": 0, "added_chunk_ids": [], "paths": [], "elapsed_ms": 0.0}
+
+
 def retrieval_error_detail(exc: BaseException) -> str:
     """Describe known failures without exporting raw exception text or credentials."""
-    if isinstance(exc, (EmbeddingUnavailableError, CloudEmbeddingError, CloudRerankError, ReportGovernanceError,
+    if isinstance(exc, (EmbeddingUnavailableError, GraphUnavailableError, CloudEmbeddingError, CloudRerankError, ReportGovernanceError,
                         VectorStoreUnavailableError)):
         return str(exc)
     if isinstance(exc, HTTPError):
@@ -305,7 +320,19 @@ def _protect_table_prefix(ranked, tables, top_k: int, quota: int):
     return prefix + [hit for hit in ranked if result_key(hit.chunk) not in kept]
 
 
+def _protected_table_keys(hits, tables, limit, quota):
+    eligible = {result_key(hit.chunk) for hit in tables}
+    return set([result_key(hit.chunk) for hit in hits[:limit] if result_key(hit.chunk) in eligible][:quota])
+
+
 _REQUEST_CONFIG = ContextVar("routed_request_config", default=(None, None))
+_UNSET = object()
+_MISSING_GRAPH = "当前索引未配备财报知识图谱 graph.sqlite"
+_DATED_ISSUER = re.compile(
+    r"^(?:(?:请问|请说明|请给出|根据|依据|按照)\s*)?"
+    r"[“「]?(?P<issuer>[\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z0-9·]{1,29}?)[”」]?"
+    r"(?:的|在)?\s*20\d{2}\s*年(?:度)?(?:的|年报|财报|合并|母公司|营业收入|营业成本|净利润|附注)"
+)
 
 
 class RoutedRetriever:
@@ -323,6 +350,8 @@ class RoutedRetriever:
             raise ValueError("retrieval_mode must be bm25, dense, auto or hybrid")
         if self.config.rerank_mode not in {None, "off", "auto", "cloud"}:
             raise ValueError("rerank_mode must be off, auto or cloud")
+        if self.config.graph_mode not in {"off", "auto", "on"}:
+            raise ValueError("graph_mode must be off, auto or on")
         self.base_dir = Path(base_dir) if base_dir else Path.cwd()
         self.index_dir, self.kb_root, self.kb_version_id = resolve_snapshot(
             self._resolve_path(self.config.index_dir), self.config.kb_version)
@@ -336,6 +365,7 @@ class RoutedRetriever:
         if self.config.rerank_mode is None:
             self.config = replace(self.config, rerank_mode="auto" if self._is_cloud_index() else "off")
         self.metadata = load_chunk_metadata(self.index_dir / "chunks_meta.jsonl")
+        self._chunks_by_id = {chunk["chunk_id"]: chunk for chunk in self.metadata if chunk.get("chunk_id")}
         self.documents = registered_documents(self.metadata)
         self.embedder = None
         self.vector_store = None
@@ -345,7 +375,10 @@ class RoutedRetriever:
         self._local_rerank_lock = Lock()
         self._validated_vector_dimension = None
         self.bm25_store = BM25Store.load(self.bm25_path)
-        self.parent_store = ParentDocumentStore(self.metadata, structured=self._is_cloud_index() or bool(self.kb_version_id))
+        structured = self._is_cloud_index() or bool(self.kb_version_id)
+        self.parent_store = ParentDocumentStore(self.metadata, structured=structured)
+        self._graph_parent_store = self.parent_store if structured else None
+        self._graph_parent_lock = Lock()
         self._reranker: CrossEncoderReranker | None = None
 
     @property
@@ -358,33 +391,70 @@ class RoutedRetriever:
         self._config = config
 
     @contextmanager
-    def routing_options(self, *, retrieval_mode, rerank_mode=None):
+    def routing_options(self, *, retrieval_mode, rerank_mode=None, graph_mode=None, graph_db_path=_UNSET):
         """Select request modes while sharing the pinned snapshot's stores."""
-        options = replace(self.config, retrieval_mode=retrieval_mode,
-                          rerank_mode=rerank_mode if rerank_mode is not None else self.config.rerank_mode)
+        config = self.config
+        selected_graph_mode = config.graph_mode if graph_mode is None else graph_mode
+        if selected_graph_mode not in {"off", "auto", "on"}:
+            raise ValueError("graph_mode must be off, auto or on")
+        options = replace(config, retrieval_mode=retrieval_mode,
+                          rerank_mode=config.rerank_mode if rerank_mode is None else rerank_mode,
+                          graph_mode=selected_graph_mode,
+                          graph_db_path=config.graph_db_path if graph_db_path is _UNSET else graph_db_path)
         token = _REQUEST_CONFIG.set((self, options))
         try:
             yield
         finally:
             _REQUEST_CONFIG.reset(token)
 
+    def _resolve_graph_db_path(self):
+        override = self.config.graph_db_path
+        path = Path(override).expanduser().resolve() if override else self.index_dir / GRAPH_STORE_NAME
+        return path if path.is_file() else None
+
+    def assess_coverage(self, query, *, as_of_date=None, version_registry=None):
+        coverage = assess_query_coverage(
+            query, getattr(self, "metadata", []), inventory=getattr(self, "documents", None),
+            as_of_date=as_of_date, version_registry=version_registry,
+            version_metadata=getattr(self, "version_metadata", None))
+        if self.config.graph_mode == "off" or not coverage["allow_context"] or coverage.get("matched_doc_ids"):
+            return coverage
+        if coverage.get("company_match_status") == "ambiguous":
+            return {**coverage, "allow_context": False, "code": "company_ambiguous",
+                    "message": "公司名称匹配到多个发行人，请指定完整公司名称。"}
+        # Deprecated issuers are still in the catalog after all their chunks
+        # have been removed. Do not turn such a query into a corpus-wide search.
+        if self.kb_version_id and self.manifest.get("deprecated_doc_ids"):
+            catalog = json.loads((self.index_dir / "catalog.json").read_text(encoding="utf-8"))
+            deprecated = [{"companies": [row["company"]], "aliases": row.get("aliases", [])}
+                          for row in catalog.values() if row.get("status") == "deprecated"]
+            if CompanyDirectory(deprecated).match_query(query).companies:
+                return {**coverage, "allow_context": False, "code": "no_effective_report_version",
+                        "message": "所问公司在当前快照中没有有效财报。"}
+        if owner := _DATED_ISSUER.match(query.strip()):
+            issuer = owner["issuer"]
+            if issuer not in {"报告期", "本公司", "该公司", "截至", "比较", "对比", "披露", "查询"}:
+                return {**coverage, "allow_context": False, "code": "company_not_in_index",
+                        "message": f"当前索引没有登记所问公司 {issuer} 的财报。"}
+        return coverage
+
     def retrieve(self, query: str, question_type: str = "fact", *,
                  allowed_doc_ids: set[str] | None = None,
                  company_doc_ids: dict[str, set[str]] | None = None,
                  as_of_date=None, version_registry=None, _coverage=None) -> RoutedRetrievalOutput:
         kind = normalize_question_type(question_type)
-        scope = _coverage if _coverage is not None else assess_query_coverage(
-            query, getattr(self, "metadata", []), inventory=getattr(self, "documents", None),
-            as_of_date=as_of_date, version_registry=version_registry,
-            version_metadata=getattr(self, "version_metadata", None))
+        scope = _coverage if _coverage is not None else self.assess_coverage(
+            query, as_of_date=as_of_date, version_registry=version_registry)
         if not scope["allow_context"]:
-            return RoutedRetrievalOutput.skipped_for_coverage(query, kind, self.config.retrieval_mode, scope)
+            return RoutedRetrievalOutput.skipped_for_coverage(query, kind, self.config.retrieval_mode, scope,
+                                                                 self.config.graph_mode)
         if governance := scope.get("governance"):
             active = set(governance["active_doc_ids"])
             allowed_doc_ids = active if allowed_doc_ids is None else allowed_doc_ids & active
             if not allowed_doc_ids:
                 return RoutedRetrievalOutput.skipped_for_coverage(query, kind, self.config.retrieval_mode,
-                                                                 {**scope, "code": "no_effective_report_version"})
+                                                                 {**scope, "code": "no_effective_report_version"},
+                                                                 self.config.graph_mode)
         matched = scope.get("matched_doc_ids")
         if matched is not None:
             allowed_doc_ids = set(matched) if allowed_doc_ids is None else allowed_doc_ids & set(matched)
@@ -405,6 +475,9 @@ class RoutedRetriever:
 
     def _retrieve(self, query, kind, allowed_doc_ids, groups, coverage, actual, fallback_reason=None):
         route_started = time.perf_counter()
+        if actual in {"dense", "hybrid"} and self.config.graph_mode == "on" and self._resolve_graph_db_path() is None:
+            # Check required local resources before a strict request can call the embedding backend.
+            raise GraphUnavailableError(_MISSING_GRAPH)
         grouped = len(groups) >= 2
         scopes = list(groups.values()) if grouped else [allowed_doc_ids]
         candidate_top_k = max_candidate_top_k(self.route_config)
@@ -442,8 +515,8 @@ class RoutedRetriever:
         if cloud:
             dense = _annotate_hits(dense, self.parent_store)
         blocked = {}
-        def structurally_eligible(hits):
-            if not advanced:
+        def structurally_eligible(hits, *, check=advanced):
+            if not check:
                 return hits
             kept = []
             for hit in hits:
@@ -533,13 +606,17 @@ class RoutedRetriever:
                 general_slots[index] = _general_candidates(
                     store, dense, scope, [*(expand_bm25_query(sub) for sub in subqueries), bm25_query], self.parent_store)
             for targeted, tables, quota, limit in zip(targeted_slots, table_slots, quotas, slot_targets, strict=True):
-                table_ids = {result_key(hit.chunk) for hit in tables}
-                top_tables = [result_key(hit.chunk) for hit in targeted[:limit] if result_key(hit.chunk) in table_ids]
-                protected_keys.append(set(top_tables[:quota]))
+                protected_keys.append(_protected_table_keys(targeted, tables, limit, quota))
             fused_slots = [
                 _unique_candidates([*targeted[:limit], *structurally_eligible(general), *targeted[limit:]])
                 for targeted, general, limit in zip(targeted_slots, general_slots, slot_targets, strict=True)
             ]
+        graph = graph_receipt(self.config.graph_mode, "not_configured")
+        graph_keys = set()
+        if self.config.graph_mode != "off":
+            fused_slots, graph, graph_keys, protected_keys = self._expand_graph_slots(
+                query, kind, fused_slots, scopes, slot_targets, table_slots, quotas, protected_keys,
+                report_weights, statement_scope, structurally_eligible)
         fused = [replace(item, rank=rank) for rank, item in enumerate(_interleave(fused_slots), start=1)]
         retrieval_ms = (time.perf_counter() - retrieval_started) * 1000
         trace = {"schema": "financial.routed_query_trace.v1", "query": query, "question_type": kind,
@@ -548,7 +625,7 @@ class RoutedRetriever:
                  "config": asdict(self.config), "route_config": asdict(self.route_config),
                  "candidate_top_k": candidate_top_k,
                  "retrieval_mode_requested": self.config.retrieval_mode, "retrieval_mode_actual": actual,
-                 "fallback_reason": fallback_reason,
+                 "fallback_reason": fallback_reason, "graph_retrieval": graph,
                  "requested_years": coverage["requested_years"],
                  "covered_years": coverage["covered_years"], "uncovered_years": coverage["uncovered_years"],
                  "expanded_bm25_query": bm25_query, "table_quotas": quotas,
@@ -571,6 +648,8 @@ class RoutedRetriever:
                      targeted_candidates=trace_results(_interleave(targeted_slots)),
                      general_candidates=trace_results(_interleave(general_slots)),
                      structural_rejections=list(blocked.values()))
+        if graph["elapsed_ms"] > 0:
+            trace["stage_elapsed_ms"]["graph"] = graph["elapsed_ms"]
         rerank = []
         if cloud:
             try:
@@ -594,13 +673,13 @@ class RoutedRetriever:
         trace.update(hybrid_results=trace_results(fused), rerank_results=trace_results(rerank))
         protected_tables = []
         if dual_channel and (kind == "summary" or rerank_compare):
-            table_keys = {result_key(hit.chunk) for tables, quota in zip(table_slots, quotas, strict=True)
-                          for hit in tables[:quota]}
+            table_keys = (set().union(*protected_keys) if graph_keys else {
+                result_key(hit.chunk) for tables, quota in zip(table_slots, quotas, strict=True) for hit in tables[:quota]})
             protected_tables = [hit for hit in fused if result_key(hit.chunk) in table_keys]
         parent_started = time.perf_counter()
         final = route_results(kind, fused, rerank, self.parent_store, self.route_config,
                               trace=trace, compare_without_rerank=not rerank_compare,
-                              protected_tables=protected_tables)
+                              protected_tables=protected_tables, graph_keys=graph_keys)
         trace["stage_elapsed_ms"]["retrieval"] += (time.perf_counter() - parent_started) * 1000
         if grouped:
             strategy = f"{actual}_company_slots_parent_window{self.route_config.parent_window_pages}"
@@ -609,6 +688,123 @@ class RoutedRetriever:
         else:
             strategy = strategy_name(kind, self.route_config, mode=actual)
         return RoutedRetrievalOutput(query, kind, strategy, final, fused, rerank, trace)
+
+    def _expand_graph_slots(self, query, kind, slots, scopes, targets, table_slots, quotas, protected,
+                            report_weights, statement_scope, structurally_eligible):
+        from ..graph.retriever import GraphRetriever
+
+        mode = self.config.graph_mode
+        receipt = graph_receipt(mode, "not_configured")
+        graph_keys = set()
+        started = time.perf_counter()
+        try:
+            path = self._resolve_graph_db_path()
+            if path is None:
+                if mode == "on":
+                    raise GraphUnavailableError(_MISSING_GRAPH)
+                return slots, receipt, graph_keys, protected
+            check_request_connected()
+            graph = GraphRetriever(path)
+            activated, receipt["triggers"] = graph.should_activate(query, question_type=kind, mode=mode)
+            receipt["status"] = "skipped_no_trigger"
+            if activated:
+                slots, graph_keys, protected = self._merge_graph_slots(
+                    graph, query, slots, scopes, targets, table_slots, quotas, protected,
+                    report_weights, statement_scope, structurally_eligible, receipt)
+                receipt["status"] = "applied" if graph_keys else "no_new_candidates"
+        except (GraphUnavailableError, OSError, sqlite3.Error) as exc:
+            failure = exc if isinstance(exc, GraphUnavailableError) else GraphUnavailableError("无法读取财报知识图谱 graph.sqlite")
+            receipt.update(status="unavailable", elapsed_ms=(time.perf_counter() - started) * 1000)
+            failure.retrieval_trace = {"graph_retrieval": receipt, "stage_elapsed_ms": {"graph": receipt["elapsed_ms"]}}
+            if failure is exc:
+                raise
+            raise failure from exc
+        receipt["elapsed_ms"] = (time.perf_counter() - started) * 1000
+        return slots, receipt, graph_keys, protected
+
+    def _merge_graph_slots(self, graph, query, slots, scopes, targets, table_slots, quotas, protected,
+                           report_weights, statement_scope, structurally_eligible, receipt):
+        with self._graph_parent_lock:
+            if self._graph_parent_store is None:
+                self._graph_parent_store = ParentDocumentStore(self.metadata, structured=True)
+        if not protected and table_slots:
+            protected = [
+                _protected_table_keys(hits, tables, limit, quota)
+                for hits, tables, limit, quota in zip(slots, table_slots, targets, quotas, strict=True)
+            ]
+        protected = protected or [set() for _ in slots]
+        merged, graph_keys = [], set()
+        preferred_scope = "parent" if statement_scope == "parent_explicit" else "consolidated"
+        for hits, scope, limit, tables in zip(slots, scopes, targets, protected, strict=True):
+            check_request_connected()
+            seeds = hits[:limit]
+            expanded = graph.expand(query, seed_chunks=[hit.chunk for hit in seeds], allowed_doc_ids=scope,
+                                    statement_scope=statement_scope, max_hops=2,
+                                    max_chunks=min(4, max(2, limit // 2)))
+            receipt["hops_traversed"] = max(receipt["hops_traversed"], expanded["hops_traversed"])
+            candidates = expanded["candidate_chunks"]
+            primary_weight = 0.0
+            if report_weights:
+                report_ids = scope if scope is not None else {
+                    *(hit.chunk.get("doc_id") for hit in seeds),
+                    *(candidate["doc_id"] for candidate in candidates),
+                }
+                primary_weight = max((report_weights.get(doc_id, 0.0) for doc_id in report_ids), default=0.0)
+            matched_seed_ids = set(expanded.get("seed_chunk_ids", []))
+            primary_table_keys = {
+                result_key(hit.chunk) for hit in seeds
+                if primary_weight > 0 and report_weights.get(hit.chunk.get("doc_id"), 0.0) == primary_weight
+                and hit.chunk.get("chunk_id") in matched_seed_ids and is_table_chunk(hit.chunk)
+            }
+            keep_head = max(len(tables), 2 if limit >= 4 else 1)
+            protected_head = tables | primary_table_keys
+            head = _unique_candidates([
+                *seeds[:keep_head], *(hit for hit in seeds if result_key(hit.chunk) in protected_head),
+            ])
+            eligible_keys = {result_key(hit.chunk) for hit in seeds}
+            additions = []
+            note_detail = "note_detail" in expanded.get("triggers", [])
+            added_detail_table = False
+            for candidate in sorted(candidates, key=lambda candidate: (
+                -report_weights.get(candidate["doc_id"], 0.0),
+                "NOTE_DETAIL_CHUNK" not in candidate["edge_types"],
+                not is_table_chunk(self._chunks_by_id.get(candidate["chunk_id"], {})),
+                -candidate["score"],
+            )):
+                if len(head) + len(additions) >= limit:
+                    break
+                if primary_weight > 0 and report_weights.get(candidate["doc_id"], 0.0) < primary_weight:
+                    continue
+                chunk = self._chunks_by_id.get(candidate["chunk_id"])
+                if (chunk is None or (scope is not None and chunk.get("doc_id") not in scope)
+                        or chunk.get("doc_id") != candidate["doc_id"]
+                        or chunk.get("source_sha256") != candidate.get("source_sha256")
+                        or candidate["physical_page"] not in parse_pages(chunk.get("pages"))):
+                    continue
+                chunk = self._graph_parent_store.annotate(chunk)
+                chunk_scope = chunk.get("effective_statement_scope") or chunk.get("statement_scope") or "unspecified"
+                if chunk_scope not in {preferred_scope, "unspecified"}:
+                    continue
+                edge_types = candidate["edge_types"]
+                detail = "NOTE_DETAIL_CHUNK" in edge_types
+                table = is_table_chunk(chunk)
+                if (note_detail and primary_table_keys and not added_detail_table
+                        and "CITES_NOTE" in edge_types and not detail and not table):
+                    continue
+                hit = HybridSearchResult(score=candidate["score"], rank=0, chunk=chunk)
+                key = result_key(chunk)
+                if key in eligible_keys or not structurally_eligible([hit], check=True):
+                    continue
+                eligible_keys.add(key)
+                additions.append(hit)
+                added_detail_table |= detail and table
+                if key not in graph_keys:
+                    graph_keys.add(key)
+                    receipt["added_chunk_ids"].append(candidate["chunk_id"])
+                    receipt["paths"].append({name: candidate[name] for name in (
+                        "chunk_id", "doc_id", "physical_page", "hop_count", "edge_types", "path_summary")})
+            merged.append(_unique_candidates([*head, *additions, *hits]) if additions else hits)
+        return merged, graph_keys, protected
 
     def _cloud_rerank(self, query, actual, fused, slots, targets, quotas, protected, statement_scope):
         mode = self.config.rerank_mode or "off"
@@ -859,6 +1055,7 @@ def route_results(
     *,
     compare_without_rerank: bool = False,
     protected_tables: list[HybridSearchResult] | None = None,
+    graph_keys: set | None = None,
 ) -> list[SearchLikeResult]:
     """根据问题类型返回最终检索结果。"""
     question_type = normalize_question_type(question_type)
@@ -879,6 +1076,12 @@ def route_results(
         selected = [replace(hit, rank=rank) for rank, hit in enumerate(selected, start=1)]
     if trace is not None:
         trace["selected_child_results"] = trace_results(selected)
+    graph_children = []
+    if graph_keys:
+        # A graph edge authorizes one pinned chunk. A page/window join could
+        # bring in same-page material outside its validated statement scope.
+        graph_children = [hit for hit in selected if result_key(hit.chunk) in graph_keys]
+        selected = [hit for hit in selected if result_key(hit.chunk) not in graph_keys]
     expanded = expand_results_to_parents(
         selected,
         parent_store=parent_store,
@@ -887,6 +1090,14 @@ def route_results(
         max_chars=config.parent_max_chars,
         top_k=None,
     )
+    if graph_children:
+        for hit in graph_children:
+            child = replace(hit)
+            child._context_input_rank = hit.rank
+            expanded.append(child)
+        expanded.sort(key=lambda hit: hit._context_input_rank)
+        for rank, hit in enumerate(expanded, 1):
+            hit.rank = rank
     if trace is not None:
         trace["parent_results"] = trace_results(expanded)
     return expanded
