@@ -197,6 +197,8 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
                  if isinstance(sanitized, str) and isinstance(expanded, str) and expanded.startswith(sanitized) else [])
     plan = raw.get("rewrite_plan")
     broad_query = observed.get("broad_query") or raw.get("broad_query")
+    pre_generation_eval = result.get("pre_generation_eval") or observed.get("pre_generation_eval")
+    dynamic_threshold = raw.get("dynamic_threshold")
     clarification = result.get("clarification")
     fact_layer = result.get("fact_layer")
     document_query = (fact_layer or {}).get("dual_engine", {}).get("query")
@@ -337,6 +339,8 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
                            "created_at": datetime.now(timezone.utc).isoformat(), "question_id": question_id,
                            "metadata": {**pin, **session, **({"request_id": request_id} if request_id else {})},
                            **pin, "stages": stages,
+                           **({"pre_generation_eval": pre_generation_eval} if pre_generation_eval else {}),
+                           **({"dynamic_threshold": dynamic_threshold} if dynamic_threshold else {}),
                            **({"broad_query": broad_query} if broad_query else {}),
                            **({"fact_layer": fact_layer} if fact_layer is not None else {})})
 

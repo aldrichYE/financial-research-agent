@@ -448,6 +448,11 @@ def _supports_request_id(fn) -> bool:
     )
 
 
+def _has_readback_failure(formatted):
+    return any(item.get("action") == "skip_whole_evidence" and item.get("code") != "evidence_over_budget"
+               or item.get("code") == "missing_evidence_text" for item in formatted.skipped)
+
+
 def answer_from_evidence(query, question_type, execution, *, client_factory, dry_run=False, summary_config=None,
                          answer_engine=None, request_id=None):
     """Answer using exactly the formatted sources returned by run_evidence_query."""
@@ -463,8 +468,7 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
     result["scope"]["sources"] = [{k: ref.get(k) for k in ("ref_id", "source", "pages")} for ref in fmt.references]
     if not coverage.get("allow_context", True):
         return _unavailable(result, coverage["message"])
-    if any(s.get("action") == "skip_whole_evidence" and s.get("code") != "evidence_over_budget"
-           or s.get("code") == "missing_evidence_text" for s in fmt.skipped):
+    if _has_readback_failure(fmt):
         return _error(result, "readback", "来源回读失败，无法验证本次证据。")
     sources = {c.index: c.text for c in fmt.contexts if c.text.strip()}
     if not fmt.text.strip() or not sources:
@@ -597,8 +601,9 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
                     context_mode="stateless", memory_context=None, request_id=None, graph_mode_requested="off",
                     use_fact_layer=True):
     """Run a scoped query. Evidence consumers may bypass the audited fact shortcut."""
-    from ..agent.bounded_agent import run_bounded_agent, validate_agent_options
+    from ..agent.bounded_agent import correct_pre_generation_evidence, run_bounded_agent, validate_agent_options
     from ..facts.answer_path import compose_fact_answer, explanation_coverage, run_fact_query
+    from ..retrieval.evidence_evaluator import evaluate_retrieved_evidence
     from ..retrieval.index_identity import read_index_identity, snapshot_trace_fields
     from ..retrieval.query_rewrite import analyze_broad_query, bind_broad_coverage, correct_financial_typos
     from ..retrieval.routed_retriever import RoutedRetriever, RoutedRetrieverConfig
@@ -614,6 +619,7 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
     elif kb_version is not None:
         raise ValueError("kb_version 需要 KB 根目录")
     observation = {"progress": progress} if progress else {}
+    pre_generation_traces = []
     query, typo_corrections = correct_financial_typos(query)
     if typo_corrections:
         observation["typo_corrections"] = typo_corrections
@@ -664,9 +670,42 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
             })
         return finish(result, None)
 
+    def search(followup, coverage, observed):
+        return run_evidence_query(retriever, followup, question_type, index_identity=index_identity,
+                                  question_id=question_id, context_config=context_config, observation=observed,
+                                  request_id=request_id, _fixed_coverage=coverage)
+
+    def precheck(stage_query, execution):
+        nonlocal pre_generation_traces
+        coverage, formatted = execution["coverage"], execution["formatted"]
+        raw = execution["record"].get("retrieval_trace") or {}
+        receipt = evaluate_retrieved_evidence(stage_query, coverage, formatted, raw, question_type=question_type)
+        observation["pre_generation_eval"] = receipt
+        if dry_run or not coverage.get("allow_context", True) or _has_readback_failure(formatted):
+            return execution, None
+        if receipt["action"] == "short_circuit_insufficient":
+            result = _base_result(stage_query, question_type, index_identity)
+            reason = receipt["reason"]
+            result.update(status="not_found", answer=reason, missing=[reason])
+            return execution, result
+        if (receipt["action"] == "corrective_retrieve" and agent_mode == "auto" and max_agent_steps > 0
+                and raw.get("retrieval_mode_actual") != "bm25_fallback" and not raw.get("fallback_reason")
+                and (raw.get("cloud_rerank") or {}).get("status") != "fallback"):
+            execution, pre_generation_traces = correct_pre_generation_evidence(
+                execution, receipt, query=stage_query, search=search, snapshot=snapshot)
+        return execution, None
+
+    def attach_evidence_receipts(result, execution):
+        if pre_eval := observation.get("pre_generation_eval"):
+            result["pre_generation_eval"] = _safe_snapshot(pre_eval)
+        if execution and (threshold := execution["record"]["retrieval_trace"].get("dynamic_threshold")):
+            result["dynamic_threshold"] = _safe_snapshot(threshold)
+        return result
+
     def finish(result, execution, answer_ms=None):
         check_request_connected()
         with_display(result)
+        attach_evidence_receipts(result, execution)
         requested_graph = observation.get("graph_mode_requested", graph_mode_requested)
         if requested_graph != "off":
             record = execution["record"] if execution else {}
@@ -679,22 +718,21 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
         if execution:
             execution["record"].update(run_id=trace["run_id"], pipeline_trace=trace)
 
-        def search(followup, coverage, observed):
-            return run_evidence_query(retriever, followup, question_type, index_identity=index_identity,
-                                      question_id=question_id, context_config=context_config, observation=observed,
-                                      request_id=request_id, _fixed_coverage=coverage)
-
         def answer(merged):
-            return with_display(answer_from_evidence(query, question_type, merged, client_factory=client_factory,
-                                                    summary_config=summary_config, answer_engine=result.get("answer_engine"),
-                                                    request_id=request_id))
+            outcome = answer_from_evidence(query, question_type, merged, client_factory=client_factory,
+                                           summary_config=summary_config, answer_engine=result.get("answer_engine"),
+                                           request_id=request_id)
+            return attach_evidence_receipts(with_display(outcome), merged)
 
-        if result.get("fact_layer") is None and (memory is None or memory.shortcut is None):
+        document_answer = result.get("fact_layer") is None and (memory is None or memory.shortcut is None)
+        if document_answer or pre_generation_traces:
             if progress:
-                progress("agent", "evaluating" if agent_mode == "auto" and not dry_run else "skipped")
+                progress("agent", "evaluating" if document_answer and agent_mode == "auto" and not dry_run else "skipped")
             result, execution = run_bounded_agent(
-                result, execution, query=query, agent_mode=agent_mode, max_agent_steps=max_agent_steps,
-                dry_run=dry_run, search=search, answer=answer, snapshot=snapshot)
+                result, execution, query=query, agent_mode=agent_mode if document_answer else "off",
+                max_agent_steps=max(0, max_agent_steps - int(bool(pre_generation_traces))),
+                dry_run=dry_run, search=search, answer=answer, snapshot=snapshot,
+                pre_generation_traces=pre_generation_traces)
         if broad := observation.get("broad_query"):
             result["broad_query"] = broad
             result["follow_up_suggestions"] = broad["follow_up_suggestions"]
@@ -771,8 +809,10 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
                                                observation=observation, as_of_date=cutoff,
                                                version_registry=version_registry, request_id=request_id,
                                                _fixed_coverage=coverage)
-                narrative = answer_from_evidence(target["query"], "fact", execution, client_factory=client_factory,
-                                                 dry_run=dry_run, answer_engine="grounded", request_id=request_id)
+                execution, narrative = precheck(target["query"], execution)
+                if narrative is None:
+                    narrative = answer_from_evidence(target["query"], "fact", execution, client_factory=client_factory,
+                                                     dry_run=dry_run, answer_engine="grounded", request_id=request_id)
                 unavailable = bool(narrative.get("error"))
             except RequestDisconnected:
                 raise
@@ -804,6 +844,8 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
             observation.update(query=query.strip(), coverage=coverage, prepare_ms=classify_ms,
                                mode_requested=getattr(config, "retrieval_mode", None),
                                graph_mode_requested=getattr(config, "graph_mode", graph_mode_requested))
+            observation["pre_generation_eval"] = evaluate_retrieved_evidence(query, coverage, None,
+                                                                             question_type=question_type)
             answer = clarification["prompt"]
             if clarification["suggested_queries"]:
                 answer += "\n\n可直接查询的示例\n" + "\n".join(f"- {item}" for item in clarification["suggested_queries"])
@@ -831,6 +873,11 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
         raise
     except (Exception, SystemExit) as exc:
         return retrieval_error(exc)
+    execution, refusal = precheck(query, execution)
+    if refusal is not None:
+        if progress:
+            progress("answer", "skipped")
+        return finish(refusal, execution)
     if progress:
         progress("answer", "skipped" if dry_run or not execution["coverage"]["allow_context"] else "started")
     answer_started = time.perf_counter()

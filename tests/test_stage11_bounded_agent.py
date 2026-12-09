@@ -131,7 +131,8 @@ class BoundedAgentTests(unittest.TestCase):
             ("auto", True, None, [REVENUE], QUESTION, "dry_run", 1),
             ("auto", False, None, [REVENUE], "比亚迪2026年营业收入", "coverage_blocked", 0),
             ("auto", False, draft("answered", [], [BASE_FACT]), [REVENUE], QUESTION, "already_answered", 1),
-            ("auto", False, draft("insufficient", ["另一公司的营业收入无法确定"]), [REVENUE],
+            ("auto", False, draft("insufficient", ["另一公司的营业收入无法确定"]),
+             [chunk("supplier", "宁德时代是供应商，营业收入：120元。")],
              "宁德时代2024年营业收入", "outside_company", 1),
             ("auto", False, draft("partial", ["2026年营业收入未披露"], [BASE_FACT]), [REVENUE],
              "比亚迪2024年和2026年营业收入", "uncovered_year", 1),
@@ -148,7 +149,7 @@ class BoundedAgentTests(unittest.TestCase):
                 self.assertEqual(client.generate_response.call_count, int(raw is not None))
 
         blank = chunk("blank", "| 其中：数据资源 |  |")
-        retriever = ScheduledRetriever([blank], [[blank]])
+        retriever = ScheduledRetriever([blank, REVENUE], [[blank, REVENUE]])
         client = model(draft("partial", ["所问子行金额为空白"], [],
                              [{"kind": "source_fact", "point": "所问子行金额为空白",
                                "citations": [{"ref": 1, "quote": "| 其中：数据资源 |  |"}]}]))
