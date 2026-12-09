@@ -402,6 +402,26 @@ def render_query_guidance(result):
     return bool(clarification.get("needed"))
 
 
+def render_pre_generation_eval(result: dict) -> None:
+    receipt = result.get("pre_generation_eval") or {}
+    trace = result.get("pipeline_trace") or result.get("pipeline_trace_summary") or {}
+    threshold = result.get("dynamic_threshold") or trace.get("dynamic_threshold")
+    parts = []
+    grades = {"sufficient": "证据充足", "ambiguous": "证据有缺口", "insufficient": "证据不足"}
+    if receipt:
+        parts.append("生成前检查 · " + grades[receipt["grade"]])
+        if receipt.get("corrective_improved"):
+            parts.append("已补充证据 · " + grades[receipt["after_grade"]])
+        elif receipt.get("corrective_attempted"):
+            parts.append("补检未改善")
+        elif receipt.get("action") == "corrective_retrieve":
+            parts.append("未执行补检")
+    if threshold:
+        parts.append(f"阈值剔除 {threshold['dropped_count']} 个候选")
+    if parts:
+        st.caption(" · ".join(parts))
+
+
 def render_result(result: dict) -> None:
     """渲染一次问答结果。"""
     render_proposal_receipt(result)
@@ -411,6 +431,7 @@ def render_result(result: dict) -> None:
         st.caption(f"灰度分流 · {result['rollout_bucket']}")
     render_pipeline_trace(result.get("pipeline_trace"))
     render_agent_loop(result.get("pipeline_trace"))
+    render_pre_generation_eval(result)
     if render_query_guidance(result):
         return
     if result.get("recap") is not None:
@@ -1239,6 +1260,7 @@ def render_memory_panel(context_mode, profile_id, session, store, api, *, suffix
 
 def render_api_result(result, api):
     render_proposal_receipt(result)
+    render_pre_generation_eval(result)
     show_session_rewrite(result.get("session_rewrite"))
     if result.get("kb_version_id"):
         st.caption(f"钉死版本：{result['kb_version_id']} · 向量后端：{result['vector_backend']}")

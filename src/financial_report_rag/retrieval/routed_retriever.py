@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import json
+import math
 import os
 import re
 import sqlite3
@@ -82,6 +83,7 @@ class RoutedRetrieverConfig:
     rerank_mode: Literal["off", "auto", "cloud"] | None = None
     graph_mode: Literal["off", "auto", "on"] = "off"
     graph_db_path: str | None = None
+    dynamic_threshold_mode: Literal["off", "auto"] = "auto"
 
 
 @dataclass
@@ -354,6 +356,83 @@ def _protected_table_keys(hits, tables, limit, quota):
     return set([result_key(hit.chunk) for hit in hits[:limit] if result_key(hit.chunk) in eligible][:quota])
 
 
+def apply_dynamic_threshold(hits, *, mode="auto", score_threshold=None, relative_drop_threshold=None,
+                            protected_keys=(), min_keep=2, score_getter=lambda hit: hit.score,
+                            score_kind="positive"):
+    """Filter one ordered slot without changing ranks or comparing unscored candidates."""
+    if mode not in {"off", "auto"}:
+        raise ValueError("dynamic_threshold_mode must be off or auto")
+    explicit = score_threshold is not None or relative_drop_threshold is not None
+    anchors = set(protected_keys) | {result_key(hit.chunk) for hit in hits[:min_keep]}
+    scores = [score_getter(hit) for hit in hits] if mode == "auto" else [None] * len(hits)
+    best = max((score for score in scores if score is not None and math.isfinite(score)), default=0)
+
+    def low_confidence(score):
+        if score is None or not math.isfinite(score):
+            return False
+        if explicit:
+            return ((score_threshold is not None and score < score_threshold) or
+                    (relative_drop_threshold is not None and best > 0
+                     and (best - score) / abs(best) > relative_drop_threshold))
+        if score_kind == "cloud_rerank":
+            return best > 0 and score < best * .25 and score < .15
+        return score_kind == "positive" and best > 0 and score < best * .20
+
+    kept, dropped = [], []
+    protected_count = 0
+    for hit, score in zip(hits, scores, strict=True):
+        protected = result_key(hit.chunk) in anchors
+        protected_count += protected
+        if not protected and low_confidence(score):
+            dropped.append(str(hit.chunk.get("chunk_id") or result_key(hit.chunk)))
+        else:
+            kept.append(hit)
+    return kept, {"mode": mode, "applied": bool(dropped), "score_threshold": score_threshold,
+                  "relative_drop_threshold": relative_drop_threshold, "before_count": len(hits),
+                  "after_count": len(kept), "dropped_count": len(dropped), "dropped_chunk_ids": dropped,
+                  "protected_count": protected_count}
+
+
+def _prune_ranked_slots(hits, scopes, targets, anchors, config, *, actual, cloud_scores, incomparable_keys):
+    """Preserve the interleaved order after scoring each company against its own best hit."""
+    slot_by_doc = {doc_id: index for index, scope in enumerate(scopes) for doc_id in scope or ()}
+    slots = [[] for _ in scopes]
+    for hit in hits:
+        slots[slot_by_doc.get(hit.chunk.get("doc_id"), 0)].append(hit)
+    explicit = config.score_threshold is not None or config.relative_drop_threshold is not None
+    lexical = actual in {"bm25", "bm25_fallback"}
+    if cloud_scores:
+        kind = "cloud_rerank"
+    elif actual == "hybrid" and config.fusion == "rrf":
+        kind = "rrf"
+    else:
+        kind = "positive"
+
+    def score(hit):
+        key = result_key(hit.chunk)
+        if cloud_scores:
+            return cloud_scores.get(key)
+        if not explicit and key in incomparable_keys:
+            return None
+        return -hit.score if actual == "dense" and not config.vector_higher_is_better else hit.score
+
+    kept_ids, receipts = set(), []
+    for slot, target in zip(slots, targets, strict=True):
+        # BM25 interleaves independent table/prose scores. Keep the routed
+        # slot prefix for auto pruning and use the confidence cliff on its tail.
+        kept, receipt = apply_dynamic_threshold(
+            slot, mode=config.dynamic_threshold_mode, score_threshold=config.score_threshold,
+            relative_drop_threshold=config.relative_drop_threshold, protected_keys=anchors,
+            min_keep=max(2, target) if lexical and not explicit else 2, score_getter=score, score_kind=kind)
+        kept_ids.update(map(id, kept))
+        receipts.append(receipt)
+    kept = [hit for hit in hits if id(hit) in kept_ids]
+    dropped = [str(hit.chunk.get("chunk_id") or result_key(hit.chunk)) for hit in hits if id(hit) not in kept_ids]
+    return kept, {**receipts[0], "applied": bool(dropped), "before_count": len(hits), "after_count": len(kept),
+                  "dropped_count": len(dropped), "dropped_chunk_ids": dropped,
+                  "protected_count": sum(receipt["protected_count"] for receipt in receipts)}
+
+
 _REQUEST_CONFIG = ContextVar("routed_request_config", default=(None, None))
 _UNSET = object()
 _MISSING_GRAPH = "当前索引未配备财报知识图谱 graph.sqlite"
@@ -381,6 +460,8 @@ class RoutedRetriever:
             raise ValueError("rerank_mode must be off, auto or cloud")
         if self.config.graph_mode not in {"off", "auto", "on"}:
             raise ValueError("graph_mode must be off, auto or on")
+        if self.config.dynamic_threshold_mode not in {"off", "auto"}:
+            raise ValueError("dynamic_threshold_mode must be off or auto")
         self.base_dir = Path(base_dir) if base_dir else Path.cwd()
         self.index_dir, self.kb_root, self.kb_version_id = resolve_snapshot(
             self._resolve_path(self.config.index_dir), self.config.kb_version)
@@ -420,16 +501,21 @@ class RoutedRetriever:
         self._config = config
 
     @contextmanager
-    def routing_options(self, *, retrieval_mode, rerank_mode=None, graph_mode=None, graph_db_path=_UNSET):
+    def routing_options(self, *, retrieval_mode, rerank_mode=None, graph_mode=None, graph_db_path=_UNSET,
+                        dynamic_threshold_mode=None):
         """Select request modes while sharing the pinned snapshot's stores."""
         config = self.config
         selected_graph_mode = config.graph_mode if graph_mode is None else graph_mode
         if selected_graph_mode not in {"off", "auto", "on"}:
             raise ValueError("graph_mode must be off, auto or on")
+        threshold_mode = config.dynamic_threshold_mode if dynamic_threshold_mode is None else dynamic_threshold_mode
+        if threshold_mode not in {"off", "auto"}:
+            raise ValueError("dynamic_threshold_mode must be off or auto")
         options = replace(config, retrieval_mode=retrieval_mode,
                           rerank_mode=config.rerank_mode if rerank_mode is None else rerank_mode,
                           graph_mode=selected_graph_mode,
-                          graph_db_path=config.graph_db_path if graph_db_path is _UNSET else graph_db_path)
+                          graph_db_path=config.graph_db_path if graph_db_path is _UNSET else graph_db_path,
+                          dynamic_threshold_mode=threshold_mode)
         token = _REQUEST_CONFIG.set((self, options))
         try:
             yield
@@ -731,6 +817,7 @@ class RoutedRetriever:
                 raise
             trace["cloud_rerank"] = rerank_receipt
             trace["stage_elapsed_ms"]["rerank"] = rerank_receipt.get("elapsed_ms")
+        anchor_keys = set()
         if broad_slots:
             # Preserve one candidate per available aspect at the head of each
             # company slot, even when semantic or graph ranking favors one type.
@@ -748,6 +835,32 @@ class RoutedRetriever:
             rerank_started = time.perf_counter()
             rerank = self.compare_rerank(query, kind, fused)
             trace["stage_elapsed_ms"]["rerank"] = (time.perf_counter() - rerank_started) * 1000
+        anchors = anchor_keys | graph_keys | set().union(*protected_keys)
+        for hits, tables, quota, limit in zip(fused_slots, table_slots, quotas, slot_targets):
+            anchors.update(_protected_table_keys(hits, tables, limit, quota))
+            anchors.update(result_key(hit.chunk) for hit in tables[:quota])
+        for hits, target in zip(fused_slots, slot_targets, strict=True):
+            anchors.update(result_key(hit.chunk) for hit in hits[:2])
+            anchors.update(result_key(hit.chunk) for hit in hits[:target] if is_table_chunk(hit.chunk))
+        cloud_scores = {result_key(hit.chunk): hit.rerank_score for hit in rerank} if cloud and rerank else {}
+        incomparable_keys = {result_key(hit.chunk) for hit in _interleave(broad_slots)}
+        # General candidates use a separate RRF lane even with weighted fusion.
+        targeted_keys = {result_key(hit.chunk) for hit in _interleave(targeted_slots)}
+        incomparable_keys.update(result_key(hit.chunk) for hit in _interleave(general_slots)
+                                  if result_key(hit.chunk) not in targeted_keys)
+        ranked = rerank if rerank_compare else fused
+        anchors.update(result_key(hit.chunk) for hit in ranked if hit.chunk.get("statement_name")
+                       and hit.chunk.get("table_granularity") != "entity_detail" and is_table_chunk(hit.chunk))
+        kept, trace["dynamic_threshold"] = _prune_ranked_slots(
+            ranked, scopes, slot_targets, anchors, self.config,
+            actual="local_rerank" if rerank_compare else actual, cloud_scores=cloud_scores,
+            incomparable_keys=incomparable_keys | graph_keys)
+        if trace["dynamic_threshold"]["applied"]:
+            kept = [replace(hit, rank=rank) for rank, hit in enumerate(kept, 1)]
+        if rerank_compare:
+            rerank = kept
+        else:
+            fused = kept
         trace.update(hybrid_results=trace_results(fused), rerank_results=trace_results(rerank))
         protected_tables = []
         if not broad and dual_channel and (kind == "summary" or rerank_compare):
@@ -1074,8 +1187,6 @@ class RoutedRetriever:
                     max_length=self.config.reranker_max_length,
                     use_fp16=self.config.use_fp16,
                     score_activation=self.config.score_activation,
-                    score_threshold=self.config.score_threshold,
-                    relative_drop_threshold=self.config.relative_drop_threshold,
                 )
             )
         return self._reranker

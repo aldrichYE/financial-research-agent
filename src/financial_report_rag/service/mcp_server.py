@@ -18,6 +18,7 @@ from ..generation.answer_service import FLASH_BASE_URL, answer_question, default
 from ..generation.llm_client import OpenAIChatClient, OpenAIChatConfig
 from ..ingestion.kb_lifecycle import KnowledgeBase
 from ..pipeline_trace import _safe_snapshot, current_trace_stages
+from ..retrieval.evidence_evaluator import pre_generation_summary
 from ..retrieval.evidence import registered_documents
 from ..retrieval.index_identity import KB_VERSION_RE, default_index_dir, read_index_identity, resolve_snapshot
 from ..retrieval.report_governance import index_version_metadata, resolve_document_versions
@@ -143,6 +144,7 @@ def _reject_json_constant(value):
 def _trace_summary(result, stages):
     retrieval = stages["retrieval"]["output"]
     trace = result["pipeline_trace"]
+    loop = trace.get("agent_loop") or {}
     return {
         "schema": trace["schema"],
         "stages": {name: node["status"] for name, node in stages.items()},
@@ -150,7 +152,7 @@ def _trace_summary(result, stages):
         "retrieval_calls": retrieval["retrieval_calls"],
         "embedding_requests": (retrieval.get("embedding_usage") or {}).get("request_count", 0),
         "generation_requests": result["generation_requests"],
-        "agent_steps": (trace.get("agent_loop") or {}).get("steps_executed", 0),
+        "agent_steps": loop.get("steps_executed", 0) + loop.get("pre_generation_steps", 0),
     }
 
 
@@ -281,6 +283,7 @@ class FinancialRagMCPServer:
 
     def _evidence(self, args):
         result, execution = self._answer(args, evidence_only=True)
+        pre_eval = result.get("pre_generation_eval")
         if execution is None:
             coverage = current_trace_stages(result["pipeline_trace"])["boundary"]["output"]
             record, references, evidences = {}, [], []
@@ -293,6 +296,7 @@ class FinancialRagMCPServer:
         return {
             **{key: result[key] for key in ("status", "question_type", "kb_version_id", "run_id")},
             **{key: result[key] for key in ("clarification", "broad_query") if key in result},
+            **({"pre_generation_eval": pre_generation_summary(pre_eval)} if pre_eval else {}),
             "follow_up_suggestions": result.get("follow_up_suggestions", []),
             "assumed_defaults": result.get("assumed_defaults", result.get("broad_query", {}).get("assumed_defaults", [])),
             "coverage": {key: coverage.get(key) for key in _COVERAGE_FIELDS},
@@ -324,6 +328,8 @@ class FinancialRagMCPServer:
         payload = {key: result[key] for key in (*_FACT_FIELDS, *_QUERY_NOTES, "run_id", "question_type",
                                                "analysis", "kb_version_id", "vector_backend", "usage", "error")
                    if key in result}
+        if pre_eval := result.get("pre_generation_eval"):
+            payload["pre_generation_eval"] = pre_generation_summary(pre_eval)
         if result["status"] == "not_found" and (location := result["scope"].get("index_dir")):
             payload["answer"] = result["answer"].replace(f"查找范围：{location}，", "查找范围：所选索引，")
         graph_mode = args.graph_mode or self.graph_mode

@@ -10,6 +10,8 @@ import unicodedata
 from ..generation.calculator import parse_decimal
 from ..generation.context_formatter import format_contexts
 from ..pipeline_trace import _safe_snapshot, current_trace_stages
+from ..request_context import RequestDisconnected
+from ..retrieval.evidence_evaluator import bound_evidence_doc_ids, evaluate_retrieved_evidence
 from ..retrieval.query_rewrite import plan_query
 from ..retrieval.routed_retriever import retrieval_error_detail, trace_results
 from ..retrieval.vector_store import SearchResult
@@ -54,6 +56,8 @@ def classify_actionable_gaps(result, coverage, *, agent_mode="auto", dry_run=Fal
         reason = "ineligible_answer_status"
     elif result.get("status") == "not_found" and coverage.get("company_match_status") in {"unknown", "no_match", "ambiguous"}:
         reason = "outside_company"
+    elif (result.get("pre_generation_eval") or {}).get("action") == "short_circuit_insufficient":
+        reason = "pre_generation_short_circuit"
     else:
         reason = None
     if reason:
@@ -127,20 +131,31 @@ def _identity(context):
 
 def _evidence_rows(execution):
     formatted = execution["formatted"]
-    chosen = {candidate["chunk_id"]: candidate["chunk"] for candidate in formatted.trace.get("candidates", [])
+    chosen = {(candidate["chunk"].get("doc_id"), candidate["chunk_id"]): candidate["chunk"]
+              for candidate in formatted.trace.get("candidates", [])
               if candidate["decision"] == "selected"}
-    return [(context, chosen[context.chunk_id]) for context in formatted.contexts if context.chunk_id in chosen]
+    return [(context, chosen[key]) for context in formatted.contexts
+            if (key := (context.doc_id, context.chunk_id)) in chosen]
 
 
-def _merge_evidence(first, incumbent, result, attempts, query, allowed):
-    """Quote-checked evidence takes the original budget first, then new blocks."""
+def _merge_evidence(first, incumbent, result, attempts, query, allowed, *, preserve_initial=False):
+    """Keep pinned prompt blocks intact while formatting new evidence under the same budget."""
     previous = _evidence_rows(incumbent)
+    if preserve_initial and len(previous) != len(incumbent["formatted"].contexts):
+        return None, []
     initial = _evidence_rows(first)
     exposed = {_identity(context) for context, _ in [*initial, *previous]}
     refs = {ref["ref_id"] for ref in result.get("references") or []}
-    pinned = [(context, chunk) for context, chunk in previous if f"资料{context.index}" in refs]
+    pinned = [(context, chunk) for context, chunk in previous
+              if preserve_initial or f"资料{context.index}" in refs]
+    coverage = first["coverage"]
+    requested_scope = coverage.get("query_statement_scope")
+    opposite_scope = {"parent_explicit": "consolidated", "consolidated_default": "parent",
+                      "consolidated_explicit": "parent"}.get(requested_scope)
     fresh = [(context, chunk) for attempt in attempts for context, chunk in _evidence_rows(attempt)
-             if _identity(context) not in exposed and context.doc_id in allowed]
+             if _identity(context) not in exposed and context.doc_id in allowed
+             and (not preserve_initial or not opposite_scope
+                  or (context.effective_statement_scope or chunk.get("statement_scope")) != opposite_scope)]
     if not fresh:
         return None, []
     ranked, seen = [], set()
@@ -153,9 +168,8 @@ def _merge_evidence(first, incumbent, result, attempts, query, allowed):
             **chunk, "source": context.source, "pages": context.pages, "_agent_display_text": context.text,
         }))
 
-    basis = attempts[-1]
+    basis = first if preserve_initial else attempts[-1]
     config = first["format_config"]
-    coverage = first["coverage"]
     record = dict(basis["record"])
     formatted = format_contexts(ranked, config, query=query, question_type=record["question_type"],
                                 document_sources={doc["doc_id"]: doc["sources"] for doc in coverage["documents"]})
@@ -165,17 +179,84 @@ def _merge_evidence(first, incumbent, result, attempts, query, allowed):
     added = [context.chunk_id for context in formatted.contexts if _identity(context) not in exposed]
     if not added:
         return None, []
+    digests = {(ref.get("doc_id"), ref["chunk_id"], ref["source"], tuple(ref["pages"])): ref["source_sha256"]
+               for item in (first, incumbent, *attempts) for ref in item["formatted"].references
+               if ref.get("source_sha256")}
+    for ref in formatted.references:
+        if digest := digests.get((ref.get("doc_id"), ref["chunk_id"], ref["source"], tuple(ref["pages"]))):
+            ref["source_sha256"] = digest
 
     raw = dict(record["retrieval_trace"])
     children = {}
     for item in (first, *attempts):
         for child in item["record"]["retrieval_trace"].get("selected_child_results", []):
-            children.setdefault((child["chunk"].get("doc_id"), child["chunk_id"]), child)
+            doc_id = child["chunk"].get("doc_id")
+            if doc_id in allowed:
+                children.setdefault((doc_id, child["chunk_id"]), child)
     raw.update(selected_child_results=list(children.values()), parent_results=trace_results(ranked))
     record.update(query=query, retrieval_trace=raw, coverage=coverage,
                   context=formatted.text, references=formatted.references, context_trace=formatted.trace,
                   skipped=formatted.skipped, token_count=formatted.token_count, final_context_count=len(formatted.contexts))
     return {**basis, "coverage": coverage, "record": record, "formatted": formatted}, added
+
+
+def _retrieve_followups(queries, coverage, *, search, snapshot):
+    attempts, traces, observed = [], [], {}
+    for query in queries:
+        observed = {}
+        attempted = None
+        failure = None
+        try:
+            attempted = search(query, coverage, observed)
+        except RequestDisconnected:
+            raise
+        except (Exception, SystemExit) as exc:
+            failure = {"stage": "retrieval", "detail": retrieval_error_detail(exc)}
+        trace = snapshot(query, {"status": "error" if failure else None, "error": failure,
+                                 "generation_requests": 0, "messages": [], "references": []},
+                         attempted, observed)
+        traces.append(trace)
+        stages = current_trace_stages(trace)
+        if not failure and (stages["retrieval"]["status"] == "fallback" or stages["rerank"]["status"] == "fallback"):
+            failure = {"stage": "retrieval", "detail": "受控补检的云端检索或精排发生降级"}
+        if failure:
+            return attempts, traces, observed, failure
+        attempts.append(attempted)
+    return attempts, traces, observed, None
+
+
+def correct_pre_generation_evidence(execution, receipt, *, query, search, snapshot):
+    """Spend one shared agent step on scoped retrieval and retain only an improved result."""
+    coverage = execution["coverage"]
+    allowed = bound_evidence_doc_ids(coverage)
+    queries = receipt["corrective_queries"][:2]
+    if not allowed or not queries:
+        return execution, []
+    # Pin the allowed intersection even for retrievers given only active IDs.
+    fixed = coverage if allowed == set(coverage.get("matched_doc_ids") or ()) else {
+        **coverage, "matched_doc_ids": sorted(allowed),
+    }
+    receipt["corrective_attempted"] = True
+    attempts, traces, _, failure = _retrieve_followups(queries, fixed, search=search, snapshot=snapshot)
+    if failure:
+        return execution, traces
+    try:
+        merged, added = _merge_evidence(execution, execution, {}, attempts, query, allowed, preserve_initial=True)
+        if merged is not None:
+            record = merged["record"]
+            after = evaluate_retrieved_evidence(query, coverage, merged["formatted"], record["retrieval_trace"],
+                                                question_type=record["question_type"])
+            # Every original context is retained. Accept only a change that
+            # closes a gap or improves the measured coverage.
+            if (len(after["missing_signals"]) < len(receipt["missing_signals"])
+                    or after["confidence"] > receipt["confidence"] or after["grade"] == "sufficient"):
+                receipt.update(corrective_improved=True, added_chunk_ids=added, after_grade=after["grade"])
+                return merged, traces
+    except RequestDisconnected:
+        raise
+    except (Exception, SystemExit):
+        return execution, traces
+    return execution, traces
 
 
 def _claims(result, field):
@@ -230,7 +311,7 @@ def _finalize(result, execution, loop, retrieval_traces, answer_traces):
     totals = _usage(retrieval_traces, answer_traces)
     loop["totals"] = totals
     trace = deepcopy(result["pipeline_trace"])
-    if loop["steps_executed"]:
+    if loop["steps_executed"] or loop["pre_generation_steps"]:
         phases = current_trace_stages(trace)
         phases["answer"]["output"].update(generation_requests=totals["generation_requests"], usage=totals["usage"])
         phases["judge"]["input"]["prediction"].update(
@@ -243,14 +324,14 @@ def _finalize(result, execution, loop, retrieval_traces, answer_traces):
     result["pipeline_trace"] = trace
     if execution:
         execution["record"].update(run_id=trace["run_id"], pipeline_trace=trace)
-        if loop["steps_executed"]:
+        if loop["steps_executed"] or loop["pre_generation_steps"]:
             execution["record"].update(embedding_usage=totals["embedding_usage"], rerank_usage=totals["rerank_usage"],
                                        generation_requests=totals["generation_requests"])
     return result, execution
 
 
 def run_bounded_agent(first_result, first_execution, *, query, agent_mode, max_agent_steps, dry_run,
-                      search, answer, snapshot):
+                      search, answer, snapshot, pre_generation_traces=()):
     """Run at most two evidence-only follow-ups per round, preserving a grounded fallback."""
     validate_agent_options(agent_mode, max_agent_steps)
     first_trace = first_result["pipeline_trace"]
@@ -268,15 +349,18 @@ def run_bounded_agent(first_result, first_execution, *, query, agent_mode, max_a
         stop = "unbound_evidence_scope"
     loop = {"schema": SCHEMA, "enabled": agent_mode == "auto" and not dry_run, "agent_mode": agent_mode,
             "max_steps": max_agent_steps, "steps_executed": 0, "triggered": False, "stop_reason": stop,
+            "pre_generation_steps": int(bool(pre_generation_traces)),
             "gap_triage": triage, "rounds": []}
+    retrieval_traces, answer_traces = [first_trace, *pre_generation_traces], [first_trace]
     if stop:
-        return _finalize(first_result, first_execution, loop, [first_trace], [first_trace])
+        return _finalize(first_result, first_execution, loop, retrieval_traces, answer_traces)
 
     loop["rounds"].append({"round_index": 1, "followup_queries": [], "added_chunk_ids": [],
                            "before_status": None, "after_status": first_result["status"], "round_trace": first_trace})
-    retrieval_traces, answer_traces = [first_trace], [first_trace]
     incumbent, execution = first_result, first_execution
     seen = {query}
+    if pre_generation_traces:
+        seen.update((first_result.get("pre_generation_eval") or {}).get("corrective_queries", ()))
     actionable = triage["actionable_gaps"]
     for step in range(max_agent_steps):
         queries = plan_followup_queries(query, actionable, coverage, seen)
@@ -288,32 +372,12 @@ def run_bounded_agent(first_result, first_execution, *, query, agent_mode, max_a
         round_data = {"round_index": step + 2, "followup_queries": [], "added_chunk_ids": [],
                       "before_status": incumbent["status"], "after_status": incumbent["status"],
                       "retrieval_traces": [], "accepted": False}
-        attempts, observed = [], {}
-        for followup in queries:
-            if followup in seen:
-                continue
-            seen.add(followup)
-            round_data["followup_queries"].append(followup)
-            observed = {}
-            attempted = None
-            failure = None
-            try:
-                attempted = search(followup, coverage, observed)
-            except Exception as exc:
-                failure = {"stage": "retrieval", "detail": retrieval_error_detail(exc)}
-            retrieval_trace = snapshot(followup, {"status": "error" if failure else None, "error": failure,
-                                                  "generation_requests": 0, "messages": [], "references": []},
-                                       attempted, observed)
-            if not failure:
-                stages = current_trace_stages(retrieval_trace)
-                if stages["retrieval"]["status"] == "fallback" or stages["rerank"]["status"] == "fallback":
-                    failure = {"stage": "retrieval", "detail": "受控补检的云端检索或精排发生降级"}
-            retrieval_traces.append(retrieval_trace)
-            round_data["retrieval_traces"].append(retrieval_trace)
-            if failure:
-                round_data["error"] = failure
-                break
-            attempts.append(attempted)
+        attempts, traces, observed, failure = _retrieve_followups(queries, coverage, search=search, snapshot=snapshot)
+        seen.update(queries[:len(traces)])
+        round_data.update(followup_queries=queries[:len(traces)], retrieval_traces=traces)
+        retrieval_traces.extend(traces)
+        if failure:
+            round_data["error"] = failure
 
         outcome = None
         if "error" in round_data:
@@ -353,6 +417,8 @@ def run_bounded_agent(first_result, first_execution, *, query, agent_mode, max_a
                                 stop = "no_actionable_gap"
                         else:
                             stop = "gaps_not_converging"
+            except RequestDisconnected:
+                raise
             except Exception as exc:
                 round_data["error"] = {"stage": "context", "detail": retrieval_error_detail(exc)}
                 stop = "followup_error"

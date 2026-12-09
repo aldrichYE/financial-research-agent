@@ -35,6 +35,7 @@ from ..ingestion.kb_maintenance import gc_snapshots
 from ..governance.runtime import OpsRuntime
 from ..governance.rollout import RolloutConflict
 from ..pipeline_trace import _safe_snapshot, current_trace_stages
+from ..retrieval.evidence_evaluator import pre_generation_summary
 from ..request_context import REQUEST_ID_PATTERN, RequestDisconnected, check_request_connected, request_scope
 from ..retrieval.index_identity import default_index_dir, resolve_snapshot
 from ..retrieval.routed_retriever import GraphUnavailableError, graph_receipt
@@ -478,6 +479,9 @@ def _projection(result, execution, request_id, rewrite, session_id, payload):
     recap = result.get("recap")
     clarification = result.get("clarification")
     broad = result.get("broad_query")
+    pre_eval = result.get("pre_generation_eval")
+    threshold = trace.get("dynamic_threshold")
+    loop = trace.get("agent_loop") or {}
     unavailable = status == "error"
     error = _error_body(request_id, "answer_failed") if unavailable else None
     if (result.get("error") or {}).get("code") == "graph_unavailable":
@@ -496,6 +500,8 @@ def _projection(result, execution, request_id, rewrite, session_id, payload):
         if broad:
             gaps.extend(broad["missing_coverage"])
         display = signed + "\n\n" + "\n".join(gaps)
+    elif status == "not_found" and (pre_eval or {}).get("action") == "short_circuit_insufficient":
+        display, gaps = result["answer"], result["missing"]
     elif status == "not_found" and boundary.get("allow_context") is not False:
         display, gaps = "所选报告中未找到可核验的答案。", []
     else:
@@ -513,6 +519,7 @@ def _projection(result, execution, request_id, rewrite, session_id, payload):
         "context_references": receipt.get("references", []),
         "facts": result["facts"], "calculations": result["calculations"], "analysis": result["analysis"],
         **({"fact_layer": fact_layer} if fact_layer is not None else {}),
+        **({"pre_generation_eval": pre_generation_summary(pre_eval)} if pre_eval else {}),
         **{key: result[key] for key in ("context_mode", "profile_id", "memory_applied", "effective_as_of_date",
                                        "display_amounts", "recap", "clarification", "broad_query",
                                        "follow_up_suggestions", "assumed_defaults") if key in result},
@@ -526,7 +533,10 @@ def _projection(result, execution, request_id, rewrite, session_id, payload):
             "retrieval_calls": retrieval["retrieval_calls"],
             "embedding_requests": (retrieval.get("embedding_usage") or {}).get("request_count", 0),
             "generation_requests": result["generation_requests"],
-            "agent_steps": (trace.get("agent_loop") or {}).get("steps_executed", 0),
+            "agent_steps": loop.get("steps_executed", 0) + loop.get("pre_generation_steps", 0),
+            **({"dynamic_threshold": {key: threshold[key] for key in (
+                "mode", "applied", "before_count", "after_count", "dropped_count", "protected_count")}}
+               if threshold else {}),
         },
         "usage": result["usage"], "error": error,
     })
