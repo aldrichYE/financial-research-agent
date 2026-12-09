@@ -49,17 +49,23 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
     query = query.strip()
     started = time.perf_counter()
     question_type = normalize_question_type(question_type)
-    mode = getattr(getattr(retriever, "config", None), "retrieval_mode", None)
+    settings = getattr(retriever, "config", None)
+    mode = getattr(settings, "retrieval_mode", None)
+    graph_mode = getattr(settings, "graph_mode", "off")
     # 先用选定索引登记的公司和报告期判断是否需要检索。
     prepare_started = time.perf_counter()
-    coverage = _fixed_coverage if _fixed_coverage is not None else assess_query_coverage(
-                                     query, getattr(retriever, "metadata", []),
-                                     inventory=getattr(retriever, "documents", None),
-                                     as_of_date=as_of_date, version_registry=version_registry,
-                                     version_metadata=getattr(retriever, "version_metadata", None))
+    if _fixed_coverage is not None:
+        coverage = _fixed_coverage
+    elif isinstance(retriever, RoutedRetriever):
+        coverage = retriever.assess_coverage(query, as_of_date=as_of_date, version_registry=version_registry)
+    else:
+        coverage = assess_query_coverage(query, getattr(retriever, "metadata", []),
+                                         inventory=getattr(retriever, "documents", None),
+                                         as_of_date=as_of_date, version_registry=version_registry,
+                                         version_metadata=getattr(retriever, "version_metadata", None))
     if observation is None:
         observation = {}
-    observation.update(query=query, mode_requested=mode, coverage=coverage,
+    observation.update(query=query, mode_requested=mode, graph_mode_requested=graph_mode, coverage=coverage,
                        prepare_ms=(time.perf_counter() - prepare_started) * 1000)
     governance = coverage.get("governance")
     active = set(governance["active_doc_ids"]) if governance else None
@@ -69,7 +75,7 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
     if progress:
         progress("retrieval", "started" if coverage["allow_context"] else "skipped")
     if not coverage["allow_context"]:
-        routed = RoutedRetrievalOutput.skipped_for_coverage(query, question_type, mode, coverage)
+        routed = RoutedRetrievalOutput.skipped_for_coverage(query, question_type, mode, coverage, graph_mode)
         config = ContextFormatConfig()
     else:
         allowed = company_docs if company_docs else active
@@ -98,8 +104,9 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
             max_contexts=8, max_chars_per_context=0 if native else 1800,
             max_total_chars=0 if native else 9000, token_budget=4096 if native else None))
     check_request_connected()
+    retrieval_trace = getattr(routed, "trace", {})
     if progress:
-        rerank_receipt = routed.trace.get("cloud_rerank") or {}
+        rerank_receipt = retrieval_trace.get("cloud_rerank") or {}
         progress("rerank", "completed" if routed.rerank_results else
                  rerank_receipt.get("status", "skipped"))
     observation["routed"] = routed
@@ -124,6 +131,14 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
     # 把通过检查的候选整理成上下文文本、引用和结构化上下文。
     formatted = format_contexts(eligible, config, query=query, question_type=routed.question_type,
                                 document_sources={doc["doc_id"]: doc["sources"] for doc in coverage["documents"]})
+    graph = retrieval_trace.get("graph_retrieval")
+    if graph and graph["added_chunk_ids"]:
+        added = set(graph["added_chunk_ids"])
+        digests = {(hit.chunk["doc_id"], hit.chunk["chunk_id"]): hit.chunk["source_sha256"]
+                   for hit in eligible if hit.chunk.get("chunk_id") in added and hit.chunk.get("source_sha256")}
+        for reference in formatted.references:
+            if digest := digests.get((reference.get("doc_id"), reference["chunk_id"])):
+                reference["source_sha256"] = digest
     if rejected:
         formatted.skipped.extend(rejected)
         formatted.trace["coverage_rejections"] = rejected
@@ -132,7 +147,6 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
                        custom_formatter=bool(getattr(context_config, "tokenizer", None)
                                              or getattr(context_config, "evidence_resolver", None)))
     usage = observation.get("embedding_usage") or _embedding_usage(retriever, ())
-    retrieval_trace = getattr(routed, "trace", {})
     record = {
         **snapshot_trace_fields(index_identity),
         "schema": "financial.query_evidence_flow.v1", "index_identity": index_identity,
@@ -142,6 +156,7 @@ def _run_evidence_query(retriever, query: str, question_type: str, *, index_iden
               "elapsed_seconds": time.perf_counter() - started,
               "retrieval_mode_requested": retrieval_trace.get("retrieval_mode_requested", mode),
               "retrieval_mode_actual": retrieval_trace.get("retrieval_mode_actual", mode),
+              "graph_mode_requested": graph_mode, "graph_retrieval": retrieval_trace.get("graph_retrieval"),
               "fallback_reason": retrieval_trace.get("fallback_reason"),
               "retrieval_trace": retrieval_trace, "context_trace": formatted.trace,
               "coverage": coverage,

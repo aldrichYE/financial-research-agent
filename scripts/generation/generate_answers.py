@@ -82,6 +82,8 @@ def parse_args() -> argparse.Namespace:
                         help="BM25、严格向量、自动降级或严格混合检索。")
     parser.add_argument("--rerank-mode", choices=["off", "auto", "cloud"],
                         help="云端语义精排。混合索引默认 auto，纯 BM25 索引默认 off。")
+    parser.add_argument("--graph-mode", choices=["off", "auto", "on"], default="off")
+    parser.add_argument("--graph-db", dest="graph_db_path", help="可选的候选 graph.sqlite 路径。")
     parser.add_argument("--embedding-model", default="models/bge-large-zh-v1.5")
     parser.add_argument("--embedding-backend", choices=["sentence-transformers", "flagembedding", "ollama", "openai-compatible"], default="sentence-transformers")
     parser.add_argument("--embedding-batch-size", type=int, default=16)
@@ -247,18 +249,20 @@ def generate_one(question, retriever_factory, client_factory, identity, args, *,
         client_factory=client_factory, question_id=question["question_id"], context_config=context_config,
         dry_run=args.dry_run, summary_config=summary, as_of_date=getattr(args, "as_of_date", None),
         version_registry=getattr(args, "version_registry", None),
-        agent_mode=getattr(args, "agent_mode", "off"), max_agent_steps=steps, **(memory_options or {}))
+        agent_mode=getattr(args, "agent_mode", "off"), max_agent_steps=steps,
+        graph_mode_requested=getattr(args, "graph_mode", "off"), **(memory_options or {}))
     record = execution["record"] if execution else {}
-    return {**result, "question_id": question["question_id"], "strategy": record.get("strategy"),
-            "dry_run": args.dry_run, "generated_at": datetime.now().isoformat(timespec="seconds"),
-            "context_token_count": record.get("token_count"), "context_skipped": record.get("skipped", []),
-            "context_text": record.get("context", "") if args.dry_run else "",
-            "context_references": record.get("references", []),
-            "embedding_usage": record.get("embedding_usage"),
-            "coverage": record.get("coverage", {}).get("code"),
-            "retrieval_mode_requested": record.get("retrieval_mode_requested", args.retrieval_mode),
-            "retrieval_mode_actual": record.get("retrieval_mode_actual"),
-            "fallback_reason": record.get("fallback_reason")}
+    row = {**result, "question_id": question["question_id"], "strategy": record.get("strategy"),
+           "dry_run": args.dry_run, "generated_at": datetime.now().isoformat(timespec="seconds"),
+           "context_token_count": record.get("token_count"), "context_skipped": record.get("skipped", []),
+           "context_text": record.get("context", "") if args.dry_run else "",
+           "context_references": record.get("references", []),
+           "embedding_usage": record.get("embedding_usage"),
+           "coverage": record.get("coverage", {}).get("code"),
+           "retrieval_mode_requested": record.get("retrieval_mode_requested", args.retrieval_mode),
+           "retrieval_mode_actual": record.get("retrieval_mode_actual"),
+           "fallback_reason": record.get("fallback_reason")}
+    return row
 
 
 def write_jsonl(path: Path, rows: list[dict]) -> None:

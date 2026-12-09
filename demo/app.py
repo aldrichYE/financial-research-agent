@@ -36,6 +36,7 @@ from financial_report_rag.generation.llm_client import DEFAULT_MAX_TOKENS, OpenA
 from financial_report_rag.ingestion.kb_lifecycle import KnowledgeBase  # noqa: E402
 from financial_report_rag.retrieval.index_identity import default_index_dir, read_index_identity  # noqa: E402
 from financial_report_rag.retrieval.query_service import persist_query_record  # noqa: E402
+from financial_report_rag.retrieval.routed_retriever import graph_receipt  # noqa: E402
 from financial_report_rag.service.audit import AuditWriter  # noqa: E402
 from financial_report_rag.service.context_mode import CONTEXT_MODES, ContextModeError, recap_session_findings  # noqa: E402
 from financial_report_rag.service.memory_store import (  # noqa: E402
@@ -57,6 +58,8 @@ class DemoConfig:
     index_identity: str = ""
     retrieval_mode: str = "bm25"
     rerank_mode: str = "off"
+    graph_mode: str = "off"
+    graph_db_path: str | None = None
 
 
 @st.cache_resource(show_spinner=False)
@@ -65,7 +68,8 @@ def load_retriever(config: DemoConfig):
 
     settings = RoutedRetrieverConfig(index_dir=config.index_dir, index_type=config.index_type,
                                      bm25_path=config.bm25_path, retrieval_mode=config.retrieval_mode,
-                                     rerank_mode=config.rerank_mode)
+                                     rerank_mode=config.rerank_mode, graph_mode=config.graph_mode,
+                                     graph_db_path=config.graph_db_path)
     return RoutedRetriever(settings, base_dir=ROOT)
 
 
@@ -295,6 +299,16 @@ def retrieval_run_record(result: dict) -> dict:
                         "working_directory": str(Path.cwd())}}
 
 
+def render_graph_paths(receipt) -> None:
+    if not receipt or not receipt.get("paths"):
+        return
+    st.markdown("**图谱多跳路径**")
+    triggers = "、".join(receipt["triggers"])
+    st.caption(f"状态 {receipt['status']} · 触发 {triggers} · 最远 {receipt['hops_traversed']} 跳")
+    for path in receipt["paths"]:
+        st.text(path["path_summary"])
+
+
 def render_pipeline_trace(trace: dict) -> None:
     if not trace:
         return
@@ -311,6 +325,7 @@ def render_pipeline_trace(trace: dict) -> None:
             st.markdown("**财报版本与披露时点**")
             st.json(governance, expanded=False)
         render_memory_audit(prepare)
+        render_graph_paths(trace.get("graph_retrieval"))
         st.markdown("**内容分流 · 检索算法 · 过滤策略**")
         st.json({key: route[key] for key in ("content_channels", "algorithms", "filter_policy")}, expanded=False)
         if route["filter_policy"]["general"]["enabled"]:
@@ -673,8 +688,8 @@ def _render_kb_diff(*, kb=None, api=None, versions=None):
 
 
 class APIRequestError(ValueError):
-    def __init__(self, status_code):
-        super().__init__("API 请求未成功")
+    def __init__(self, status_code, message="API 请求未成功"):
+        super().__init__(message)
         self.status_code = status_code
 
 
@@ -695,7 +710,15 @@ def _api_client(service_url, token, timeout):
         with httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False) as client:
             response = client.request(method, service_url.rstrip("/") + path, headers=headers, json=body or None)
             if not response.is_success:
-                raise APIRequestError(response.status_code)
+                if response.status_code == 503 and path == "/v1/qa":
+                    try:
+                        error = response.json()
+                    except ValueError:
+                        error = None
+                    if isinstance(error, dict) and error.get("code") == "graph_unavailable":
+                        raise APIRequestError(503, "当前索引的财报知识图谱不可用。")
+                message = "API 问答失败，请检查服务和请求参数。" if path == "/v1/qa" else "API 请求未成功"
+                raise APIRequestError(response.status_code, message)
             return response.json() if response.content else None
 
     return request
@@ -986,11 +1009,12 @@ def _render_working_board(session, store, api, *, version, pinned_version, as_of
 
 
 def _reverify_local_bookmark(bookmark, profiles, board, session, resolved, catalog, *, as_of_date,
-                             retrieval_mode, dry_run, model, timeout):
+                             retrieval_mode, dry_run, model, timeout, graph_mode="off"):
     directory, _, version = resolved
     identity = read_index_identity(directory, _resolved=resolved)
     config = DemoConfig(index_dir=identity["index_dir"], bm25_path=identity["bm25_path"],
-                        index_identity=identity["identity_id"], retrieval_mode=retrieval_mode)
+                        index_identity=identity["identity_id"], retrieval_mode=retrieval_mode, graph_mode=graph_mode,
+                        graph_db_path=os.getenv("FINANCIAL_RAG_GRAPH_DB") or None)
     session_id = session["session_id"] if session else None
     memory = {"profile_id": bookmark["profile_id"], "profile": profiles.get_effective_profile(bookmark["profile_id"])}
     if session_id:
@@ -1008,7 +1032,7 @@ def _reverify_local_bookmark(bookmark, profiles, board, session, resolved, catal
             os.getenv("DEEPSEEK_API_KEY", ""), FLASH_BASE_URL, model, float(timeout), DEFAULT_MAX_TOKENS,
         ),
         dry_run=dry_run, as_of_date=cutoff, session_id=session_id, context_mode="profile_memory",
-        memory_context=memory, request_id=request_id,
+        memory_context=memory, request_id=request_id, graph_mode_requested=graph_mode,
     )
     historical = evaluate_bookmark(bookmark, current_kb_version_id=version,
                                    current_as_of_date=cutoff, current_catalog=catalog)
@@ -1018,7 +1042,7 @@ def _reverify_local_bookmark(bookmark, profiles, board, session, resolved, catal
 
 
 def _render_bookmarks(profile_id, profiles, board, api, path, namespace, bookmarks, session, findings, *,
-                      index_dir, resolved, catalog, params, retrieval_mode, dry_run, model, timeout):
+                      index_dir, resolved, catalog, params, retrieval_mode, dry_run, model, timeout, graph_mode="off"):
     st.markdown("### 跨会话研究书签")
     session_id = session["session_id"] if session else None
     latest = findings[-1] if findings else None
@@ -1105,11 +1129,11 @@ def _render_bookmarks(profile_id, profiles, board, api, path, namespace, bookmar
             with st.spinner("正在重新检索及核对证据..."):
                 if api is not None:
                     receipt = api("POST", f"{item_path}/reverify", target_session_id=session_id,
-                                  retrieval_mode=retrieval_mode, dry_run=dry_run, **params)
+                                  retrieval_mode=retrieval_mode, graph_mode=graph_mode, dry_run=dry_run, **params)
                 else:
                     receipt = _reverify_local_bookmark(
                         bookmark, profiles, board, session, resolved, catalog, as_of_date=cutoff,
-                        retrieval_mode=retrieval_mode, dry_run=dry_run, model=model, timeout=timeout,
+                        retrieval_mode=retrieval_mode, dry_run=dry_run, model=model, timeout=timeout, graph_mode=graph_mode,
                     )
             verification = receipt["verification_result"]
             st.markdown("**本次核验结果**")
@@ -1126,7 +1150,8 @@ def _render_bookmarks(profile_id, profiles, board, api, path, namespace, bookmar
 
 
 def render_memory_panel(context_mode, profile_id, session, store, api, *, suffix,
-                        version, pinned_version, as_of_date, index_dir, retrieval_mode, dry_run, model, timeout):
+                        version, pinned_version, as_of_date, index_dir, retrieval_mode, dry_run, model, timeout,
+                        graph_mode="off"):
     with st.expander("记忆与研究白板"):
         if message := st.session_state.pop("memory_flash", None):
             st.success(message)
@@ -1165,7 +1190,8 @@ def render_memory_panel(context_mode, profile_id, session, store, api, *, suffix
             board = SessionWorkingMemory(store) if store is not None and api is None else None
             _render_bookmarks(profile_id, profiles, board, api, f"{path}/bookmarks", namespace, bookmarks, session,
                               memory.get("pinned_findings", []), index_dir=index_dir, resolved=resolved, catalog=catalog,
-                              params=params, retrieval_mode=retrieval_mode, dry_run=dry_run, model=model, timeout=timeout)
+                              params=params, retrieval_mode=retrieval_mode, dry_run=dry_run, model=model, timeout=timeout,
+                              graph_mode=graph_mode)
 
 
 def render_api_result(result, api):
@@ -1186,6 +1212,7 @@ def render_api_result(result, api):
         render_references(result["references"] or result.get("context_references", []))
     with st.expander("十阶段 Trace 摘要"):
         render_memory_audit(result)
+        render_graph_paths(result.get("graph_retrieval"))
         st.json(result["pipeline_trace_summary"])
     render_feedback(result, api=api)
 
@@ -1423,6 +1450,7 @@ def main() -> None:
         rerank_mode = st.selectbox("语义精排", rerank_modes, index=1 if hybrid_index else 0,
                                   key="rerank_hybrid" if hybrid_index else "rerank_bm25",
                                   disabled=not hybrid_index)
+        graph_mode = st.selectbox("图谱多跳检索", ["off", "auto", "on"], key="graph_mode")
         agent_modes = ["off", "auto"]
         agent_mode = st.selectbox("受控补检 Agent", agent_modes, index=1 if hybrid_index else 0,
                                   key="agent_hybrid" if hybrid_index else "agent_bm25")
@@ -1478,7 +1506,7 @@ def main() -> None:
         render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, registry_text,
                   version_registry, dry_run, agent_mode, max_agent_steps, model, timeout,
                   store=store, session=session, api=api, pinned_version=pinned_version, api_key=api_key, ops=ops,
-                  context_mode=context_mode, profile_id=profile_id)
+                  context_mode=context_mode, profile_id=profile_id, graph_mode=graph_mode)
         if not api_requested or api is not None:
             version = pinned_version or (identity or {}).get("kb_version_id")
             if session and ops is not None and version:
@@ -1489,7 +1517,7 @@ def main() -> None:
                 render_memory_panel(context_mode, profile_id, session, store, api, suffix=suffix,
                                     version=version, pinned_version=pinned_version, as_of_date=as_of_date,
                                     index_dir=selected_path, retrieval_mode=retrieval_mode,
-                                    dry_run=dry_run, model=model, timeout=timeout)
+                                    dry_run=dry_run, model=model, timeout=timeout, graph_mode=graph_mode)
             except (OSError, ValueError, KeyError, sqlite3.Error, httpx.HTTPError):
                 st.warning("记忆操作未完成，请核对截止时点、服务权限与会话状态。")
 
@@ -1497,7 +1525,7 @@ def main() -> None:
 def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, registry_text,
               version_registry, dry_run, agent_mode, max_agent_steps, model, timeout, *,
               store=None, session=None, api=None, pinned_version=None, api_key="", ops=None,
-              context_mode="stateless", profile_id=None):
+              context_mode="stateless", profile_id=None, graph_mode="off"):
     session_id = session["session_id"] if session else None
     samples = sample_questions()
     st.subheader("示例问题")
@@ -1527,7 +1555,7 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
         return
     if api is not None:
         selection = (api_key, session_id, pinned_version or identity.get("kb_version_id"), as_of_date,
-                     retrieval_mode, rerank_mode, agent_mode, max_agent_steps, dry_run, context_mode, profile_id)
+                     retrieval_mode, rerank_mode, graph_mode, agent_mode, max_agent_steps, dry_run, context_mode, profile_id)
         if run:
             if not query.strip():
                 st.warning("请先输入问题。")
@@ -1535,9 +1563,12 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
             try:
                 result = api("POST", "/v1/qa", question=query.strip(), question_type=question_type,
                              session_id=session_id, kb_version=pinned_version, as_of_date=as_of_date,
-                             retrieval_mode=retrieval_mode, rerank_mode=rerank_mode, dry_run=dry_run,
+                             retrieval_mode=retrieval_mode, rerank_mode=rerank_mode, graph_mode=graph_mode, dry_run=dry_run,
                              agent_mode=agent_mode, max_agent_steps=max_agent_steps,
                              context_mode=context_mode, profile_id=profile_id)
+            except APIRequestError as exc:
+                st.error(str(exc))
+                return
             except (ValueError, httpx.HTTPError):
                 st.error("API 问答失败，请检查服务和请求参数。")
                 return
@@ -1561,13 +1592,15 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
         if version and version != identity.get("kb_version_id"):
             identity = read_index_identity(identity["kb_root"], kb_version=version)
     config = DemoConfig(index_dir=identity["index_dir"], bm25_path=identity["bm25_path"],
-                        index_identity=identity["identity_id"], retrieval_mode=retrieval_mode, rerank_mode=rerank_mode)
+                        index_identity=identity["identity_id"], retrieval_mode=retrieval_mode, rerank_mode=rerank_mode,
+                        graph_mode=graph_mode, graph_db_path=os.getenv("FINANCIAL_RAG_GRAPH_DB") or None)
 
     if not run:
         last_result = st.session_state.get("last_demo_result")
         if (last_result and last_result.get("base_index_id") == base_index_id
                 and last_result.get("run_record", {}).get("retrieval_mode_requested") == retrieval_mode
                 and last_result.get("run_record", {}).get("rerank_mode_requested") == rerank_mode
+                and last_result.get("run_record", {}).get("graph_mode_requested") == graph_mode
                 and last_result.get("governance_options") == (as_of_date, registry_text)
                 and last_result.get("agent_options") == (agent_mode, max_agent_steps)
                 and last_result.get("session_id") == session_id
@@ -1609,7 +1642,8 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
                                                 as_of_date=as_of_date, version_registry=version_registry,
                                                 agent_mode=agent_mode, max_agent_steps=max_agent_steps,
                                                 session_id=session_id, rollout_bucket=bucket,
-                                                context_mode=context_mode, memory_context=memory)
+                                                context_mode=context_mode, memory_context=memory,
+                                                graph_mode_requested=graph_mode)
         except ContextModeError as exc:
             st.error(str(exc))
             return
@@ -1619,7 +1653,11 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
     }
     show_actual_mode(actual_mode, record)
     run_record = retrieval_run_record({"query_record": record})
+    graph_retrieval = result.get("graph_retrieval", record.get("graph_retrieval"))
+    if graph_retrieval is None:
+        graph_retrieval = graph_receipt(graph_mode, "off")
     run_record.update(run_id=result["run_id"], pipeline_trace=result["pipeline_trace"], rerank_mode_requested=rerank_mode,
+                      graph_mode_requested=result.get("graph_mode_requested", graph_mode), graph_retrieval=graph_retrieval,
                       answer_status=result["status"], answer=result["answer"], answer_references=result["references"],
                       facts=result["facts"], calculations=result["calculations"], analysis=result["analysis"],
                       missing=result["missing"], answer_engine=result.get("answer_engine"),

@@ -29,6 +29,7 @@ from ..facts.answer_path import render_fact_answer
 from ..facts.version_diff import diff_kb_snapshots, scan_snapshot_restatements
 from ..generation.answer_service import FLASH_BASE_URL, _render_grounded, answer_question, default_deepseek_model
 from ..generation.llm_client import OpenAIChatClient, OpenAIChatConfig, create_shared_http_client
+from ..graph.store import GRAPH_STORE_NAME, read_graph_summary
 from ..ingestion.kb_lifecycle import KnowledgeBase, _read, _write
 from ..ingestion.kb_maintenance import gc_snapshots
 from ..governance.runtime import OpsRuntime
@@ -36,6 +37,8 @@ from ..governance.rollout import RolloutConflict
 from ..pipeline_trace import _safe_snapshot, current_trace_stages
 from ..request_context import REQUEST_ID_PATTERN, RequestDisconnected, check_request_connected, request_scope
 from ..retrieval.index_identity import default_index_dir, resolve_snapshot
+from ..retrieval.routed_retriever import GraphUnavailableError, graph_receipt
+from ..retrieval.snapshot_leases import snapshot_lease
 from .audit import AuditWriter
 from .context_mode import ContextModeError, recap_session_findings, select_context_mode
 from .job_runner import JobRunner, UploadError
@@ -56,6 +59,7 @@ _MESSAGES = {
     "invalid_filename": "仅接收文件名安全的 PDF。", "invalid_pdf": "上传内容须为 PDF。",
     "upload_too_large": "PDF 大小超过限制。", "kb_unavailable": "请为服务配置已初始化的受管知识库。",
     "index_unavailable": "所选索引或历史快照不可用。", "answer_failed": "本次问答未能完成核验。",
+    "graph_unavailable": "当前索引的财报知识图谱不可用。",
     "memory_unavailable": "长期记忆存储暂不可用。",
     "job_conflict": "当前任务状态不允许恢复。", "internal_error": "服务未能完成请求。",
     "method_not_allowed": "接口不支持该请求方法。",
@@ -97,6 +101,7 @@ ROUTE_AUTH_POLICY: dict[tuple[str, str], str] = {
     ("POST", "/v1/sessions/{session_id}/recap"): "strict_bearer_required",
     ("GET", "/v1/kb/status"): "api_token",
     ("GET", "/v1/kb/versions"): "api_token",
+    ("GET", "/v1/kb/graph/summary"): "api_token",
     ("POST", "/v1/kb/diff"): "api_token",
     ("POST", "/v1/kb/documents"): "api_token",
     ("POST", "/v1/kb/deprecate"): "api_token",
@@ -183,6 +188,7 @@ class QAInput(_Input):
     question_type: Literal["auto", "fact", "compare", "summary"] = "auto"
     retrieval_mode: Literal["bm25", "auto", "hybrid", "dense"] = "bm25"
     rerank_mode: Literal["off", "auto", "cloud"] | None = None
+    graph_mode: Literal["off", "auto", "on"] = "off"
     agent_mode: Literal["off", "auto"] = "off"
     max_agent_steps: int = Field(default=2, ge=0, le=2)
     dry_run: bool = False
@@ -267,6 +273,7 @@ class BookmarkRestoreInput(BookmarkSnapshotInput):
 class BookmarkReverifyInput(BookmarkSnapshotInput):
     target_session_id: UUID | None = None
     retrieval_mode: Literal["bm25", "auto", "hybrid", "dense"] = "bm25"
+    graph_mode: Literal["off", "auto", "on"] = "off"
     dry_run: bool = False
 
 
@@ -384,8 +391,11 @@ class SlidingWindow:
             return None
 
 
-def _error_body(request_id, code):
-    return {"error_code": code, "message": _MESSAGES[code], "request_id": request_id}
+def _error_body(request_id, code, *, detail=None):
+    body = {"error_code": code, "message": _MESSAGES[code], "request_id": request_id}
+    if code == "graph_unavailable":
+        body.update(code=code, detail=detail or body["message"])
+    return body
 
 
 def _reject(status, code):
@@ -457,16 +467,19 @@ def _event(event, payload):
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False, allow_nan=False)}\n\n"
 
 
-def _projection(result, execution, request_id, rewrite, session_id):
+def _projection(result, execution, request_id, rewrite, session_id, payload):
     trace = result["pipeline_trace"]
     stages = current_trace_stages(trace)
-    receipt = execution["record"] if execution else {}
+    receipt = execution["record"] if execution else {"graph_retrieval": result.get("graph_retrieval")}
     retrieval = stages["retrieval"]["output"]
     boundary = stages["boundary"]["output"]
     status = result["status"]
     fact_layer = result.get("fact_layer")
     recap = result.get("recap")
     unavailable = status == "error"
+    error = _error_body(request_id, "answer_failed") if unavailable else None
+    if (result.get("error") or {}).get("code") == "graph_unavailable":
+        error = _error_body(request_id, "graph_unavailable", detail=result["error"]["detail"])
     signed = ""
     if status in {"answered", "partial"}:
         signed = (result["answer"] if recap is not None else
@@ -498,6 +511,8 @@ def _projection(result, execution, request_id, rewrite, session_id):
                                        "display_amounts", "recap") if key in result},
         "missing": gaps,
         "retrieval_mode_actual": receipt.get("retrieval_mode_actual"),
+        "graph_mode_requested": result.get("graph_mode_requested", "off"),
+        "graph_retrieval": receipt.get("graph_retrieval") or graph_receipt(payload.graph_mode, "off"),
         "pipeline_trace_summary": {
             "schema": trace["schema"], "stages": {name: node["status"] for name, node in stages.items()},
             "coverage_code": boundary.get("code"),
@@ -506,7 +521,7 @@ def _projection(result, execution, request_id, rewrite, session_id):
             "generation_requests": result["generation_requests"],
             "agent_steps": (trace.get("agent_loop") or {}).get("steps_executed", 0),
         },
-        "usage": result["usage"], "error": _error_body(request_id, "answer_failed") if unavailable else None,
+        "usage": result["usage"], "error": error,
     })
 
 
@@ -700,21 +715,25 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
                 if mode == "profile_memory":
                     context.update(profile_id=payload.profile_id,
                                    profile=memory_call(payload.profile_id, "get_effective_profile"))
-                with retriever.routing_options(retrieval_mode=payload.retrieval_mode, rerank_mode=payload.rerank_mode):
+                with retriever.routing_options(retrieval_mode=payload.retrieval_mode, rerank_mode=payload.rerank_mode,
+                                               graph_mode=payload.graph_mode):
                     result, execution = answer_question(
                         lambda: retriever, question, payload.question_type, index_identity=identity,
                         client_factory=client_factory or default_client_factory, dry_run=payload.dry_run, as_of_date=as_of,
                         agent_mode=payload.agent_mode, max_agent_steps=payload.max_agent_steps,
                         session_id=session_id if use_session else None, progress=progress, answer_engine="grounded",
-                        rollout_bucket=bucket, context_mode=mode, memory_context=context, request_id=request_id)
+                        rollout_bucket=bucket, context_mode=mode, memory_context=context, request_id=request_id,
+                        graph_mode_requested=payload.graph_mode)
         except ContextModeError:
             _reject(422, "invalid_request")
+        except GraphUnavailableError:
+            _reject(503, "graph_unavailable")
         except (OSError, ValueError, RuntimeError, KeyError):
             _reject(503, "index_unavailable")
         check_request_connected()
         rewrite = result.get("session_rewrite") or {"original_query": question, "standalone_query": question,
                                                     "resolved_slots": {}, "rewritten": False}
-        public = _projection(result, execution, request_id, rewrite, session_id)
+        public = _projection(result, execution, request_id, rewrite, session_id, payload)
         traces.mkdir(parents=True, exist_ok=True)
         trace_path = traces / f"{result['run_id']}.json"
         _write(trace_path, result["pipeline_trace"])
@@ -759,7 +778,10 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
 
     @app.post("/v1/qa")
     def qa(payload: QAInput, request: Request):
-        return ask(payload, request.state.request_id, mode=qa_mode(payload))
+        result = ask(payload, request.state.request_id, mode=qa_mode(payload))
+        if (result["error"] or {}).get("code") == "graph_unavailable":
+            return JSONResponse(result["error"], status_code=503)
+        return result
 
     @app.post("/v1/qa/stream")
     async def qa_stream(payload: QAInput, request: Request):
@@ -1010,7 +1032,8 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
             question=bookmark["standalone_query"] or bookmark["original_query"],
             question_type=question_type if question_type in ("auto", "fact", "compare", "summary") else "auto",
             session_id=payload.target_session_id, kb_version=current["current_kb_version_id"],
-            as_of_date=as_of_date, retrieval_mode=payload.retrieval_mode, dry_run=payload.dry_run,
+            as_of_date=as_of_date, retrieval_mode=payload.retrieval_mode, graph_mode=payload.graph_mode,
+            dry_run=payload.dry_run,
             context_mode="profile_memory", profile_id=profile_id,
         )
         verified, finding = ask(qa_payload, request.state.request_id, mode=qa_mode(qa_payload),
@@ -1107,6 +1130,19 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
     def kb_versions():
         require_kb()
         return kb.versions()
+
+    @app.get("/v1/kb/graph/summary")
+    def kb_graph_summary(kb_version: str | None = Query(None, max_length=80)):
+        try:
+            resolved = resolve_snapshot(index_dir, kb_version)
+            directory, _, version = resolved
+            with snapshot_lease(*resolved):
+                path = directory / GRAPH_STORE_NAME
+                if not path.is_file():
+                    return {"available": False, "kb_version_id": version}
+                return {"available": True, "kb_version_id": version, **read_graph_summary(path)}
+        except (OSError, ValueError, RuntimeError, sqlite3.Error, KeyError):
+            _reject(503, "index_unavailable")
 
     @app.post("/v1/kb/diff")
     def kb_diff(payload: DiffInput, request: Request):

@@ -7,6 +7,8 @@ import os
 import re
 from pathlib import Path
 
+from ..graph.schema import GRAPH_MANIFEST_SCHEMA, GRAPH_STORE_NAME
+
 
 BM25_INDEX_SCHEMA = "financial.bm25_index.v1"
 HYBRID_INDEX_SCHEMA = "financial.hybrid_index.v1"
@@ -234,6 +236,14 @@ def read_index_identity(index_dir: str | Path, *, index_type: str = "flat", bm25
         artifacts["facts.sqlite"] = directory / "facts.sqlite"
     elif managed and ("facts.sqlite" in recorded_hashes or (directory / "facts.sqlite").exists()):
         raise ValueError("受管快照有未经登记的财务事实库")
+    graph_store = receipt.get("financial_graph")
+    if graph_store is not None:
+        if (not managed or not isinstance(graph_store, dict) or graph_store.get("schema") != GRAPH_MANIFEST_SCHEMA
+                or not isinstance(graph_store.get("counts"), dict) or GRAPH_STORE_NAME not in recorded_hashes):
+            raise ValueError("财报知识图谱的格式、计数或 SHA-256 登记无效")
+        artifacts[GRAPH_STORE_NAME] = directory / GRAPH_STORE_NAME
+    elif managed and (GRAPH_STORE_NAME in recorded_hashes or (directory / GRAPH_STORE_NAME).exists()):
+        raise ValueError("受管快照有未经登记的财报知识图谱")
     require_hashes = bm25_only or hybrid or receipt.get("schema") == "financial.mainline_index.v1"
     if require_hashes and not set(artifacts) <= set(recorded_hashes):
         raise ValueError("正式索引缺少必要的 artifact 哈希登记")
@@ -288,5 +298,7 @@ def read_index_identity(index_dir: str | Path, *, index_type: str = "flat", bm25
         identity["vector_backend"] = vector_backend
     if fact_store is not None:
         identity.update(financial_facts_path=str(artifacts["facts.sqlite"]), financial_facts=fact_store)
+    if graph_store is not None:
+        identity.update(financial_graph_path=str(artifacts[GRAPH_STORE_NAME]), financial_graph=graph_store)
     identity["identity_id"] = index_identity_digest(identity)
     return identity

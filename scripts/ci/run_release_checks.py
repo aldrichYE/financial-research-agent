@@ -31,7 +31,7 @@ FORMAL_MODULES = ("test_answer_service", "test_daily_entry", "test_query_service
                   "test_v41_memory_context_modes", "test_v42_retrieval_concurrency",
                   "test_v42_filing_dates", "test_v42_exact_cache", "test_v42_job_subprocess",
                   "test_fact_version_diff", "test_ops_audit_and_gateway", "test_v44_memory_propose_confirm",
-                  "test_v44_cross_session_bookmarks")
+                  "test_v44_cross_session_bookmarks", "test_v45_financial_graph_store", "test_v45_graph_rag_integration")
 HISTORICAL_EXCLUSIONS = (
     "test_generation_provider.GenerationProviderTests.test_cli_rejects_bad_route_before_retrieving_or_reading_credentials",
     "test_generation_provider.GenerationProviderTests.test_deepseek_default_uses_only_its_own_key_and_endpoint",
@@ -47,7 +47,8 @@ CORE_IMPORTS = (
     "financial_report_rag.service.retriever_pool", "financial_report_rag.service.context_mode",
     "financial_report_rag.service.memory_store", "financial_report_rag.service.audit",
     "financial_report_rag.facts.exact_cache", "financial_report_rag.facts.version_diff",
-    "financial_report_rag.service.job_worker",
+    "financial_report_rag.service.job_worker", "financial_report_rag.graph.store",
+    "financial_report_rag.graph.retriever",
 )
 CLOUD_CALL_LIMIT = 2
 OFFLINE_NETWORK_LOG = "FINANCIAL_RAG_OFFLINE_NETWORK_LOG"

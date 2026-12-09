@@ -8,11 +8,13 @@ import re
 import sqlite3
 import time
 
-from financial_report_rag.pipeline_trace import build_pipeline_trace
+from financial_report_rag.pipeline_trace import _safe_snapshot, build_pipeline_trace
 from financial_report_rag.request_context import RequestDisconnected, check_request_connected
 from financial_report_rag.retrieval.evidence import assess_query_coverage
 from financial_report_rag.retrieval.query_service import run_evidence_query
-from financial_report_rag.retrieval.routed_retriever import EmbeddingUnavailableError, retrieval_error_detail
+from financial_report_rag.retrieval.routed_retriever import (
+    EmbeddingUnavailableError, GraphUnavailableError, graph_receipt, retrieval_error_detail,
+)
 from financial_report_rag.retrieval.snapshot_leases import lease_managed_answer
 from .calculator import calculate, parse_decimal
 from .citation_verifier import CitationVerifier, literal_text_is_present, reference_number
@@ -330,7 +332,11 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
                          answer_engine=None, request_id=None):
     """Answer using exactly the formatted sources returned by run_evidence_query."""
     fmt, coverage = execution["formatted"], execution["coverage"]
-    result = _base_result(query, question_type, execution["record"]["index_identity"])
+    record = execution["record"]
+    result = _base_result(query, question_type, record["index_identity"])
+    requested_graph = record.get("graph_mode_requested", "off")
+    if requested_graph != "off":
+        result.update(graph_mode_requested=requested_graph, graph_retrieval=record.get("graph_retrieval"))
     legacy = (answer_engine or os.getenv("FINANCIAL_RAG_ANSWER_ENGINE")) == "legacy"
     result["answer_engine"] = "legacy" if legacy else "grounded"
     result["scope"]["sources"] = [{k: ref.get(k) for k in ("ref_id", "source", "pages")} for ref in fmt.references]
@@ -460,7 +466,7 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
                     question_id="demo_001", context_config=None, summary_config=None, dry_run=False,
                     as_of_date=None, version_registry=None, agent_mode="off", max_agent_steps=2,
                     session_id=None, session_rewrite=None, progress=None, answer_engine=None, rollout_bucket=None,
-                    context_mode="stateless", memory_context=None, request_id=None):
+                    context_mode="stateless", memory_context=None, request_id=None, graph_mode_requested="off"):
     """Run one query and optionally supplement a grounded answer within its original scope."""
     from ..agent.bounded_agent import run_bounded_agent, validate_agent_options
     from ..facts.answer_path import compose_fact_answer, explanation_coverage, run_fact_query
@@ -507,16 +513,38 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
         actual_type = execution["record"]["question_type"] if execution else result.get("question_type", question_type)
         if memory is not None:
             observed = {**observed, "memory_context": memory.receipt}
-        return build_pipeline_trace(query=stage_query, requested_type=requested_type, actual_type=actual_type,
+        trace = build_pipeline_trace(query=stage_query, requested_type=requested_type, actual_type=actual_type,
                                     identity=index_identity, question_id=question_id, dry_run=dry_run,
                                     summary_config=summary_config, result=result, execution=execution,
                                     observed=observed, classify_ms=classify_ms, answer_ms=answer_ms,
                                     session_id=session_id, session_rewrite=session_rewrite,
                                     rollout_bucket=rollout_bucket, request_id=request_id)
+        raw = execution["record"] if execution else observed.get("failed_retrieval_trace", {})
+        if receipt := raw.get("graph_retrieval") or result.get("graph_retrieval"):
+            trace["graph_retrieval"] = _safe_snapshot(receipt)
+        return trace
+
+    def retrieval_error(exc):
+        result = _error(_base_result(query, question_type, index_identity), "retrieval",
+                        "所选索引检索或证据回读失败。", exc)
+        result["error"]["detail"] = retrieval_error_detail(exc)
+        if isinstance(exc, GraphUnavailableError):
+            result["error"]["code"] = "graph_unavailable"
+            observation.setdefault("failed_retrieval_trace", {
+                "graph_retrieval": graph_receipt(observation.get("graph_mode_requested", graph_mode_requested), "unavailable")
+            })
+        return finish(result, None)
 
     def finish(result, execution, answer_ms=None):
         check_request_connected()
         with_display(result)
+        requested_graph = observation.get("graph_mode_requested", graph_mode_requested)
+        if requested_graph != "off":
+            record = execution["record"] if execution else {}
+            receipt = record.get("graph_retrieval") or observation.get("failed_retrieval_trace", {}).get("graph_retrieval")
+            status = "skipped_coverage" if observation.get("coverage", {}).get("allow_context") is False else "skipped"
+            result.update(graph_mode_requested=requested_graph,
+                          graph_retrieval=receipt or graph_receipt(requested_graph, status))
         trace = snapshot(query, result, execution, observation, answer_ms)
         result.update(run_id=trace["run_id"], pipeline_trace=trace)
         if execution:
@@ -599,6 +627,8 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
                 unavailable = bool(narrative.get("error"))
             except RequestDisconnected:
                 raise
+            except GraphUnavailableError as exc:
+                return retrieval_error(exc)
             except (Exception, SystemExit):
                 # Retrieval and prose generation are optional once the audited numbers are available.
                 unavailable = True
@@ -624,10 +654,7 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
     except RequestDisconnected:
         raise
     except (Exception, SystemExit) as exc:
-        result = _error(_base_result(query, question_type, index_identity), "retrieval",
-                        "所选索引检索或证据回读失败。", exc)
-        result["error"]["detail"] = retrieval_error_detail(exc)
-        return finish(result, None)
+        return retrieval_error(exc)
     if progress:
         progress("answer", "skipped" if dry_run or not execution["coverage"]["allow_context"] else "started")
     answer_started = time.perf_counter()
