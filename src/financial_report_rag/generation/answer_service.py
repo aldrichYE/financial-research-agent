@@ -594,8 +594,9 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
                     question_id="demo_001", context_config=None, summary_config=None, dry_run=False,
                     as_of_date=None, version_registry=None, agent_mode="off", max_agent_steps=2,
                     session_id=None, session_rewrite=None, progress=None, answer_engine=None, rollout_bucket=None,
-                    context_mode="stateless", memory_context=None, request_id=None, graph_mode_requested="off"):
-    """Run one query and optionally supplement a grounded answer within its original scope."""
+                    context_mode="stateless", memory_context=None, request_id=None, graph_mode_requested="off",
+                    use_fact_layer=True):
+    """Run a scoped query. Evidence consumers may bypass the audited fact shortcut."""
     from ..agent.bounded_agent import run_bounded_agent, validate_agent_options
     from ..facts.answer_path import compose_fact_answer, explanation_coverage, run_fact_query
     from ..retrieval.index_identity import read_index_identity, snapshot_trace_fields
@@ -744,8 +745,10 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
         state = memory.receipt if memory is not None else {"context_mode": "stateless"}
         cache_namespace = (state["context_mode"], session_id, state.get("profile_id"))
     try:
-        structured = run_fact_query(index_identity, query, question_type, as_of_date=as_of_date,
-                                    version_registry=version_registry, cache_namespace=cache_namespace)
+        structured = None
+        if use_fact_layer:
+            structured = run_fact_query(index_identity, query, question_type, as_of_date=as_of_date,
+                                        version_registry=version_registry, cache_namespace=cache_namespace)
     except (ValueError, sqlite3.Error, OSError) as exc:
         result = _error(_base_result(query, question_type, index_identity), "fact_layer", "无法读取或核对当前快照的财务事实。", exc)
         return finish(result, None)
