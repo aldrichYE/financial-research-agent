@@ -126,8 +126,19 @@ GROUNDED_SYSTEM_PROMPT = """你是财报与研报问答助手。只使用本次�
 }"""
 
 
-def build_grounded_answer_messages(query: str, context_text: str) -> list[dict[str, str]]:
+def build_grounded_answer_messages(query: str, context_text: str, *, broad_query=None) -> list[dict[str, str]]:
+    system = GROUNDED_SYSTEM_PROMPT
+    if broad_query:
+        system += (
+            "\n按资料覆盖的维度组织同一 JSON 结构中的 facts 和 analysis：业绩与盈利、现金流与资产负债、"
+            "主营业务与研发，以及题目要求时的风险与展望。多公司问题逐家核验公司、报告期和口径，"
+            "口径或报告期不一致时分别列示。将缺少证据的所问维度、公司或期间列入 missing。"
+            "检索子查询只是召回线索，财务数值与分析均须逐字引用可用资料。"
+            "经营叙述限于报告披露，母公司报表指标只用母公司口径的表格。"
+        )
+        if broad_query["coverage_note"]:
+            system += "\n" + broad_query["coverage_note"]
     return [
-        {"role": "system", "content": GROUNDED_SYSTEM_PROMPT},
+        {"role": "system", "content": system},
         {"role": "user", "content": f"问题：{query}\n\n可用资料：\n{context_text}"},
     ]

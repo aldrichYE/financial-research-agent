@@ -476,6 +476,8 @@ def _projection(result, execution, request_id, rewrite, session_id, payload):
     status = result["status"]
     fact_layer = result.get("fact_layer")
     recap = result.get("recap")
+    clarification = result.get("clarification")
+    broad = result.get("broad_query")
     unavailable = status == "error"
     error = _error_body(request_id, "answer_failed") if unavailable else None
     if (result.get("error") or {}).get("code") == "graph_unavailable":
@@ -487,16 +489,20 @@ def _projection(result, execution, request_id, rewrite, session_id, payload):
                   else _render_grounded({**result, "missing": []}))
     if unavailable:
         display, gaps = _MESSAGES["answer_failed"], []
-    elif fact_layer is not None or recap is not None:
+    elif fact_layer is not None or recap is not None or clarification:
         display, gaps = result["answer"], result["missing"]
     elif status == "partial":
         gaps = ["已核验资料只覆盖问题的一部分。"]
-        display = signed + "\n\n" + gaps[0]
+        if broad:
+            gaps.extend(broad["missing_coverage"])
+        display = signed + "\n\n" + "\n".join(gaps)
     elif status == "not_found" and boundary.get("allow_context") is not False:
         display, gaps = "所选报告中未找到可核验的答案。", []
     else:
         display = result["answer"] if result.get("display_amounts") else signed or result["answer"]
         gaps = result["missing"] if result.get("memory_applied") and boundary.get("allow_context") is False else []
+    if status in {"answered", "partial"} and (note := result.get("answer_scope_note")) and note not in display:
+        display += "\n\n" + note
     return _safe_snapshot({
         "request_id": request_id, "run_id": result["run_id"], "session_id": session_id,
         "kb_version_id": result.get("kb_version_id"), "vector_backend": result.get("vector_backend"),
@@ -508,7 +514,8 @@ def _projection(result, execution, request_id, rewrite, session_id, payload):
         "facts": result["facts"], "calculations": result["calculations"], "analysis": result["analysis"],
         **({"fact_layer": fact_layer} if fact_layer is not None else {}),
         **{key: result[key] for key in ("context_mode", "profile_id", "memory_applied", "effective_as_of_date",
-                                       "display_amounts", "recap") if key in result},
+                                       "display_amounts", "recap", "clarification", "broad_query",
+                                       "follow_up_suggestions", "assumed_defaults") if key in result},
         "missing": gaps,
         "retrieval_mode_actual": receipt.get("retrieval_mode_actual"),
         "graph_mode_requested": result.get("graph_mode_requested", "off"),
