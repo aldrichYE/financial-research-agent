@@ -1,7 +1,9 @@
 """Resolve explicit research context without treating memory as financial evidence."""
+from collections import deque
 from dataclasses import dataclass
 from decimal import localcontext
 from functools import lru_cache
+from heapq import nlargest
 import json
 from pathlib import Path
 import re
@@ -12,7 +14,10 @@ from ..facts.query_plan import (
 )
 from ..generation.calculator import parse_decimal
 from ..retrieval.evidence import FORWARD_LOOKING, _report_year_mentions, registered_documents
-from .query_contextualizer import _directory, _extract, _FILLER, _METRIC_RE, _POINTER, contextualize_query
+from .query_contextualizer import (
+    _directory, _expand_years, _extract, _FILLER, _FOLLOWUP, _METRIC_RE, _PARAMETER, _POINTER,
+    _REFERENCE_MARKER, _SUBTOPIC, contextualize_query, is_concept_question,
+)
 
 
 CONTEXT_MODES = ("stateless", "session_working", "profile_memory")
@@ -23,7 +28,11 @@ _AMOUNT_SCALES = {"元": 0, "千元": 3, "万元": 4, "百万元": 6, "亿元": 
 _DEFAULT_METRIC_LABELS = {**METRIC_LABELS, "revenue": "营收"}
 _WATCHLIST = re.compile(r"我(?:所)?关注的(?:公司|企业|车企)|我的关注清单")
 _RECAP = re.compile(r"(?:recap|(?:请)?(?:汇总|总结|回顾|复盘|列出)(?:一下)?(?:本|当前|这个)会话(?:中|里)?(?:的)?"
-                    r"(?:已核验|经核验)(?:的)?(?:发现|结论|结果)(?:[和与及](?:发现|结论|结果))?)[。！？!?]?$", re.I)
+                    r"(?:已核验|经核验)(?:的)?(?:发现|结论|结果)(?:[和与及](?:发现|结论|结果))?"
+                    r"|(?:请|帮我)?把(?:刚才|前面|本轮)(?:聊|讨论|查)的(?:内容|结果|结论)?整理成(?:一份)?(?:会议纪要|纪要|总结|笔记)"
+                    r"|(?:请|帮我)?(?:总结|复盘|回顾|汇总)(?:一下)?(?:刚才|前面)(?:聊|讨论|查)的(?:内容|结果|结论)?"
+                    r"|(?:请|帮我)?(?:总结|复盘|回顾|汇总)(?:一下)?(?:本|当前|这个)会话"
+                    r")[。！？!?]?$", re.I)
 _UPDATE_PREFIX = r"(?:后面|以后|接下来|本会话)(?:的查询)?都?\s*"
 _UPDATES = (
     (re.compile(_UPDATE_PREFIX + r"(?:按|用)\s*(?P<scope>母公司|单体|合并)(?:口径)?(?:\s*(?:查询|看|查))?"), "statement_scope"),
@@ -33,7 +42,9 @@ _UPDATES = (
 )
 _DISPLAY_REQUEST = re.compile(r"(?:[，,；;]\s*|\s+|^)(?:请)?(?:用|按|以)\s*(亿元|元)(?:为单位)?(?:展示|显示|呈现|列示)")
 _UNIVERSE = re.compile(r"(?:各家|每家|全部|所有)(?:公司|车企|企业)|整个行业|全体公司")
-_FOLLOWUP = re.compile(r"^(?:那|那么|再问)|呢[？?。]?$")
+_CONTINUATIONS = (_FOLLOWUP, _POINTER, _PARAMETER, _SUBTOPIC)
+_BACKGROUND_LIMIT = 1200
+_BACKGROUND_FINDINGS = 3
 
 
 class ContextModeError(ValueError):
@@ -48,6 +59,7 @@ class ContextResolution:
     updates: dict
     display_unit: str
     shortcut: dict | None = None
+    session_background: str = ""
 
 
 def select_context_mode(mode, *, session_id=None, profile_id=None):
@@ -115,7 +127,9 @@ def _summary_lines(findings, stale):
         locations = "；".join(
             f"{Path(ref['source']).name} 第{'、'.join(map(str, ref['pages']))}页"
             for ref in finding.get("references", ()) if ref.get("source") and ref.get("pages"))
-        lines.append(f"- {summaries}（run_id={finding['run_id']}；{locations}）")
+        topic = finding.get("topic")
+        title = f"{topic}｜" if topic and finding.get("finding_type") != "fact" else ""
+        lines.append(f"- {title}{summaries}（run_id={finding['run_id']}；{locations}）")
     for item in stale:
         lines.append(f"- 发现 {item['finding_id']}（run_id={item['run_id']}）因{labels[item['stale_reason']]}失效，须按当前条件重查。")
     return "\n".join(lines)
@@ -138,22 +152,24 @@ def recap_session_findings(findings, current_kb_version_id, current_as_of_date):
             "as_of_date": current_as_of_date}
 
 
-def _finding_turns(findings, directory):
-    turns = []
-    for finding in findings:
-        companies = _remembered_issuer_names(finding.get("company"), directory)
-        years = [f"{period}年" for period in (finding.get("periods") or ()) if type(period) is int and 2000 <= period <= 2099]
-        metrics = [METRIC_LABELS.get(label, label) for label in (finding.get("metrics") or ())
-                   if isinstance(label, str) and (label in METRIC_LABELS or _METRIC_RE.fullmatch(label))]
-        if companies:
-            scope = _SCOPES.get(finding.get("statement_scope"), "")
-            hint = f"{'与'.join(companies)} {'、'.join(years)} {scope} {'、'.join(metrics)}"
-            turns.append({"turn_id": finding.get("turn_id"), "standalone_query": hint})
-    return turns
+def _finding_turn(finding, directory):
+    companies = _remembered_issuer_names(finding.get("company"), directory)
+    years = [f"{period}年" for period in (finding.get("periods") or ()) if type(period) is int and 2000 <= period <= 2099]
+    metrics = [METRIC_LABELS.get(label, label) for label in (finding.get("metrics") or ())
+               if isinstance(label, str) and (label in METRIC_LABELS or _METRIC_RE.fullmatch(label))]
+    scope = _SCOPES.get(finding.get("statement_scope"))
+    return {"turn_id": finding.get("turn_id"), "standalone_query": "与".join(companies),
+            "continuation_slots": {"company": companies, "year": years,
+                                   "scope": [scope] if scope else [], "metric": metrics},
+            "finding": finding}
 
 
-def _history_turns(history, pin, cutoff):
-    recent = list(history)[-3:]
+def _history_turns(history, pin, cutoff, valid, directory):
+    if not pin:
+        return
+    recent = deque(history, maxlen=3)
+    recent_ids = {turn.get("turn_id") for turn in recent if turn.get("turn_id")}
+    verified_turns = {item.get("turn_id"): item for item in valid if item.get("turn_id") in recent_ids}
     for index, turn in enumerate(recent):
         original = turn.get("original_query")
         if turn.get("kb_version_id") != pin or turn.get("as_of_date") != cutoff or not isinstance(original, str):
@@ -162,8 +178,72 @@ def _history_turns(history, pin, cutoff):
             original, _ = _cutoff(original, cutoff)
         except ValueError:
             continue
+        rewrite = turn.get("session_rewrite") or {}
+        resolved = turn.get("resolved_slots") or {}
+        verified = verified_turns.get(turn.get("turn_id"))
+        verified_slots = (_finding_turn(verified, directory)["continuation_slots"]
+                          if verified and not verified.get("profile_derived") else None)
+        # Only a previously resolved continuation may propagate derived slots.
+        # Profile defaults and generated answer text are not prior utterances.
+        continuation = (resolved if rewrite.get("history_turns_used") and not (
+            verified and verified.get("profile_derived")) else None)
         yield {"turn_id": turn.get("turn_id"), "original_query": original, "status": turn.get("status"),
+               "continuation_slots": continuation, "finding": verified, "verified_slots": verified_slots,
                "clarification": turn.get("clarification") if index == len(recent) - 1 else None}
+
+
+def _session_background(rewrite, findings, directory):
+    """Select a bounded set of compatible findings. Only their grounded summaries enter the prompt."""
+    if not rewrite["history_turns_used"]:
+        return ""
+    slots = rewrite["resolved_slots"]
+    owners = set(slots["company"])
+    years = {int(year) for period in slots["year"] for year in re.findall(r"20\d{2}", period)}
+    scopes = set(slots["scope"])
+    if not owners or not years:
+        return ""
+
+    def compatible():
+        for index, finding in enumerate(findings):
+            companies = _remembered_issuer_names(finding.get("company"), directory)
+            periods = set(finding.get("periods") or ())
+            if (companies and set(companies) <= owners and periods and periods <= years
+                    and finding.get("verified_summary") and finding.get("references")
+                    and (not scopes or _SCOPES.get(finding.get("statement_scope")) in scopes | {None})):
+                yield index, finding
+
+    def relevance(entry):
+        index, finding = entry
+        topic = finding.get("topic")
+        return (finding.get("turn_id") in rewrite["history_turns_used"],
+                bool(topic and (topic == slots.get("active_focus") or topic in rewrite["original_query"])),
+                index)
+
+    primary = nlargest(_BACKGROUND_FINDINGS, compatible(), key=relevance)
+    if primary:
+        root = min(compatible(), key=lambda entry: (entry[1].get("topic") != slots.get("root_goal"), entry[0]))
+        if root not in primary:
+            primary = [*primary[:_BACKGROUND_FINDINGS - 1], root]
+
+    lines = []
+    for _, finding in primary:
+        selected = None
+        if finding.get("turn_id") in rewrite["history_turns_used"] and rewrite.get("referenced_point"):
+            selected = next((item for item in (finding.get("payload") or {}).get("points", ())
+                             if item["ordinal"] == rewrite["referenced_point"]), None)
+        if selected:
+            kind = "基于原文推断" if selected["kind"] == "inference" else "原文事实"
+            summary = f"第{selected['ordinal']}项（{kind}） {selected['text']}"
+        else:
+            summary = "；".join(item[:250] for item in finding["verified_summary"][:3])
+        line = json.dumps({"主题": str(finding.get("topic") or "")[:80],
+                           "公司": "、".join(finding["company"])[:80], "期间": finding["periods"],
+                           "结论": _REFERENCE_MARKER.sub("", " ".join(summary.split()))[:260]},
+                          ensure_ascii=False)
+        if sum(map(len, lines)) + len(lines) + len(line) > _BACKGROUND_LIMIT:
+            break
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def _beyond_inventory(query, rows):
@@ -229,12 +309,14 @@ def resolve_context(query, mode, *, memory=None, identity=None, as_of_date=None,
     findings = memory.get("findings", ()) if active else ()
     assessed = evaluate_findings(findings, pin, cutoff) if findings else []
     valid = [item for item in assessed if item["status"] == "valid"]
-    receipt["valid_finding_ids"] = [item["finding_id"] for item in valid]
-    receipt["stale_finding_ids"] = [item["finding_id"] for item in assessed if item["status"] == "stale"]
+    receipt["valid_finding_ids"] = [item["finding_id"] for item in valid if item.get("finding_id")]
+    receipt["stale_finding_ids"] = [item["finding_id"] for item in assessed if item["status"] == "stale"
+                                    and item.get("finding_id")]
     audit = {"context_mode": mode, "profile_id": profile_id, "memory_applied": receipt,
              "effective_as_of_date": cutoff}
 
     shortcut = None
+    background = ""
     display = "auto"
     rows = None
     early_recap = recap_session_findings(findings, pin, cutoff) if active and _RECAP.fullmatch(body) else None
@@ -251,36 +333,42 @@ def resolve_context(query, mode, *, memory=None, identity=None, as_of_date=None,
             rows = document_rows(documents)
         elif active or (identity.get("snapshot_dir") and any(_report_year_mentions(body))):
             rows = _read_identity_documents(identity)
-    rewrite = contextualize_query(original if shortcut else body, (), documents=rows)
+    rewrite = contextualize_query(original if shortcut else body, (), documents=rows, track_topic=active)
     if shortcut is None:
         directory = _directory(rows)
-        history = list(_history_turns(memory.get("history", ()), pin, cutoff)) if active else []
+        history = list(_history_turns(memory.get("history", ()), pin, cutoff, valid, directory)) if active else []
+        concept = active and is_concept_question(body, rewrite["resolved_slots"])
         completed = contextualize_query(body, history[-1:], documents=rows) if (
-            history and history[-1].get("clarification")) else None
+            not concept and history and history[-1].get("clarification")) else None
         follow_up = completed and completed.get("clarification_completed")
         query_for_rewrite, display = _apply_slots(completed["standalone_query"] if follow_up else body,
-                                                 memory, rows, directory, choose, receipt, active)
+                                                 memory, rows, directory, choose, receipt, active, concept)
         if query_for_rewrite is None:
             message = "当前快照中没有可唯一识别的关注公司，请指定库内公司。"
             shortcut = {"code": "memory_watchlist_unresolved", "status": "not_found", "answer": message,
                         "missing": [message], "references": []}
         else:
+            if valid and not concept and any(pattern.search(body) for pattern in _CONTINUATIONS):
+                recent_ids = {turn["turn_id"] for turn in history}
+                fallback = next((item for item in reversed(valid) if not item.get("profile_derived")
+                                 and item.get("turn_id") not in recent_ids and item.get("company")), None)
+                if fallback:
+                    history.insert(0, _finding_turn(fallback, directory))
             rewrite = ({**completed, "standalone_query": query_for_rewrite} if follow_up else
-                       contextualize_query(query_for_rewrite, history, documents=rows))
-            if not rewrite["rewritten"] and (_POINTER.search(body) or _FOLLOWUP.search(body)) and valid:
-                turns = _finding_turns((item for item in valid if not item.get("profile_derived")), directory)
-                rewrite = contextualize_query(query_for_rewrite, turns, documents=rows)
+                       contextualize_query(query_for_rewrite, history, max_turns=4, documents=rows, track_topic=active))
 
     if shortcut is None and _beyond_inventory(rewrite["standalone_query"], rows):
         message = "所问报告期间晚于当前知识库中已登记报告的覆盖范围。"
         shortcut = {"code": "outside_registered_report_periods", "status": "not_found", "answer": message,
                     "missing": [message], "references": []}
+    if active and shortcut is None and valid:
+        background = _session_background(rewrite, valid, directory)
     rewrite["original_query"] = original
     rewrite["rewritten"] = rewrite["standalone_query"] != original
-    return ContextResolution(rewrite, cutoff, audit, updates if session_id else {}, display, shortcut)
+    return ContextResolution(rewrite, cutoff, audit, updates if session_id else {}, display, shortcut, background)
 
 
-def _apply_slots(body, memory, rows, directory, choose, receipt, active):
+def _apply_slots(body, memory, rows, directory, choose, receipt, active, concept):
     display_match = _DISPLAY_REQUEST.search(body)
     requested_unit = (("yuan" if display_match[1] == "元" else "yi_yuan") if display_match
                       else memory.get("display_unit"))
@@ -289,10 +377,12 @@ def _apply_slots(body, memory, rows, directory, choose, receipt, active):
     display = choose("display_unit", "default_display_unit", requested_unit) or "auto"
     if display_match:
         body = body[:display_match.start()] + body[display_match.end():]
-    slots, residue = _extract(body, directory)
+    slots, residue = _extract(_expand_years(body) if active else body, directory, track_topic=active)
     call_scope = memory.get("statement_scope")
     if call_scope is not None and call_scope not in _SCOPES:
         raise ContextModeError("statement_scope 须为 parent 或 consolidated")
+    if concept:
+        return body.strip(), display
     scope = choose("statement_scope", "default_statement_scope", slots["scope"] or call_scope)
     placeholder = _WATCHLIST.search(body) if active else None
     market = bool(_MARKET.search(body) or _COVERED.search(body) or _UNIVERSE.search(body))
@@ -300,7 +390,7 @@ def _apply_slots(body, memory, rows, directory, choose, receipt, active):
                              or not _name_residue(body, directory, slots["company"]))
     inferred_owner = (not slots["company"] and rows is not None and
                       (placeholder or (simple and (slots["year"] or slots["metric"])
-                                       and not (_POINTER.search(body) or _FOLLOWUP.search(body)))))
+                                       and not any(pattern.search(body) for pattern in _CONTINUATIONS))))
     owners = choose("focus_companies", "watchlist_companies", None if inferred_owner else slots["company"] or False)
     companies = _remembered_issuer_names(owners, directory) if owners else []
     if (placeholder and not slots["company"]) or (inferred_owner and companies):

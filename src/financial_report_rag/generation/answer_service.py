@@ -23,7 +23,7 @@ from .fact_answer import (FACT_PROTOCOL, NUMBER, UNIT, canonical_unit, compact, 
 from .context_formatter import render_context_text
 from .llm_client import MissingAPIKeyError
 from .prompt_builder import (SYSTEM_PROMPT, build_answer_messages, build_grounded_answer_messages,
-                             build_summary_evidence_messages)
+                             build_summary_evidence_messages, with_session_background)
 from .summary_evidence import build_summary_evidence_pack
 
 FLASH_MODEL = "deepseek-flash"
@@ -454,7 +454,7 @@ def _has_readback_failure(formatted):
 
 
 def answer_from_evidence(query, question_type, execution, *, client_factory, dry_run=False, summary_config=None,
-                         answer_engine=None, request_id=None):
+                         answer_engine=None, request_id=None, session_background=""):
     """Answer using exactly the formatted sources returned by run_evidence_query."""
     fmt, coverage = execution["formatted"], execution["coverage"]
     record = execution["record"]
@@ -532,6 +532,8 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
     if dry_run:
         result["answer"] = "当前为 dry-run，仅展示检索证据与提示词。"
         return result
+    if session_background:
+        result["messages"] = with_session_background(result["messages"], session_background)
 
     check_request_connected()
     try:
@@ -634,6 +636,7 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
         query = session_rewrite["standalone_query"]
         if progress:
             progress("rewrite", "applied" if session_rewrite["rewritten"] else "skipped")
+    session_background = memory.session_background if memory is not None else ""
 
     def with_display(result):
         if memory is not None and (conversions := display_amounts(result, memory.display_unit)):
@@ -721,7 +724,7 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
         def answer(merged):
             outcome = answer_from_evidence(query, question_type, merged, client_factory=client_factory,
                                            summary_config=summary_config, answer_engine=result.get("answer_engine"),
-                                           request_id=request_id)
+                                           request_id=request_id, session_background=session_background)
             return attach_evidence_receipts(with_display(outcome), merged)
 
         document_answer = result.get("fact_layer") is None and (memory is None or memory.shortcut is None)
@@ -812,7 +815,8 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
                 execution, narrative = precheck(target["query"], execution)
                 if narrative is None:
                     narrative = answer_from_evidence(target["query"], "fact", execution, client_factory=client_factory,
-                                                     dry_run=dry_run, answer_engine="grounded", request_id=request_id)
+                                                     dry_run=dry_run, answer_engine="grounded", request_id=request_id,
+                                                     session_background=session_background)
                 unavailable = bool(narrative.get("error"))
             except RequestDisconnected:
                 raise
@@ -884,7 +888,7 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
     try:
         result = answer_from_evidence(query, question_type, execution, client_factory=client_factory,
                                       dry_run=dry_run, summary_config=summary_config, answer_engine=answer_engine,
-                                      request_id=request_id)
+                                      request_id=request_id, session_background=session_background)
     except (ValueError, TypeError, KeyError, IndexError, AttributeError, OSError) as exc:
         result = _error(_base_result(query, question_type, index_identity), "context",
                         "无法组装或核对本次来源。", exc)

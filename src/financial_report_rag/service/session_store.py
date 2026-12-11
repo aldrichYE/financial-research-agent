@@ -107,9 +107,10 @@ def persist_session_turn(store, session, rewrite, result, *, as_of_date, trace_p
     finding, constraint_updates = None, None
     if record_memory:
         trusted_result = result if verified_result is None else verified_result
-        as_of_date = trusted_result.get("effective_as_of_date", as_of_date)
-        finding = make_verified_finding(trusted_result, as_of_date=as_of_date)
-        constraint_updates = trusted_result.get("memory_constraint_updates")
+        if all(trusted_result.get(key) == result.get(key) for key in ("run_id", "kb_version_id", "status")):
+            as_of_date = trusted_result.get("effective_as_of_date", as_of_date)
+            finding = make_verified_finding(trusted_result, as_of_date=as_of_date)
+            constraint_updates = trusted_result.get("memory_constraint_updates")
     turns = session["turns"]
     return store.append_turn(session["session_id"], expected_latest=turns[-1]["turn_id"] if turns else None,
                              _finding=finding, _constraint_updates=constraint_updates,
