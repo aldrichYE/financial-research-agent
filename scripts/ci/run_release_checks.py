@@ -31,7 +31,8 @@ FORMAL_MODULES = ("test_answer_service", "test_daily_entry", "test_query_service
                   "test_v41_memory_context_modes", "test_v42_retrieval_concurrency",
                   "test_v42_filing_dates", "test_v42_exact_cache", "test_v42_job_subprocess",
                   "test_fact_version_diff", "test_ops_audit_and_gateway", "test_v44_memory_propose_confirm",
-                  "test_v44_cross_session_bookmarks", "test_v45_financial_graph_store", "test_v45_graph_rag_integration")
+                  "test_v44_cross_session_bookmarks", "test_v45_financial_graph_store", "test_v45_graph_rag_integration",
+                  "test_universal_memory_skeleton")
 HISTORICAL_EXCLUSIONS = (
     "test_generation_provider.GenerationProviderTests.test_cli_rejects_bad_route_before_retrieving_or_reading_credentials",
     "test_generation_provider.GenerationProviderTests.test_deepseek_default_uses_only_its_own_key_and_endpoint",

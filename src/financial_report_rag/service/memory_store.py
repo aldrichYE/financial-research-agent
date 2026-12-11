@@ -12,9 +12,11 @@ from uuid import uuid4
 
 from ..evaluation.feedback_loop import _clean_feedback
 from ..facts.query_plan import METRIC_LABELS, _ALIASES, _METRIC
+from ..generation.calculator import parse_decimal
 from ..pipeline_trace import current_trace_stages
 from ..retrieval.index_identity import read_index_identity, resolve_snapshot
 from .audit import AuditWriter
+from .query_contextualizer import _TRACKED_METRIC_RE, topic_metadata
 
 
 _PROFILE_ID = re.compile(r"[A-Za-z0-9_.-]{1,80}")
@@ -924,7 +926,7 @@ def evaluate_findings(findings, current_kb_version_id, current_as_of_date):
             reason = "as_of_date_changed"
         row = {**finding, "status": "stale" if reason else "valid", "stale_reason": reason}
         if reason:
-            row.update(verified_summary=[], references=[])
+            row.update(verified_summary=[], references=[], payload={})
         evaluated.append(row)
     return evaluated
 
@@ -1026,6 +1028,7 @@ def bookmark_source_fields(session_working_memory, *, session_id, run_id, index_
     resolved, catalog = resolve_bookmark_snapshot(index_dir, finding["kb_version_id"])
     identity = read_index_identity(index_dir, _resolved=resolved)
     context = {"session_constraints": board["session_constraints"]}
+    context.update({key: finding[key] for key in ("finding_type", "topic", "payload") if key in finding})
     if unit := board["session_constraints"].get("display_unit"):
         context["display_unit"] = unit
     return {
@@ -1060,6 +1063,8 @@ def bookmark_verification_receipt(bookmark, result, *, finding, catalog):
 
 
 def _physical_reference(reference):
+    if not isinstance(reference, dict):
+        return None
     source, pages = reference.get("source"), reference.get("pages") or []
     if (not isinstance(source, str) or not source.lower().endswith(".pdf") or "://" in source
             or _clean_feedback(source) != source or not isinstance(pages, list)
@@ -1070,7 +1075,7 @@ def _physical_reference(reference):
 
 
 def _reference_key(value):
-    return f"资料{value}" if type(value) is int else value
+    return f"资料{value}" if type(value) is int else value if isinstance(value, str) else None
 
 
 def _labels(entries, *keys):
@@ -1091,6 +1096,60 @@ def _summary(row, *, calculation=False):
     return " ".join(str(field) for field in (company, period, row.get("scope"), label, f"{value}{unit}") if field)
 
 
+def _reference_slots(evidence, documents):
+    """Resolve only metadata attached to the physical PDFs actually cited."""
+    companies, periods = [], []
+    for ref in evidence:
+        matches = [doc for doc in documents
+                   if (doc.get("doc_id") == ref["doc_id"] if ref.get("doc_id")
+                       else ref["source"] in (doc.get("sources") or ()))]
+        if len(matches) != 1:
+            return [], []
+        doc = matches[0]
+        owners = _labels([doc], "companies", "company")
+        if len(owners) != 1:
+            return [], []
+        companies.extend(owners)
+        spans = doc.get("periods") or []
+        report_period = doc.get("report_period") or {}
+        end = spans[0][1] if len(spans) == 1 and len(spans[0]) == 2 else report_period.get("end")
+        if isinstance(end, str) and re.fullmatch(r"20\d{2}-\d{2}-\d{2}", end):
+            try:
+                periods.append(date.fromisoformat(end).year)
+            except ValueError:
+                pass
+    return list(dict.fromkeys(companies)), sorted(set(periods)) if len(periods) == len(evidence) else []
+
+
+def _payload_references(references):
+    return [{key: ref[key] for key in ("ref_id", "pages")} for ref in references]
+
+
+def _analysis_points(answer, references, documents):
+    for ordinal, item in enumerate(answer.get("analysis") or (), start=1):
+        if not isinstance(item, dict) or item.get("kind") not in {"source_fact", "inference"}:
+            continue
+        point, refs, quotes = item.get("point"), item.get("refs"), item.get("quotes")
+        if (not isinstance(point, str) or not point.strip() or not isinstance(refs, list) or not refs
+                or not isinstance(quotes, list) or len(refs) != len(quotes)
+                or not all(isinstance(quote, str) and quote.strip() for quote in quotes)):
+            continue
+        evidence = [references.get(key) for key in dict.fromkeys(map(_reference_key, refs))]
+        if not all(evidence):
+            continue
+        companies, periods = _reference_slots(evidence, documents)
+        yield ({"ordinal": ordinal, "text": " ".join(point.split())[:1000], "kind": item["kind"],
+                "references": _payload_references(evidence), "company": companies, "periods": periods}, evidence)
+
+
+def _numeric_fact(fact):
+    try:
+        parse_decimal(str(fact.get("value", "")))
+    except ValueError:
+        return False
+    return True
+
+
 def make_verified_finding(result, *, as_of_date):
     """Read only signed structures from a trusted current pipeline result."""
     trace = result.get("pipeline_trace")
@@ -1101,23 +1160,30 @@ def make_verified_finding(result, *, as_of_date):
     if (trace.get("kb_version_id"), trace.get("run_id")) != (kb_version, run_id):
         return None
     try:
-        answer = current_trace_stages(trace)["answer"]["output"]
+        stages = current_trace_stages(trace)
+        answer_node = stages["answer"]
+        answer = answer_node["output"]
     except (KeyError, TypeError, ValueError, AttributeError):
         return None
-    if (answer.get("dry_run") or not answer.get("citation_anchored") or
+    if (answer_node.get("version") in {"answer.session_recap.v1", "answer.session_constraint.v1"}
+            or answer.get("dry_run") is not False or answer.get("citation_anchored") is not True or
             answer.get("status") not in {"answered", "partial"} or result.get("status") != answer["status"]):
         return None
+    prepare = stages["prepare"].get("output") or {}
+    documents = (prepare.get("coverage") or {}).get("documents") or []
     references = {}
     for row in answer.get("references") or []:
         reference = _physical_reference(row)
-        if reference and reference.get("ref_id"):
-            references[_reference_key(reference["ref_id"])] = reference
+        if isinstance(row, dict) and (key := _reference_key(row.get("ref_id"))):
+            references[key] = reference if key not in references or references[key] == reference else None
     summary, rows, evidence = [], [], []
+    payload = {"facts": [], "calculations": [], "points": []}
     for fact in answer.get("facts") or []:
         if (reference := references.get(_reference_key(fact.get("ref")))) and (line := _summary(fact)):
             summary.append(line)
             rows.append(fact)
             evidence.append(reference)
+            payload["facts"].append({"summary": line, "references": _payload_references([reference])})
     for calculation in answer.get("calculations") or []:
         if calculation.get("status") != "verified":
             continue
@@ -1127,6 +1193,12 @@ def make_verified_finding(result, *, as_of_date):
             summary.append(line)
             rows.extend([calculation, *operands])
             evidence.extend(operand_refs)
+            payload["calculations"].append({"summary": line, "references": _payload_references(operand_refs)})
+    for point, point_refs in _analysis_points(answer, references, documents):
+        prefix = "【基于原文推断】" if point["kind"] == "inference" else ""
+        summary.append(prefix + point["text"])
+        evidence.extend(point_refs)
+        payload["points"].append(point)
     if not summary:
         return None
     scopes = {_SCOPE_LABELS[scope] for scope in _labels(rows, "scope", "statement_scope") if scope in _SCOPE_LABELS}
@@ -1134,12 +1206,26 @@ def make_verified_finding(result, *, as_of_date):
                                 for label in _labels(rows, "metric_code", "label")))
     periods = sorted({int(year) for row in rows for period in [row.get("period"), *(row.get("periods") or [])]
                       for year in _YEAR.findall(str(period))})
+    companies = _labels(rows, "company", "companies")
+    if not rows:
+        companies, periods = _reference_slots(evidence, documents)
+    query = prepare.get("query") or ""
+    intent = (prepare.get("session_rewrite") or {}).get("original_query") or query
+    labels = list(dict.fromkeys(match[0] for match in _TRACKED_METRIC_RE.finditer(query)))
+    question_type = (stages["classify"].get("output") or {}).get("question_type_actual")
+    points = payload["points"]
+    kind, topic = topic_metadata(intent, labels or [METRIC_LABELS.get(label, label) for label in metrics],
+                                 question_type=question_type, narrative=bool(points),
+                                 inference=any(point["kind"] == "inference" for point in points))
+    if kind == "fact" and rows and not payload["calculations"] and not any(_numeric_fact(row) for row in rows):
+        kind = "qualitative"
     if isinstance(as_of_date, date):
         as_of_date = as_of_date.isoformat()
     profile_fields = (result.get("memory_applied") or {}).get("profile_fields_applied")
     return _clean_feedback({"run_id": run_id, "kb_version_id": kb_version, "as_of_date": as_of_date,
                             **({"profile_derived": True} if profile_fields else {}),
-                            "company": _labels(rows, "company", "companies"), "metrics": metrics, "periods": periods,
+                            "finding_type": kind, "topic": topic, "payload": payload,
+                            "company": companies, "metrics": metrics, "periods": periods,
                             "statement_scope": next(iter(scopes)) if len(scopes) == 1 else None,
                             "observation_ids": _labels([*rows, *evidence], "observation_id"),
                             "references": list({row["ref_id"]: row for row in evidence}.values()),
