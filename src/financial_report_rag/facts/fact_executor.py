@@ -15,7 +15,12 @@ from .fact_store import connect_fact_store
 from .query_plan import ALL_COVERED, METRIC_LABELS, FinancialQueryPlan, _date, document_rows
 
 
-_ANNUAL_STOCKS = {"total_assets", "total_liabilities"}
+_ANNUAL_STOCKS = {
+    "total_assets", "total_liabilities",
+    "current_assets", "non_current_assets",
+    "current_liabilities", "non_current_liabilities",
+    "total_equity", "equity_attributable",
+}
 _FINANCIAL_STATEMENT = re.compile(r"利润表|损益表|资产负债表|现金流量表")
 _VERSIONS = {"restated", "corrected", "revised"}
 _ADJUSTED = re.compile(r"重述后|调整后|更正后|(?<!未)经重述|(?<!未)经调整")

@@ -373,6 +373,11 @@ def index_review_reasons(table: dict) -> list[str]:
         allowed = {provenance.get("page")}
         if header_source.get("page"):
             allowed.add(header_source["page"])
+        if provenance.get("continues_prev"):
+            allowed.update(
+                p for p in (provenance.get("pages") or ())
+                if isinstance(p, int) and isinstance(provenance.get("page"), int) and p <= provenance["page"]
+            )
         if (not _money_unit(table.get("unit", "")) or anchor.get("unit") != table["unit"]
                 or anchor.get("page") not in allowed):
             return ["unverified_amount_unit"]
@@ -395,6 +400,9 @@ def table_fragment_pages(table: dict, first_row: int | None, last_row: int | Non
         pages = set(table.get("pages") or [])
     if header_source.get("page"):
         pages.add(header_source["page"])
+    unit_source = provenance.get("unit_source") or {}
+    if provenance.get("continues_prev") and isinstance(unit_source.get("page"), int):
+        pages.add(unit_source["page"])
     return sorted(pages)
 
 
@@ -952,7 +960,8 @@ def build_pages(document: MineruDocument | str | Path, *, doc_id: str,
                     else:
                         row_physical_pages, ambiguous_row_pages = _table_row_pages(page_no, grid, preproc_tables)
                     table_pages = sorted({page_no, *row_physical_pages.values(),
-                                          *([header_source["page"]] if header_source else [])})
+                                          *([header_source["page"]] if header_source else []),
+                                          *([unit_source["page"]] if block.continues_prev and unit_source and isinstance(unit_source.get("page"), int) else [])})
                     table, review = _table_record(
                         doc_id=doc_id, page_no=page_no,
                         block_index=block_index if document.schema == "mineru4" else block.position,

@@ -181,7 +181,7 @@ class FactSnapshotTests(unittest.TestCase):
                               (self.jobs[(BYD, 2024)]["doc_id"], "primary_period")).fetchall()
             self.assertEqual({r["metric_code"] for r in rows if r["verification_status"] == "verified"}, {
                 "revenue", "operating_cost", "net_profit", "net_profit_attributable", "total_assets", "total_liabilities",
-                "operating_cash_flow", "rd_expense"})
+                "operating_cash_flow", "investing_cash_flow", "rd_expense"})
             self.assertTrue(all(row["col_header"] and row["raw_row_quote"] and row["physical_page"] > 0 for row in rows))
             with self.assertRaises(sqlite3.OperationalError):
                 db.execute("DELETE FROM fact_observations")
@@ -433,3 +433,88 @@ class FactWriteTests(unittest.TestCase):
                                             (corrected["doc_id"],)).fetchone()[0], 0)
             self.assertEqual(verify_snapshot_consistency(current["snapshot_dir"])["financial_facts"],
                              current["financial_facts"]["counts"])
+
+
+class ExpandedMetricsAndAgentTests(unittest.TestCase):
+    def test_expanded_ratio_and_statement_plans(self):
+        docs = [{"doc_id": "changan_2025", "company": CHANGAN, "companies": [CHANGAN], "aliases": ["长安汽车", "长安"]}]
+        plan_pct = build_query_plan("长安汽车2025年末合并报表里，流动负债占总负债的百分比是多少？", documents=docs)
+        self.assertIsNotNone(plan_pct)
+        self.assertEqual(plan_pct.operation, "ratio")
+        self.assertEqual(plan_pct.formula_spec.numerator, "current_liabilities")
+        self.assertEqual(plan_pct.formula_spec.denominator, "total_liabilities")
+        self.assertEqual(plan_pct.periods, (2025,))
+
+        plan_cr = build_query_plan("长安汽车2025年流动比率是多少？", documents=docs)
+        self.assertIsNotNone(plan_cr)
+        self.assertEqual(plan_cr.operation, "ratio")
+        self.assertEqual(plan_cr.formula_spec.numerator, "current_assets")
+        self.assertEqual(plan_cr.formula_spec.denominator, "current_liabilities")
+
+        plan_rd = build_query_plan("长安汽车2025年研发费用率是多少？", documents=docs)
+        self.assertIsNotNone(plan_rd)
+        self.assertEqual(plan_rd.formula_spec.numerator, "rd_expense")
+        self.assertEqual(plan_rd.formula_spec.denominator, "revenue")
+
+        plan_icf = build_query_plan("长安汽车2025年投资活动产生的现金流量净额是多少？", documents=docs)
+        self.assertIsNotNone(plan_icf)
+        self.assertEqual(plan_icf.metrics, ("investing_cash_flow",))
+
+    def test_bm25_balance_sheet_expansion_and_agent_followups(self):
+        from financial_report_rag.agent.bounded_agent import plan_followup_queries
+        from financial_report_rag.retrieval.bm25_store import expand_bm25_query
+
+        expanded = expand_bm25_query("长安汽车2025年流动负债占总负债比例")
+        self.assertIn("流动负债合计", expanded)
+        self.assertIn("负债合计", expanded)
+
+        coverage = {"matched_companies": [BYD], "uncovered_years": [], "documents": []}
+        followups = plan_followup_queries(
+            "比亚迪2023年营业成本重述原因",
+            ["未找到会计政策变更与追溯调整的附注说明", "未披露流动负债期末余额明细"],
+            coverage,
+            seen_queries=[],
+        )
+        self.assertEqual(len(followups), 2)
+        self.assertIn("重要会计政策变更", followups[0])
+        self.assertIn("合并资产负债表", followups[1])
+
+    def test_pressure_p0_cashflow_captions_short_year_and_multiturn_inheritance(self):
+        from financial_report_rag.retrieval.bm25_store import expand_bm25_query
+        from financial_report_rag.retrieval.query_rewrite import correct_financial_typos
+        from financial_report_rag.service.query_contextualizer import contextualize_query
+
+        self.assertIn("投资活动产生的现金流量净额", expand_bm25_query("上汽2025年投资活动现金流量净额是多少"))
+        self.assertIn("经营活动产生的现金流量净额", expand_bm25_query("上汽2025年经营活动现金流量净额是多少"))
+        self.assertIn("筹资活动产生的现金流量净额", expand_bm25_query("比亚迪2024年筹资活动现金流量净额是多少"))
+
+        fixed, trail = correct_financial_typos("比雅迪23年的营收有多少？")
+        self.assertEqual(fixed, "比亚迪2023年的营收有多少？")
+        self.assertTrue(any(item == {"from": "23年", "to": "2023年"} for item in trail))
+
+        docs = [
+            {"doc_id": "saic_2025", "company": SAIC, "companies": [SAIC], "aliases": ["上汽集团", "上汽"]},
+            {"doc_id": "byd_2024", "company": BYD, "companies": [BYD], "aliases": ["比亚迪"]},
+            {"doc_id": "changan_2024", "company": CHANGAN, "companies": [CHANGAN], "aliases": ["长安汽车", "长安"]},
+        ]
+        hist_a = [
+            {"turn_id": "a1", "standalone_query": "上海汽车集团股份有限公司2024年母公司口径经营活动产生的现金流量净额是多少？", "status": "answered"}
+        ]
+        res_a4 = contextualize_query("改回合并口径，还是2024年。", hist_a, documents=docs)
+        self.assertTrue(res_a4["rewritten"])
+        self.assertEqual(res_a4["standalone_query"], "上海汽车集团股份有限公司2024年合并口径经营活动产生的现金流量净额是多少？")
+
+        hist_b = [
+            {"turn_id": "b2", "standalone_query": "比亚迪股份有限公司2023年合并口径营业收入是多少？", "status": "answered"}
+        ]
+        res_b3 = contextualize_query("换成长安汽车呢？", hist_b, documents=docs)
+        self.assertTrue(res_b3["rewritten"])
+        self.assertEqual(res_b3["standalone_query"], "重庆长安汽车股份有限公司2023年合并口径营业收入是多少？")
+
+        plan_q2 = build_query_plan("比亚迪2024年研发费用率是多少？并结合年报原文说明研发费用变动原因。", documents=docs)
+        self.assertIsNotNone(plan_q2)
+        self.assertEqual(plan_q2.intent, "hybrid_explain")
+        self.assertEqual(plan_q2.operation, "ratio")
+        self.assertEqual(plan_q2.formula_spec.numerator, "rd_expense")
+        self.assertEqual(plan_q2.formula_spec.denominator, "revenue")
+        self.assertTrue(plan_q2.needs_narrative_explanation)

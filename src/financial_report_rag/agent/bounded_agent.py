@@ -24,8 +24,11 @@ _BLANK = re.compile(r"留空|空白|未单独披露")
 _CHILD = re.compile(r"其中[：:]|子行|子项|金额格")
 _EVIDENCE = re.compile(r"未披露|未找到|缺失|缺少|缺乏|未提供|资料中无|不足|未获核验|不明确|"
                          r"附注|明细|构成|分部|原因|同比|金额|余额|数量|口径|证据|数据")
-_FOCUS = re.compile(r"长期股权投资|合同负债|外币货币性项目|应收账款|营业收入|研发人员|投资收益|"
-                    r"现金流量|归母净利润|归属于上市公司股东的净利润|分地区|分行业|分产品|外销收入|"
+_FOCUS = re.compile(r"长期股权投资|合同负债|外币货币性项目|应收账款|营业收入|营业成本|研发人员|研发费用|"
+                    r"销售费用|管理费用|财务费用|投资收益|资产减值|信用减值|会计政策变更|追溯调整|重述|"
+                    r"流动负债|非流动负债|流动资产|非流动资产|所有者权益|存货|资本化|政府补助|"
+                    r"现金流量|投资活动|筹资活动|归母净利润|归属于上市公司股东的净利润|联营企业|合营企业|"
+                    r"前五名客户|前五名供应商|分地区|分行业|分产品|外销收入|"
                     r"附注|明细|构成|分部|变动原因|原因|期末余额|期初余额|账面价值|报告期")
 _ACTION_HINT = re.compile(r"补充|缺少|缺失|未找到|未披露|未获|无法|不足|未见|不明确")
 
@@ -101,9 +104,16 @@ def plan_followup_queries(query, actionable_gaps, coverage, seen_queries):
     planned = []
     for gap in actionable_gaps:
         terms = " ".join(dict.fromkeys(_FOCUS.findall(gap)))[:90]
-        qualifiers = ["附注 财务报表 变动说明", "管理层讨论 重大变动"] if re.search(r"原因|变动|解释", gap) else (
-            ["附注 业务分部 明细", "财务报表 科目 列示"] if re.search(r"分部|构成|附注|明细", gap)
-            else ["财务报表 对应科目 年度 金额", "年度报告 附注 披露值"])
+        if re.search(r"重述|政策变更|追溯调整|会计准则", gap):
+            qualifiers = ["重要会计政策变更 追溯调整 附注", "财务报表附注 会计政策 重述"]
+        elif re.search(r"原因|变动|解释", gap):
+            qualifiers = ["附注 财务报表 变动说明", "管理层讨论 重大变动"]
+        elif re.search(r"流动负债|非流动负债|流动资产|非流动资产|所有者权益", gap):
+            qualifiers = ["合并资产负债表 合计 期末余额", "财务报表 附注 期末余额"]
+        elif re.search(r"分部|构成|附注|明细", gap):
+            qualifiers = ["附注 业务分部 明细", "财务报表 科目 列示"]
+        else:
+            qualifiers = ["财务报表 对应科目 年度 金额", "年度报告 附注 披露值"]
         for suffix in qualifiers:
             followup = " ".join(part for part in (base, terms, suffix) if part)
             normalized = _normalized(followup)

@@ -16,7 +16,10 @@ _TRACKED_METRIC_RE = re.compile("|".join(map(re.escape, sorted(
 _QUARTER = re.compile(r"\s*(?:[Qq]\s*[1-4](?!\d)|第?[一二三四1-4]季度|[一二三四]季报|上半年|半年度)")
 _SCOPE = re.compile(r"归属于?母公司(?:普通股股东|所有者|股东)|(母公司(?:口径)?|单体(?:口径)?|合并(?:口径)?)")
 _POINTER = re.compile(r"这两家公司|这两家|前者|后者|该公司|该企业|这家公司|这家|它")
-_FILLER = re.compile(r"^(?:那么?|请问|那么请问|那请问|再问)?\s*|(?:又?是?多少|有什么区别|情况如何|呢|怎么样|是多少|是什么|的|口径|对比|比较|各自|分别|和|与|[？?，,。\s])+$")
+_FILLER = re.compile(
+    r"(?:^|\s*)(?:那么?|请问|那么请问|那请问|再问|改回|切回|切换(?:为|到|成)?|换(?:成|为|回)|改(?:成|为)|再看|只看|还是|仍然|仍看|继续看|看下|看看|查下|查一下)\s*"
+    r"|(?:又?是?多少|有什么区别|情况如何|呢|怎么样|是多少|是什么|的|口径|对比|比较|各自|分别|和|与|[？?，,。\s])+"
+)
 _COMPARE = re.compile(r"相比|比较|对比|\bvs\b|与|和", re.I)
 _COMPARE_INTENT = re.compile(r"相比|比较|对比|差异|谁.{0,12}(?:更|较)|\bvs\b", re.I)
 _PARAMETER = re.compile(r"(?:这个|那个|该|上述|刚才的)(?:参数|指标|数字|数值|数据|结论|结果|风险|要点)")
@@ -113,6 +116,10 @@ def _extract(text, directory, *, track_topic=False):
     metrics = list(dict.fromkeys(match[0] for match in matches))
     target = metrics[0] if metrics else ""
     companies = directory.match_query(text, target=target).companies
+    if not companies:
+        probe = _FILLER.sub(" ", leftovers).strip()
+        if probe:
+            companies = directory.match_query(probe, target=target).companies
     normalized = normalize_name(text)
 
     def position(company):
@@ -126,6 +133,12 @@ def _extract(text, directory, *, track_topic=False):
     leftovers = metric_pattern.sub(" ", leftovers)
     leftovers = _SCOPE.sub(lambda match: " " if match[1] else match[0], leftovers)
     leftovers = _POINTER.sub(" ", leftovers)
+    for company in companies:
+        for alias in sorted(directory.aliases_for(company), key=len, reverse=True):
+            pattern = re.escape(alias)
+            if alias.isascii():
+                pattern = rf"(?<![A-Za-z0-9]){pattern}(?![A-Za-z0-9])"
+            leftovers = re.sub(pattern, " ", leftovers, flags=re.IGNORECASE)
     return slots, leftovers.strip()
 
 
@@ -228,9 +241,12 @@ def contextualize_query(question, history, max_turns=3, *, documents=None, track
     free = track_topic and bool(ordinal or parameter or subtopic or (
         pointer and (_ANALYSIS.search(query) or _QUALITATIVE_TOPIC.search(query) or slots["metric"])
         and not re.search(r"(?:为什么|为何)(?:会)?这样[？?。]*$", query)))
-    simple = (len(slots["metric"]) <= 1 and bool(pointer or slots["year"] or slots["scope"] or slots["metric"])
+    company_switch_followup = bool(slots["company"] and not pointer and not slots["metric"])
+    simple = (len(slots["metric"]) <= 1
+              and bool(pointer or slots["company"] or slots["year"] or slots["scope"] or slots["metric"])
               and not _FILLER.sub("", residue).strip())
-    if (slots["company"] or not (simple or free) or _FOREIGN_SCOPE.search(query)
+    if ((slots["company"] and not company_switch_followup) or not (simple or free)
+            or _FOREIGN_SCOPE.search(query)
             or directory.match_query(query).status == "ambiguous"):
         return result
 
@@ -253,18 +269,22 @@ def contextualize_query(question, history, max_turns=3, *, documents=None, track
         if turn.get("status") in {"error", "not_found"}:
             break
         when = pointer[0] if pointer else ""
-        owners = previous["company"]
-        if when in {"前者", "后者", "这两家", "这两家公司"}:
-            if len(owners) != 2 or not (_COMPARE.search(prior) or previous.get("finding_type") == "compare"):
+        inherited = {}
+        if not slots["company"]:
+            owners = previous["company"]
+            if when in {"前者", "后者", "这两家", "这两家公司"}:
+                if len(owners) != 2 or not (_COMPARE.search(prior) or previous.get("finding_type") == "compare"):
+                    return result
+                if when in {"前者", "后者"}:
+                    owners = [owners[when == "后者"]]
+            elif len(owners) != 1:
                 return result
-            if when in {"前者", "后者"}:
-                owners = [owners[when == "后者"]]
-        elif len(owners) != 1:
-            return result
-        inherited = {"company": owners}
+            inherited["company"] = owners
         for name in ("year", "scope", "metric"):
             if not slots[name] and len(previous[name]) == 1:
                 inherited[name] = previous[name]
+        if not inherited:
+            return result
         combined = {**slots, **inherited}
         if not combined["year"] or (not free and not combined["metric"]):
             return result

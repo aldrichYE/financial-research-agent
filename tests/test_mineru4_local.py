@@ -161,6 +161,30 @@ class Mineru4ConversionTests(unittest.TestCase):
             self.assertEqual(part["pages"], [30, 32])
             self.assertEqual(mineru.index_review_reasons(part), [])
 
+    def test_continuation_chain_admits_split_header_and_unit_pages(self):
+        first = f"<table>{self.HEADER}<tr><td>说明项</td><td>不适用</td><td>0.00%</td></tr></table>"
+        second = "<table><tr><td>其他</td><td>82,794,000.00</td><td>0.01%</td></tr></table>"
+        third = "<table><tr><td>境内</td><td>22,794,000.00</td><td>0.02%</td></tr></table>"
+        with tempfile.TemporaryDirectory() as tmp:
+            document = _base_doc(tmp, [
+                _page([table_block(first, y0=0.4)]),
+                _page([table_block(second, y0=0.4, continues=True)]),
+                _page([table_block(third, y0=0.4, continues=True)]),
+            ])
+            labels = {31: (842.04, [{"page": 31, "unit": "单位：元", "text": "单位：元",
+                                     "bbox": [490.0, 320.0, 540.0, 332.0]}])}
+            with mock.patch.object(mineru, "_pdf_unit_labels", return_value=labels):
+                records, _ = mineru.build_pages(document, doc_id="d1",
+                                                page_map={1: 30, 2: 31, 3: 32}, source_pdf="/tmp/fake.pdf")
+            part = _tables(records)[2]
+            self.assertEqual(part["provenance"]["header_source"]["page"], 30)
+            self.assertEqual(part["provenance"]["unit_source"]["page"], 31)
+            self.assertEqual(part["pages"], [30, 31, 32])
+            self.assertEqual(mineru.index_review_reasons(part), [])
+            parts = [c for c in chunk_pages(records, 512, 100)
+                     if c["chunk_type"] == "table" and "22,794,000.00" in c["text"]]
+            self.assertEqual(parts[0]["pages"], [30, 31, 32])
+
     def test_mixed_currency_table_cannot_be_admitted_under_one_unit(self):
         html = ("<table><tr><td>国内采购额（元）</td><td>1,000.00</td></tr>"
                 "<tr><td>国际采购额（美元）</td><td>2,000.00</td></tr></table>")

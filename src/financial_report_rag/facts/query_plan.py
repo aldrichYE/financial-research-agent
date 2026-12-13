@@ -18,12 +18,25 @@ ALL_COVERED = "ALL_COVERED"
 METRIC_LABELS = {
     "revenue": "营业收入",
     "operating_cost": "营业成本",
+    "operating_profit": "营业利润",
+    "total_profit": "利润总额",
     "net_profit": "净利润",
     "net_profit_attributable": "归属于母公司所有者的净利润",
     "total_assets": "资产总计",
+    "current_assets": "流动资产合计",
+    "non_current_assets": "非流动资产合计",
     "total_liabilities": "负债合计",
+    "current_liabilities": "流动负债合计",
+    "non_current_liabilities": "非流动负债合计",
+    "total_equity": "所有者权益合计",
+    "equity_attributable": "归属于母公司所有者权益合计",
     "operating_cash_flow": "经营活动产生的现金流量净额",
+    "investing_cash_flow": "投资活动产生的现金流量净额",
+    "financing_cash_flow": "筹资活动产生的现金流量净额",
     "rd_expense": "研发费用",
+    "selling_expense": "销售费用",
+    "admin_expense": "管理费用",
+    "finance_expense": "财务费用",
 }
 _ALIASES = {
     **{label: code for code, label in METRIC_LABELS.items()},
@@ -33,10 +46,21 @@ _ALIASES = {
     "归属于母公司股东的净利润": "net_profit_attributable",
     "归属于上市公司股东的净利润": "net_profit_attributable",
     "总资产": "total_assets", "资产合计": "total_assets",
+    "流动资产": "current_assets", "非流动资产": "non_current_assets",
     "总负债": "total_liabilities", "负债总计": "total_liabilities",
+    "流动负债": "current_liabilities", "非流动负债": "non_current_liabilities",
+    "所有者权益": "total_equity", "股东权益": "total_equity", "股东权益合计": "total_equity",
+    "归母所有者权益": "equity_attributable", "归母股东权益": "equity_attributable",
+    "归属于母公司股东权益合计": "equity_attributable",
     "经营活动现金流量净额": "operating_cash_flow", "经营活动现金流净额": "operating_cash_flow",
     "经营现金流量净额": "operating_cash_flow", "经营现金流净额": "operating_cash_flow",
     "经营性现金流": "operating_cash_flow", "经营现金流": "operating_cash_flow",
+    "投资活动现金流量净额": "investing_cash_flow", "投资活动现金流净额": "investing_cash_flow",
+    "投资现金流量净额": "investing_cash_flow", "投资现金流净额": "investing_cash_flow",
+    "投资性现金流": "investing_cash_flow", "投资现金流": "investing_cash_flow",
+    "筹资活动现金流量净额": "financing_cash_flow", "筹资活动现金流净额": "financing_cash_flow",
+    "筹资现金流量净额": "financing_cash_flow", "筹资现金流净额": "financing_cash_flow",
+    "融资现金流": "financing_cash_flow", "筹资现金流": "financing_cash_flow",
 }
 _METRIC = re.compile("|".join(map(re.escape, sorted(_ALIASES, key=len, reverse=True))))
 _EXACT_LABELS = {
@@ -62,10 +86,17 @@ _TOP = re.compile(r"top\s*(\d+)|前\s*(\d+|十[一二三四五六七八九]?|[�
 _ASC = re.compile(r"最低|最小|最弱|末位|升序|从低到高|由小到大|从小到大")
 _HIGHEST = re.compile(r"最高|最大|最强|领先|第一")
 _COMPARE = re.compile(r"对比|比较|相比|差异|各自|分别|vs", re.I)
-_RATIO = re.compile(r"比率|占比|除以|占.{0,25}的比例|比值")
-_KNOWN_RATIOS = {"资产负债率": ("total_liabilities", "total_assets"),
-                 "净利率": ("net_profit", "revenue")}
-_NARRATIVE_TAIL = re.compile(r"[,，;；]?\s*(?:(?:并|以及|再|同时|顺带)\s*(?:请)?(?:说明|解释|分析)|[，,]\s*(?:为什么|为何))")
+_RATIO = re.compile(r"比率|占比|除以|占.{0,25}的(?:比例|百分比)|比值")
+_KNOWN_RATIOS = {
+    "资产负债率": ("total_liabilities", "total_assets"),
+    "净利率": ("net_profit", "revenue"),
+    "流动比率": ("current_assets", "current_liabilities"),
+    "流动负债占比": ("current_liabilities", "total_liabilities"),
+    "研发费用率": ("rd_expense", "revenue"),
+    "销售费用率": ("selling_expense", "revenue"),
+    "管理费用率": ("admin_expense", "revenue"),
+}
+_NARRATIVE_TAIL = re.compile(r"[,，;；?？]?\s*(?:(?:并|以及|再|同时|顺带)\s*(?:请)?(?:结合(?:年报)?(?:原文)?|根据(?:年报)?(?:原文)?)?(?:说明|解释|分析)|[，,]\s*(?:为什么|为何))")
 _AMOUNT = re.compile(r"(不少于|不低于|至少|大于等于|不超过|不高于|至多|小于等于|"
                      r"超过|高于|大于|低于|小于|少于|等于|≥|≤|[<>]=?|=)"
                      r"\s*([+-]?(?:\d[\d,]*\.?\d*|\.\d+))\s*(人民币)?\s*(百[万萬]|[亿億千萬万])?\s*元?")
@@ -76,12 +107,12 @@ _CMP_WORDS = {**dict.fromkeys(("大于", "超过", "高于", ">"), "gt"),
               **dict.fromkeys(("等于", "="), "eq")}
 _UNIT_POWER = {None: 0, "千": 3, "万": 4, "萬": 4, "百万": 6, "百萬": 6, "亿": 8, "億": 8}
 _UNKNOWN_TOPIC = re.compile(r"扣(?:除)?非|非经常性损益|研发投入|研发人员|分[部产地项]|子公司|"
-                            r"业务构成|毛利率|利润总额|经营活动现金流入|经营活动现金流出")
+                            r"业务构成|毛利率|经营活动现金流入|经营活动现金流出")
 _FILLER = re.compile(
     r"(?:从高到低|由高到低|从低到高|由低到高|从大到小|由大到小|从小到大|由小到大|降序|升序|"
     r"选择|筛选出?|筛出|帮我|我想|请问?|请|给出|查(?:看|询)?|显示|找出|有多少|有哪(?:些|家)|"
     r"有几家|哪个|哪一家|哪家|哪些|情况|各自|分别|多少|什么|列出|明细|"
-    r"在|中|的|是|和|及|与|比|占|从|到|至|以及|按|以|为|值|金额|数值|均|"
+    r"在|中|里|的|是|和|及|与|比|占|从|到|至|以及|按|以|为|值|金额|数值|均|"
     r"逐年|每年|每期|各年|期间|年报|年底|年末|年度?|期末|末期|报告|报表|口径|合并|母公司|单体|"
     r"是否|进行|财务|财报|车企|公司|企业|汽车|制造商|行业|上市|表现|经营|变化|两家|一家|各家|所有|全部|"
     r"可比|范围|截至|前|次|名|家|位|等|各|排名|之后|之前|以上|以下|"
@@ -259,11 +290,11 @@ def _name_residue(query, directory, companies):
     aliases = {alias for company in companies for alias in directory.aliases_for(company)}
     for alias in sorted(aliases, key=len, reverse=True):
         residue = residue.replace(alias, " ")
+    for label in sorted(_KNOWN_RATIOS, key=len, reverse=True):
+        residue = residue.replace(label, " ")
     for expression in (_MARKET, _COVERED, _METRIC, _WHY, _CAGR, _TREND, _DIFF, _COMPARE, _TOP, _RANK,
                        _RATIO, _AMOUNT, _FILLER):
         residue = expression.sub(" ", residue)
-    for label in _KNOWN_RATIOS:
-        residue = residue.replace(label, " ")
     return residue.strip()
 
 
