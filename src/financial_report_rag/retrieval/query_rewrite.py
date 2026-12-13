@@ -31,6 +31,7 @@ _TYPO_MAP = {
     "研发废用": "研发费用",
 }
 _TYPOS = re.compile("|".join(map(re.escape, sorted(_TYPO_MAP, key=len, reverse=True))))
+_SHORT_YEAR = re.compile(r"(?<![0-9第近前])(2[0-9])年")
 
 
 def correct_financial_typos(query: str) -> tuple[str, list[dict[str, str]]]:
@@ -49,7 +50,18 @@ def correct_financial_typos(query: str) -> tuple[str, list[dict[str, str]]]:
             applied.append({"from": wrong, "to": right})
         return right
 
-    return _TYPOS.sub(replace, query), applied
+    corrected = _TYPOS.sub(replace, query)
+
+    def expand_year(match: re.Match[str]) -> str:
+        wrong = match.group(0)
+        right = f"20{match.group(1)}年"
+        pair = (wrong, right)
+        if pair not in seen:
+            seen.add(pair)
+            applied.append({"from": wrong, "to": right})
+        return right
+
+    return _SHORT_YEAR.sub(expand_year, corrected), applied
 
 
 # Use unambiguous investor abbreviations here. The broader caption additions

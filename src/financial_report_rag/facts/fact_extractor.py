@@ -25,17 +25,34 @@ METRIC_LABELS = {
     "营业总收入": "revenue",
     "营业成本": "operating_cost",
     "营业总成本": "operating_cost",
+    "营业利润": "operating_profit",
+    "利润总额": "total_profit",
     "净利润": "net_profit",
     "归属于母公司股东的净利润": "net_profit_attributable",
     "归属于母公司所有者的净利润": "net_profit_attributable",
     "归属于上市公司股东的净利润": "net_profit_attributable",
     "资产总计": "total_assets",
     "总资产": "total_assets",
+    "流动资产合计": "current_assets",
+    "非流动资产合计": "non_current_assets",
     "负债合计": "total_liabilities",
     "负债总计": "total_liabilities",
+    "流动负债合计": "current_liabilities",
+    "非流动负债合计": "non_current_liabilities",
+    "所有者权益合计": "total_equity",
+    "股东权益合计": "total_equity",
+    "归属于母公司所有者权益合计": "equity_attributable",
+    "归属于母公司股东权益合计": "equity_attributable",
     "经营活动产生的现金流量净额": "operating_cash_flow",
     "经营活动现金流量净额": "operating_cash_flow",
+    "投资活动产生的现金流量净额": "investing_cash_flow",
+    "投资活动现金流量净额": "investing_cash_flow",
+    "筹资活动产生的现金流量净额": "financing_cash_flow",
+    "筹资活动现金流量净额": "financing_cash_flow",
     "研发费用": "rd_expense",
+    "销售费用": "selling_expense",
+    "管理费用": "admin_expense",
+    "财务费用": "finance_expense",
 }
 METRIC_CODES = frozenset(METRIC_LABELS.values())
 
@@ -43,9 +60,20 @@ _STATEMENT = re.compile(r"^(?:[(（]?[一二三四五六七八九十0-9]+[)、.]
                         r"(合并|母公司|公司)?(资产负债表|利润表|现金流量表)(?:[(（]续[)）])?$")
 _SCOPE = {"合并": "consolidated", "母公司": "parent", "公司": "parent", None: "unspecified"}
 _FAMILY = {
-    "资产负债表": frozenset({"total_assets", "total_liabilities"}),
-    "利润表": frozenset({"revenue", "operating_cost", "net_profit", "net_profit_attributable", "rd_expense"}),
-    "现金流量表": frozenset({"operating_cash_flow"}),
+    "资产负债表": frozenset({
+        "total_assets", "total_liabilities",
+        "current_assets", "non_current_assets",
+        "current_liabilities", "non_current_liabilities",
+        "total_equity", "equity_attributable",
+    }),
+    "利润表": frozenset({
+        "revenue", "operating_cost", "operating_profit", "total_profit",
+        "net_profit", "net_profit_attributable",
+        "rd_expense", "selling_expense", "admin_expense", "finance_expense",
+    }),
+    "现金流量表": frozenset({
+        "operating_cash_flow", "investing_cash_flow", "financing_cash_flow",
+    }),
 }
 _CN_DATE = re.compile(r"(20\d\d)年(\d{1,2})月(\d{1,2})日")
 _ISO_DATE = re.compile(r"(20\d\d)-(\d{2})-(\d{2})")

@@ -326,15 +326,29 @@ def _collect_explanatory_evidence(
                 }
                 if not allowed_docs:
                     continue
+                target_doc_id = (item.get("target") or {}).get("doc_id")
+                if target_doc_id in allowed_docs:
+                    search_docs = {target_doc_id}
+                    target_year = docs[target_doc_id].get("report_year")
+                    year_hint = f"{target_year}年 " if target_year else ""
+                else:
+                    search_docs = allowed_docs
+                    year_hint = f"{item['period_year']}年 "
                 query = (
-                    f"{company} {item['period_year']}年 {item['metric_label']} "
-                    "重述 追溯调整 会计政策变更 前期差错更正 变动原因 说明"
+                    f"{company} {year_hint}{item['metric_label']} "
+                    "重述 追溯调整 会计政策变更 准则解释 前期差错更正 变动原因 说明"
                 )
                 routed = active_retriever.retrieve(
-                    query, question_type="fact", allowed_doc_ids=allowed_docs, as_of_date=as_of_date,
+                    query, question_type="fact", allowed_doc_ids=search_docs, as_of_date=as_of_date,
                 )
+                hits = list(routed.results)
+                if not hits and search_docs != allowed_docs:
+                    routed = active_retriever.retrieve(
+                        query, question_type="fact", allowed_doc_ids=allowed_docs, as_of_date=as_of_date,
+                    )
+                    hits = list(routed.results)
                 kept_for_item = 0
-                for hit in routed.results:
+                for hit in hits:
                     chunk = hit.chunk
                     doc_id = chunk.get("doc_id")
                     if doc_id not in allowed_docs:
