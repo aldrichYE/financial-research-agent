@@ -173,6 +173,7 @@ curl -fsS "http://127.0.0.1:8000/v1/kb/jobs/$JOB_ID"
 - `GET /v1/ops/audit` 可按请求 ID 查询安全拒绝和关键写入的前后快照。KB 上传、停用和回滚的 HTTP 202 审计记录受理时的快照和作业 ID，最终发布状态以该作业的回执为准。
 - 路由鉴权由 `ROUTE_AUTH_POLICY` 显式声明并接入离线 CI 路由鉴权门禁；401/429 安全拒访独立落库 `audit_events`，关键变更写入前后快照（Profile 变更与 SQLite 事务同提交/同回滚），可通过受鉴权 `GET /v1/ops/audit` 查阅。
 - 上传 PDF 后即返回 HTTP 202 及 `job_id`。发布前读请求继续使用旧快照。失败任务可用 `POST /v1/kb/jobs/{job_id}/resume` 恢复。更正上传填写 `operation=correct`、`supersedes_doc_id`、`filing_date`、`report_version`。
+- 创建会话、上传 PDF、提交反馈等写入型 POST 可带 `Idempotency-Key`（建议每次新操作生成一个 UUID），重试时沿用同一身份、路径、键和载荷，默认 24 小时内重放首次成功响应并返回 `Idempotency-Replayed: true`。处理中或载荷不一致返回 409，未带键时沿用原行为。
 - 默认监听回环。本机配置 `FINANCIAL_RAG_API_TOKEN` 后，所有 `/v1/*` 请求携带 `Authorization: Bearer <token>`。绑定非回环地址必须设置 Token；携带 Token 的远端 UI 请求使用 HTTPS。`--rate-limit-per-minute` 配置滑动窗口，超限返回 429 和 `Retry-After`。
 - API 串行调度受管 KB 写入。默认每个作业在独立 Python 子进程构建快照，退出时回收构建内存，服务优雅停机时等待队列收尾。嵌入应用可用 `create_app(execution_mode="thread")` 在同进程执行测试替身。会话使用 SQLite，持有同一服务 Token 的客户端共享会话与管理权限。
 
