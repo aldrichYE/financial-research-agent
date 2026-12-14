@@ -5,12 +5,14 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import date
 from functools import cache
+from hashlib import sha256
 import hmac
 import json
 import logging
 import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 from threading import Event, Lock
 import time
@@ -21,10 +23,12 @@ from fastapi import FastAPI, Form, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from starlette.datastructures import UploadFile as FormFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from ..evaluation.feedback_loop import FeedbackStore
+from ..evaluation.feedback_loop import FeedbackStore, _clean_feedback
 from ..facts.answer_path import render_fact_answer
 from ..facts.version_diff import diff_kb_snapshots, scan_snapshot_restatements
 from ..generation.answer_service import FLASH_BASE_URL, _render_grounded, answer_question, default_deepseek_model
@@ -42,6 +46,7 @@ from ..retrieval.routed_retriever import GraphUnavailableError, graph_receipt
 from ..retrieval.snapshot_leases import snapshot_lease
 from .audit import AuditWriter
 from .context_mode import ContextModeError, recap_session_findings, select_context_mode
+from .idempotency import IdempotencyConflict, IdempotencyStore, Replay, fingerprint
 from .job_runner import JobRunner, UploadError
 from .memory_store import (
     ProfileMemoryStore, SessionWorkingMemory, bookmark_audit_summary, bookmark_source_fields,
@@ -56,6 +61,9 @@ _ProfileID = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]{1,80}$")]
 _MESSAGES = {
     "unauthorized": "需要有效的 Bearer Token。", "rate_limited": "请求频率超过限制。",
     "invalid_request": "请求参数无效。", "not_found": "指定资源不存在。",
+    "invalid_idempotency_key": "请提供一个 1 至 128 位的安全幂等键，仅允许英文字母、数字及 _ . : -。",
+    "idempotency_conflict": "该幂等键已用于其他请求，请为新操作使用新的幂等键。",
+    "idempotency_in_progress": "相同请求正在处理中，请稍后使用原幂等键重试。",
     "session_conflict": "会话已更新，请重新获取最新会话后重试。",
     "invalid_filename": "仅接收文件名安全的 PDF。", "invalid_pdf": "上传内容须为 PDF。",
     "upload_too_large": "PDF 大小超过限制。", "kb_unavailable": "请为服务配置已初始化的受管知识库。",
@@ -127,6 +135,19 @@ ROUTE_AUTH_POLICY: dict[tuple[str, str], str] = {
 }
 _VALID_AUTH_TIERS = {"public", "api_token", "strict_bearer_required"}
 _OPENAPI_DOC_PATHS = {"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"}
+_KEY_PATTERN = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+_WRITE_POSTS = {
+    "/v1/sessions", "/v1/feedback",
+    "/v1/kb/documents", "/v1/kb/deprecate", "/v1/kb/rollback", "/v1/kb/jobs/{job_id}/resume",
+    "/v1/ops/feedback/promote", "/v1/ops/gc", "/v1/ops/samples/export", "/v1/ops/gates/evaluate",
+    "/v1/ops/rollout/start", "/v1/ops/rollout/promote", "/v1/ops/rollout/rollback", "/v1/ops/rollout/evaluate",
+    "/v1/memory/profiles/{profile_id}/proposals",
+    "/v1/memory/profiles/{profile_id}/proposals/{proposal_id}/confirm",
+    "/v1/memory/profiles/{profile_id}/proposals/{proposal_id}/reject",
+    "/v1/memory/profiles/{profile_id}/memories/{memory_id}/revoke",
+    "/v1/memory/profiles/{profile_id}/bookmarks",
+    "/v1/memory/profiles/{profile_id}/bookmarks/{bookmark_id}/restore",
+}
 
 
 def validate_route_auth_policy(app: FastAPI) -> dict:
@@ -542,10 +563,46 @@ def _projection(result, execution, request_id, rewrite, session_id, payload):
     })
 
 
+def _form_fingerprint(form):
+    # Ignore multipart boundaries and field order, preserving order within repeated fields.
+    fields = {}
+    for name, value in form.multi_items():
+        if isinstance(value, FormFile):
+            digest = sha256()
+            while chunk := value.file.read(1024 * 1024):
+                digest.update(chunk)
+            value.file.seek(0)
+            value = {"filename": value.filename, "sha256": digest.hexdigest()}
+        fields.setdefault(name, []).append(value)
+    return fingerprint(fields)
+
+
+def _safe_write_response(response, token):
+    # These routes return JSON. Scrub before both the first send and storage.
+    original = json.loads(response.body)
+
+    def redact(value, *, freeform=False):
+        if isinstance(value, dict):
+            # Only free-form bookmark data can carry user-supplied property names.
+            return {k: redact(v, freeform=freeform or k in {"research_context", "evidence_refs"})
+                    for k, v in value.items() if not (freeform and token and token in k)}
+        if isinstance(value, list):
+            return [redact(v, freeform=freeform) for v in value]
+        if isinstance(value, str) and token and (len(token) >= 4 or value == token):
+            return value.replace(token, "[REDACTED]")
+        return value
+
+    cleaned = redact(_clean_feedback(original))
+    if original != cleaned:
+        response.body = JSONResponse(cleaned).body
+        response.headers["content-length"] = str(len(response.body))
+    return Replay(response.status_code, response.headers["content-type"], response.body)
+
+
 def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=None, trace_dir=None, api_token=None,
                rate_limit_per_minute=120, pool=None, job_runner=None, client_factory=None, execution_mode=None,
                max_upload_bytes=50 * 1024 * 1024, ops_db=None, ops_thresholds=None,
-               ops_eval_paths=None, rate_card=None):
+               ops_eval_paths=None, rate_card=None, idempotency_db=None, idempotency_ttl_seconds=86400):
     """Compose the services using an explicit index or the normal local index discovery."""
     root = Path(__file__).resolve().parents[3]
     index_dir = Path(index_dir or default_index_dir(root)).expanduser().resolve()
@@ -568,6 +625,14 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
         kb, execution_mode=execution_mode, max_upload_bytes=max_upload_bytes)
     token = api_token if api_token is not None else os.getenv("FINANCIAL_RAG_API_TOKEN", "")
     allowed = ("Bearer " + token).encode() if token else None
+    base = ops.telemetry.path if ops_db and not session_db else sessions.path
+    idempotency = IdempotencyStore(idempotency_db or base.with_name(base.name + ".idempotency.sqlite"),
+                                   idempotency_ttl_seconds)
+
+    @cache
+    def profile_idempotency():
+        return IdempotencyStore(profiles().path, idempotency_ttl_seconds, profiles=True)
+
     limiter = SlidingWindow(rate_limit_per_minute)
     streams = {}
 
@@ -594,7 +659,77 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
                     finally:
                         await run_in_threadpool(meter.shutdown)
 
+    async def run_write(request, handler, key, request_hash):
+        actor = ("bearer", token) if allowed else ("client", request.client.host if request.client else "unknown")
+        scope = fingerprint([request.method, request.scope["path"], actor])
+        store = (await run_in_threadpool(profile_idempotency)
+                 if "profile_id" in request.path_params else idempotency)
+        try:
+            claim = await run_in_threadpool(store.claim, scope, key, request_hash)
+        except IdempotencyConflict as exc:
+            _reject(409, exc.code)
+        if isinstance(claim, Replay):
+            return Response(claim.body, status_code=claim.status_code, headers={
+                "Content-Type": claim.content_type, "Idempotency-Key": key, "Idempotency-Replayed": "true"})
+        try:
+            response = await handler(request)
+        except BaseException:
+            await run_in_threadpool(store.release, claim)
+            raise
+        if 200 <= response.status_code < 300:
+            # A persistence failure after a successful write must not unlock a second write.
+            snapshot = _safe_write_response(response, token)
+            try:
+                await run_in_threadpool(store.complete, claim, snapshot)
+            except IdempotencyConflict as exc:
+                await run_in_threadpool(store.release, claim)
+                _reject(409, exc.code)
+            response.headers["Idempotency-Key"] = key
+        else:
+            await run_in_threadpool(store.release, claim)
+        return response
+
+    class WriteRoute(APIRoute):
+        def get_route_handler(self):
+            handler = super().get_route_handler()
+            if "POST" not in self.methods or self.path not in _WRITE_POSTS:
+                return handler
+
+            async def dispatch(request):
+                keys = request.headers.getlist("idempotency-key")
+                if not keys:
+                    return await handler(request)
+                key = keys[0]
+                api_key = request.headers.get("x-api-key")
+                if (len(keys) != 1 or not _KEY_PATTERN.fullmatch(key) or _clean_feedback(key) != key
+                        or (token and token in key) or (api_key and api_key in key)):
+                    _reject(400, "invalid_idempotency_key")
+                if self.path == "/v1/kb/documents":
+                    # FastAPI reuses this Request's cached form. Close it even on early replay.
+                    async with request.form() as form:
+                        digest = await run_in_threadpool(_form_fingerprint, form)
+                        return await run_write(request, handler, key, digest)
+                raw = await request.body()
+                try:
+                    payload = await request.json() if raw else None
+                    # Never let a caller-controlled header rewrite the response schema or values.
+                    if api_key and api_key in json.dumps(payload, ensure_ascii=False):
+                        _reject(422, "invalid_request")
+                    review_only = (self.path == "/v1/ops/rollout/evaluate"
+                                   and not ReviewInput.model_validate(payload).auto_rollback)
+                    media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+                    digest = fingerprint([media_type, payload])
+                except ValueError:
+                    _reject(422, "invalid_request")
+                if review_only:
+                    return await handler(request)
+                return await run_write(request, handler, key, digest)
+
+            return dispatch
+
     app = FastAPI(title="Financial Report RAG", lifespan=lifespan)
+    app.router.route_class = WriteRoute
+    app.state.idempotency = idempotency
     app.state.retriever_pool = retrievers
     app.state.ops = ops
     app.state.audit = audit
@@ -628,6 +763,9 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
         incoming = request.headers.get("x-request-id", "")
         safe_request_id = (REQUEST_ID_PATTERN.fullmatch(incoming) and _safe_snapshot(incoming) == incoming
                            and (not token or token not in incoming))
+        if safe_request_id and "idempotency-key" in request.headers:
+            api_key = request.headers.get("x-api-key")
+            safe_request_id = _clean_feedback(incoming) == incoming and (not api_key or api_key not in incoming)
         request_id = incoming if safe_request_id else str(uuid4())
         request.state.request_id = request_id
         actor = "bearer" if allowed else (request.client.host if request.client else "unknown")
