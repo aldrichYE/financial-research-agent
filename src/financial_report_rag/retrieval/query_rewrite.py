@@ -8,7 +8,13 @@ from dataclasses import asdict, dataclass, field
 from datetime import date
 
 from ..data.company_identity import CompanyDirectory
-from ..facts.query_plan import METRIC_LABELS, _AMOUNT, _KNOWN_RATIOS, _MARKET, _RANK
+from ..facts.metric_registry import (
+    AMOUNT_FILTER_RE as _AMOUNT,
+    KNOWN_RATIOS as _KNOWN_RATIOS,
+    MARKET_SCOPE_RE as _MARKET,
+    METRIC_LABELS,
+    RANK_INTENT_RE as _RANK,
+)
 from .bm25_store import _ACCOUNT_CAPTIONS, expand_bm25_query
 from .evidence import _report_routing, _report_year_mentions
 

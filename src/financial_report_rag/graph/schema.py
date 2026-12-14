@@ -5,6 +5,11 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from ..facts.metric_registry import (
+    GRAPH_ACCOUNT_ALIASES as ACCOUNT_ALIASES,
+    GRAPH_CANONICAL_METRIC_LINEAGE as CANONICAL_METRIC_LINEAGE,
+)
+
 
 GRAPH_STORE_NAME = "graph.sqlite"
 GRAPH_STORE_SCHEMA_VERSION = 1
@@ -55,44 +60,6 @@ CREATE INDEX graph_edges_src ON graph_edges (src_node_id, edge_type);
 CREATE INDEX graph_edges_dst ON graph_edges (dst_node_id, edge_type);
 CREATE INDEX graph_edges_doc ON graph_edges (doc_id, edge_type);
 """
-
-CANONICAL_METRIC_LINEAGE: dict[str, tuple[str, ...]] = {
-    "毛利率": ("营业收入", "营业成本"),
-    "毛利": ("营业收入", "营业成本"),
-    "营业利润率": ("营业利润", "营业收入"),
-    "净利率": ("净利润", "营业收入"),
-    "销售净利率": ("净利润", "营业收入"),
-    "净资产收益率": ("归属于上市公司股东的净利润", "归属于上市公司股东的净资产"),
-    "ROE": ("归属于上市公司股东的净利润", "归属于上市公司股东的净资产"),
-    "资产负债率": ("负债合计", "资产总计"),
-    "研发费用率": ("研发费用", "营业收入"),
-    "销售费用率": ("销售费用", "营业收入"),
-    "管理费用率": ("管理费用", "营业收入"),
-    "期间费用": ("销售费用", "管理费用", "研发费用", "财务费用"),
-    "净现比": ("经营活动产生的现金流量净额", "净利润"),
-    "流动比率": ("流动资产合计", "流动负债合计"),
-}
-
-ACCOUNT_ALIASES = {
-    "营业总收入": "营业收入",
-    "研发支出": "研发费用",
-    "归母净利润": "归属于上市公司股东的净利润",
-    "归属于母公司股东的净利润": "归属于上市公司股东的净利润",
-    "归属于母公司所有者的净利润": "归属于上市公司股东的净利润",
-    "归母净资产": "归属于上市公司股东的净资产",
-    "归属于母公司所有者权益合计": "归属于上市公司股东的净资产",
-    "归属于母公司股东权益合计": "归属于上市公司股东的净资产",
-    "归属于母公司所有者的权益合计": "归属于上市公司股东的净资产",
-    "归属于母公司股东的权益合计": "归属于上市公司股东的净资产",
-    "归属于母公司股东的净资产": "归属于上市公司股东的净资产",
-    "总资产": "资产总计",
-    "资产合计": "资产总计",
-    "总负债": "负债合计",
-    "负债总计": "负债合计",
-    "经营活动现金流量净额": "经营活动产生的现金流量净额",
-    "营收": "营业收入",
-    "营收总额": "营业收入",
-}
 
 CHINESE_DIGITS = "一二三四五六七八九"
 CHINESE_NUMERAL_CHARS = CHINESE_DIGITS + "十百零〇"

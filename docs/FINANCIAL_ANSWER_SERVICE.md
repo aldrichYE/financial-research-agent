@@ -26,6 +26,16 @@ PYTHONPATH=src python scripts/generation/generate_answers.py \
 
 从 `develop` 的工作目录运行 `python -m streamlit run demo/app.py --server.address 127.0.0.1`。在环境中配置 `DEEPSEEK_API_KEY` 和可读取的 `FINANCIAL_RAG_INDEX_DIR`，并启动该索引清单指定的 Embedding 服务。本机验收使用 `mainline_evidence_recovery_v2_20261116T181736/index` 和 `127.0.0.1:11434` 的 Ollama `qwen3-embedding:0.6b`。勾选“只检索证据”可预览检索。取消勾选后询问“比亚迪 2024 年研发人员数量是多少？”，可用回答的对应引用打开原 PDF 的物理第 33 页或下载完整报告。
 
+### 年报事实计划的边界
+
+受管快照的事实路径通过 `facts/query_plan.py` 的 `build_query_plan` 生成单步计划。
+`facts/metric_registry.py` 登记 21 个标准科目，含 13 个期间流量和 8 个时点存量。
+抽取、规划、执行、解释、查询改写和图谱共用这份定义。图谱中的衍生指标关系只用于证据导航，能直接规划的具名比率以 `KNOWN_RATIOS` 为准。
+
+“比亚迪2024年研发费用率是多少”可直接计算。问同比增幅或变动多少个百分点时，需要先算两期比率，规划器返回 `None`，由后续问答路径处理。解释尾句中的“表现最弱的一家”仍可用于选择解释对象。
+
+冻结题集 [financial_dag_multistep_v1.jsonl](../data/eval/financial_dag_multistep_v1.jsonl) 用于检查规划边界。把索引清单中的 `documents`、题目 `question` 和可选 `as_of_date` 传给规划器。14 道多步题标为 `defer`，5 道对抗题标为 `reject`，两类在单步规划阶段均应返回 `None`。3 道对照题按 `expected_behavior` 核对操作，其中 `none` 表示有计划的直接查数。任何不符合预期的非空计划均计入误接。回退本身无法证明后续回答正确或已拒答。
+
 ### 事实回答的规范化与证据范围
 
 题面用领属形式指定公司时，即使未给年份，也按已登记别名或明示名称核对来源主体。登记别名只映射到唯一主体，母公司与子公司的名称分别处理。“前五名供应商的采购额”等指标领属仍按财务口径处理。

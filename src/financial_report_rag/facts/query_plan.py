@@ -12,61 +12,19 @@ import unicodedata
 from ..data.company_identity import CompanyDirectory, normalize_name
 from ..generation.calculator import parse_decimal
 from ..retrieval.evidence import FORWARD_LOOKING, _query_statement_scope, _report_year_mentions
+from .metric_registry import (
+    AMOUNT_FILTER_RE as _AMOUNT,
+    EXACT_METRIC_LABELS as _EXACT_LABELS,
+    KNOWN_RATIOS as _KNOWN_RATIOS,
+    MARKET_SCOPE_RE as _MARKET,
+    METRIC_LABELS,
+    QUERY_METRIC_ALIASES as _ALIASES,
+    RANK_INTENT_RE as _RANK,
+)
 
 
 ALL_COVERED = "ALL_COVERED"
-METRIC_LABELS = {
-    "revenue": "营业收入",
-    "operating_cost": "营业成本",
-    "operating_profit": "营业利润",
-    "total_profit": "利润总额",
-    "net_profit": "净利润",
-    "net_profit_attributable": "归属于母公司所有者的净利润",
-    "total_assets": "资产总计",
-    "current_assets": "流动资产合计",
-    "non_current_assets": "非流动资产合计",
-    "total_liabilities": "负债合计",
-    "current_liabilities": "流动负债合计",
-    "non_current_liabilities": "非流动负债合计",
-    "total_equity": "所有者权益合计",
-    "equity_attributable": "归属于母公司所有者权益合计",
-    "operating_cash_flow": "经营活动产生的现金流量净额",
-    "investing_cash_flow": "投资活动产生的现金流量净额",
-    "financing_cash_flow": "筹资活动产生的现金流量净额",
-    "rd_expense": "研发费用",
-    "selling_expense": "销售费用",
-    "admin_expense": "管理费用",
-    "finance_expense": "财务费用",
-}
-_ALIASES = {
-    **{label: code for code, label in METRIC_LABELS.items()},
-    "营收": "revenue", "营业总收入": "revenue",
-    "营业总成本": "operating_cost",
-    "归母净利润": "net_profit_attributable", "归母利润": "net_profit_attributable",
-    "归属于母公司股东的净利润": "net_profit_attributable",
-    "归属于上市公司股东的净利润": "net_profit_attributable",
-    "总资产": "total_assets", "资产合计": "total_assets",
-    "流动资产": "current_assets", "非流动资产": "non_current_assets",
-    "总负债": "total_liabilities", "负债总计": "total_liabilities",
-    "流动负债": "current_liabilities", "非流动负债": "non_current_liabilities",
-    "所有者权益": "total_equity", "股东权益": "total_equity", "股东权益合计": "total_equity",
-    "归母所有者权益": "equity_attributable", "归母股东权益": "equity_attributable",
-    "归属于母公司股东权益合计": "equity_attributable",
-    "经营活动现金流量净额": "operating_cash_flow", "经营活动现金流净额": "operating_cash_flow",
-    "经营现金流量净额": "operating_cash_flow", "经营现金流净额": "operating_cash_flow",
-    "经营性现金流": "operating_cash_flow", "经营现金流": "operating_cash_flow",
-    "投资活动现金流量净额": "investing_cash_flow", "投资活动现金流净额": "investing_cash_flow",
-    "投资现金流量净额": "investing_cash_flow", "投资现金流净额": "investing_cash_flow",
-    "投资性现金流": "investing_cash_flow", "投资现金流": "investing_cash_flow",
-    "筹资活动现金流量净额": "financing_cash_flow", "筹资活动现金流净额": "financing_cash_flow",
-    "筹资现金流量净额": "financing_cash_flow", "筹资现金流净额": "financing_cash_flow",
-    "融资现金流": "financing_cash_flow", "筹资现金流": "financing_cash_flow",
-}
 _METRIC = re.compile("|".join(map(re.escape, sorted(_ALIASES, key=len, reverse=True))))
-_EXACT_LABELS = {
-    "revenue": frozenset({"营业收入", "营业总收入"}),
-    "operating_cost": frozenset({"营业成本", "营业总成本"}),
-}
 _INTENTS = {"lookup", "compare", "trend_calc", "screen_rank", "hybrid_explain"}
 _OPERATIONS = {"none", "diff", "yoy", "cagr", "ratio", "rank", "filter"}
 _COMPARATORS = {"gt", "ge", "lt", "le", "eq"}
@@ -75,31 +33,19 @@ _YEAR_RANGE = re.compile(r"(?<!\d)(20\d{2})(?:\s*年度?)?\s*[-—–~至到]\s*
 _NON_ANNUAL = re.compile(r"(?<![a-z])q\s*[1-4](?!\d)|第?[一二三四1-4]季度|季报|半年|中报|[一二三四]季", re.I)
 _CUTOFF = re.compile(r"(?:截至|截止(?:至|到)?|以)\s*(?:(20\d{2})-(\d{2})-(\d{2})"
                      r"|(20\d{2})年(\d{1,2})月(\d{1,2})日)(?:前|为时点)?")
-_MARKET = re.compile(r"全市场|全行业|全a股|全部a股|所有上市公司|所有车企|中国车企|全球车企|全国车企", re.I)
 _COVERED = re.compile(r"(?:库内|本库|知识库|资料库|现有(?:资料|年报|报告)|覆盖范围内|已覆盖|全部覆盖|全部公司)")
 _WHY = re.compile(r"为什么|为何|原因|解释|驱动")
 _TREND = re.compile(r"同比|比上年|较上年|增长(?:率|多少)?|增幅|降幅|下降|增减|涨跌")
 _CAGR = re.compile(r"cagr|复合(?:年度?)?增长率?|年均复合增长率?", re.I)
 _DIFF = re.compile(r"差额|差值|相差|差多少|差了多少")
-_RANK = re.compile(r"top\s*\d+|前\s*[0-9一二三四五六七八九十]+\s*(?:名|家)?|排名|排行|排序|最高|最低|最弱|最强|最大|最小|榜单", re.I)
+_PERCENTAGE_POINT = re.compile(r"百分点|(?<![a-z])pp(?![a-z])", re.I)
+_SORT_DIRECTION = re.compile(r"[从由](?:高到低|低到高|大到小|小到大)|[升降]序")
 _TOP = re.compile(r"top\s*(\d+)|前\s*(\d+|十[一二三四五六七八九]?|[一二三四五六七八九]十[一二三四五六七八九]?|[一二三四五六七八九])\s*(?:名|家|位)?", re.I)
 _ASC = re.compile(r"最低|最小|最弱|末位|升序|从低到高|由小到大|从小到大")
 _HIGHEST = re.compile(r"最高|最大|最强|领先|第一")
 _COMPARE = re.compile(r"对比|比较|相比|差异|各自|分别|vs", re.I)
 _RATIO = re.compile(r"比率|占比|除以|占.{0,25}的(?:比例|百分比)|比值")
-_KNOWN_RATIOS = {
-    "资产负债率": ("total_liabilities", "total_assets"),
-    "净利率": ("net_profit", "revenue"),
-    "流动比率": ("current_assets", "current_liabilities"),
-    "流动负债占比": ("current_liabilities", "total_liabilities"),
-    "研发费用率": ("rd_expense", "revenue"),
-    "销售费用率": ("selling_expense", "revenue"),
-    "管理费用率": ("admin_expense", "revenue"),
-}
 _NARRATIVE_TAIL = re.compile(r"[,，;；?？]?\s*(?:(?:并|以及|再|同时|顺带)\s*(?:请)?(?:结合(?:年报)?(?:原文)?|根据(?:年报)?(?:原文)?)?(?:说明|解释|分析)|[，,]\s*(?:为什么|为何))")
-_AMOUNT = re.compile(r"(不少于|不低于|至少|大于等于|不超过|不高于|至多|小于等于|"
-                     r"超过|高于|大于|低于|小于|少于|等于|≥|≤|[<>]=?|=)"
-                     r"\s*([+-]?(?:\d[\d,]*\.?\d*|\.\d+))\s*(人民币)?\s*(百[万萬]|[亿億千萬万])?\s*元?")
 _CMP_WORDS = {**dict.fromkeys(("大于", "超过", "高于", ">"), "gt"),
               **dict.fromkeys(("不少于", "不低于", "至少", "大于等于", ">=", "≥"), "ge"),
               **dict.fromkeys(("低于", "小于", "少于", "<"), "lt"),
@@ -332,10 +278,22 @@ def _metrics(query):
 
 
 def _operation(query, metrics, periods, formula):
+    # Only the calculation head reaches here. A narrative selection such as
+    # “并解释表现最弱的一家” is independent of the calculation.
+    ratio = any(name in query for name in _KNOWN_RATIOS) or bool(_RATIO.search(query))
+    cagr = bool(_CAGR.search(query))
+    # “复合增长率” contains “增长率” but denotes a single operation.
+    yoy = bool(_TREND.search(_CAGR.sub("", query)))
+    diff = bool(_DIFF.search(query))
+    rank = bool(_RANK.search(query))
     filter_match = _AMOUNT.search(query)
+    # Sorting a threshold-filtered list is supported by the same screen plan.
+    screen = rank or bool(filter_match) or bool(_SORT_DIRECTION.search(query))
+    if (_PERCENTAGE_POINT.search(query) or (ratio and ("变化" in query or "差异" in query))
+            or sum((ratio, cagr, yoy, diff, screen)) > 1):
+        raise ValueError("单步计划无法表达百分点变化或多步运算")
     if filter_match:
-        if (_TREND.search(query) or _CAGR.search(query) or _RATIO.search(query)
-                or any(label in query for label in _KNOWN_RATIOS)
+        if (_AMOUNT.search(query, filter_match.end())
                 or query[filter_match.end():].lstrip().startswith(("%", "美元", "港元", "港币"))):
             raise ValueError("筛选阈值须绑定到一个直接披露的财务金额")
         comparator, value, _, unit = filter_match.groups()
@@ -343,25 +301,25 @@ def _operation(query, metrics, periods, formula):
             ctx.prec = 220
             threshold = format(parse_decimal(value).scaleb(_UNIT_POWER[unit]), "f")
         return "filter", replace(formula, comparator=_CMP_WORDS[comparator], threshold=threshold)
-    if any(name in query for name in _KNOWN_RATIOS) or _RATIO.search(query):
+    if ratio:
         if len(metrics) != 2:
             raise ValueError("比率分母无法确定")
         return "ratio", replace(formula, denominator=metrics[1])
-    if _CAGR.search(query):
+    if cagr:
         if len(periods) < 2:
             raise ValueError("CAGR 缺少起止年度")
         start, end = min(periods), max(periods)
         return "cagr", replace(formula, start_period=start, end_period=end, n=end - start)
-    if _TREND.search(query):
+    if yoy:
         if len(periods) == 1 and re.search(r"同比|较上年|比上年", query):
             periods.add(next(iter(periods)) - 1)
         if len(periods) > 1 and any(year - 1 in periods for year in periods):
             return "yoy", formula
         raise ValueError("增长计算缺少明确的年度间隔")
-    if _DIFF.search(query):
+    if diff:
         return "diff", replace(formula, denominator=metrics[1] if len(metrics) == 2 else None,
                                absolute="相差" in query)
-    if _RANK.search(query):
+    if rank:
         return "rank", formula
     return "none", formula
 
