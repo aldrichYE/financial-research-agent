@@ -8,8 +8,9 @@ from decimal import Decimal, localcontext
 import operator
 import re
 
-from ..generation.calculator import _decimal_text, calculate, parse_decimal
+from ..generation.calculator import _decimal_text, calculate_with_value, parse_decimal
 from ..retrieval.report_governance import _identity, resolve_document_versions
+from .dag_ir import FinancialDAGPlan
 from .fact_extractor import canonical_metric_label
 from .fact_store import connect_fact_store
 from .metric_registry import STOCK_METRIC_CODES as _ANNUAL_STOCKS
@@ -168,20 +169,26 @@ def _incompatible_captions(operands):
             and _clean_label(first["metric_label_raw"]) != _clean_label(second["metric_label_raw"]))
 
 
-def _cagr(end, start, n):
+def cagr_value(a, b, n):
+    return ((a / b) ** (Decimal(1) / Decimal(n)) - 1) * 100
+
+
+def _cagr_with_value(end, start, n):
     a, b = parse_decimal(end["value"]), parse_decimal(start["value"])
     if b <= 0:
-        return _unavailable("CAGR 基数须大于 0，零基数或负基数拒算")
+        return _unavailable("CAGR 基数须大于 0，零基数或负基数拒算"), None
     if a < 0:
-        return _unavailable("CAGR 期末值为负，无法计算可解释的复合增长率")
+        return _unavailable("CAGR 期末值为负，无法计算可解释的复合增长率"), None
     with localcontext() as ctx:
         ctx.prec = 220
-        value = _decimal_text(((a / b) ** (Decimal(1) / Decimal(n)) - 1) * 100, 2)
+        raw = cagr_value(a, b, n)
+        value = _decimal_text(raw, 2)
     return {"status": "verified", "computed_value": value, "result_unit": "%",
-            "formula": f"(({a} ÷ {b}) ^ (1 ÷ {n}) − 1) × 100 = {value}%", "reason": ""}
+            "formula": f"(({a} ÷ {b}) ^ (1 ÷ {n}) − 1) × 100 = {value}%", "reason": ""}, raw
 
 
-def _calculation(plan, metric, companies, periods, first, second):
+def calculation_with_value(plan, metric, companies, periods, first, second):
+    raw = None
     operation = plan.operation
     roles = {"ratio": ("numerator", "denominator"), "diff": ("left", "right"),
              "yoy": ("current", "prior"), "cagr": ("current", "prior")}[operation]
@@ -191,12 +198,13 @@ def _calculation(plan, metric, companies, periods, first, second):
     elif operation != "ratio" and _incompatible_captions(operands):
         result = _unavailable("原始科目不同，无法将营业收入与营业总收入或营业成本与营业总成本直接比较")
     elif operation == "cagr":
-        result = _cagr(*operands, plan.formula_spec.n)
+        result, raw = _cagr_with_value(*operands, plan.formula_spec.n)
     else:
         op = {"yoy": "yoy_growth", "ratio": "ratio_percent", "diff": "subtract"}[operation]
-        result = calculate(op, operands)
+        result, raw = calculate_with_value(op, operands)
         if result["status"] == "verified" and operation == "diff" and plan.formula_spec.absolute:
-            value = _decimal_text(parse_decimal(result["computed_value"]).copy_abs())
+            raw = raw.copy_abs()
+            value = _decimal_text(raw)
             expression = result["formula"].rsplit(" = ", 1)[0]
             result.update(computed_value=value, formula=f"|{expression}| = {value}{result['result_unit']}")
     payload = {"operation": operation, "company": companies[0] if len(companies) == 1 else None,
@@ -204,36 +212,36 @@ def _calculation(plan, metric, companies, periods, first, second):
                "operands": operands, **result}
     if operation == "cagr":
         payload["n"] = plan.formula_spec.n
-    return payload
+    return payload, raw
 
 
-def _calculate_plan(plan, observations, companies):
-    if plan.operation not in {"diff", "yoy", "cagr", "ratio"}:
-        return []
+def calculation_inputs(plan, companies):
+    """Single source of operand order for the legacy executor and DAG adapter."""
     spec = plan.formula_spec
     metric = spec.numerator or plan.metrics[0]
-    lookup = observations.get
-    values = []
     if plan.operation == "ratio" or (plan.operation == "diff" and spec.denominator):
         for company in companies:
             for year in plan.periods:
-                values.append(_calculation(plan, metric, (company,), (year,),
-                                           lookup((company, year, metric)), lookup((company, year, spec.denominator))))
-        return values
-    if plan.operation == "diff" and len(plan.periods) == 1:
-        if len(companies) != 2:
-            return []
+                yield (company,), (year,), (company, year, metric), (company, year, spec.denominator)
+    elif plan.operation == "diff" and len(plan.periods) == 1:
         year, = plan.periods
-        return [_calculation(plan, metric, companies, (year,), lookup((companies[0], year, metric)),
-                             lookup((companies[1], year, metric)))]
-    if plan.operation == "cagr":
-        spans = [(spec.start_period, spec.end_period)]
-    elif plan.operation == "diff":
-        spans = [(min(plan.periods), max(plan.periods))]
-    else:
-        spans = [(year - 1, year) for year in plan.periods if year - 1 in plan.periods]
-    return [_calculation(plan, metric, (company,), (start, end), lookup((company, end, metric)),
-                         lookup((company, start, metric))) for company in companies for start, end in spans]
+        if len(companies) == 2:
+            yield companies, (year,), (companies[0], year, metric), (companies[1], year, metric)
+    elif plan.operation in {"diff", "cagr", "yoy"}:
+        if plan.operation == "cagr":
+            spans = [(spec.start_period, spec.end_period)]
+        elif plan.operation == "diff":
+            spans = [(min(plan.periods), max(plan.periods))]
+        else:
+            spans = [(year - 1, year) for year in plan.periods if year - 1 in plan.periods]
+        for company in companies:
+            for start, end in spans:
+                yield (company,), (start, end), (company, end, metric), (company, start, metric)
+
+
+def _calculate_plan(plan, observations, companies):
+    return [calculation_with_value(plan, first[2], owners, periods, observations.get(first), observations.get(second))[0]
+            for owners, periods, first, second in calculation_inputs(plan, companies)]
 
 
 def _rank(plan, observations):
@@ -320,6 +328,13 @@ def _narrative_target(plan, docs, governance, observations, calculations, rankin
     start = plan.formula_spec.start_period
     explanation_periods = ([year for year in arithmetic_periods if year > start]
                            if plan.operation == "cagr" and start is not None else [max(arithmetic_periods)])
+    labels = dict(plan.formula_spec.metric_labels)
+    topics = [labels.get(metric, METRIC_LABELS[metric]) for metric in plan.metrics]
+    return explanation_target(docs, governance, company, arithmetic_periods, explanation_periods,
+                              plan.metrics, topics, basis)
+
+
+def explanation_target(docs, governance, company, arithmetic_periods, explanation_periods, metrics, topics, basis):
     annual_periods = {(f"{year}-01-01", f"{year}-12-31") for year in explanation_periods}
     allowed = []
     for doc_id in governance["active_doc_ids"]:
@@ -329,18 +344,20 @@ def _narrative_target(plan, docs, governance, observations, calculations, rankin
         identity = _identity(doc)
         if identity and identity[1] in annual_periods:
             allowed.append(doc_id)
-    labels = dict(plan.formula_spec.metric_labels)
-    topics = [labels.get(metric, METRIC_LABELS[metric]) for metric in plan.metrics]
     years_text = "、".join(f"{year}年" for year in explanation_periods)
     query = f"{company} {years_text} {'、'.join(topics)} 经营变动原因 年报附注及经营讨论原文"
     return {"company": company, "periods": arithmetic_periods, "arithmetic_periods": arithmetic_periods,
-            "explanation_periods": explanation_periods, "metrics": list(plan.metrics), "metric_labels": topics,
+            "explanation_periods": explanation_periods, "metrics": list(metrics), "metric_labels": topics,
             "query": query, "allowed_doc_ids": sorted(allowed), "selection_basis": basis}
 
 
-def execute_plan(path, plan: FinancialQueryPlan, *, kb_version_id: str, as_of_date=None, documents,
+def execute_plan(path, plan: FinancialQueryPlan | FinancialDAGPlan, *, kb_version_id: str, as_of_date=None, documents,
                  version_registry=None):
     """Run a validated plan against a pinned SQLite file and its signed catalog."""
+    if isinstance(plan, FinancialDAGPlan):
+        from .dag_executor import execute_dag
+        return execute_dag(path, plan, kb_version_id=kb_version_id, as_of_date=as_of_date,
+                           documents=documents, version_registry=version_registry)
     if not isinstance(plan, FinancialQueryPlan) or not isinstance(kb_version_id, str) or not kb_version_id:
         raise ValueError("需要经校验的财务计划及快照版本")
     cutoff = _date(as_of_date) if as_of_date is not None else plan.as_of_date

@@ -96,6 +96,8 @@ def run(args):
                 remaining = len(cases) - position
                 steps = max_steps if args.dry_run else min(max_steps, max(0, args.max_requests - used - remaining))
                 options = {"agent_mode": agent_mode, "max_agent_steps": steps}
+            if getattr(args, "planner_mode", "rules") != "rules":
+                options["planner_mode"] = args.planner_mode
             prediction = predict(case["question_id"], case["query"], retriever, identity, client_factory, args.dry_run, **options)
             used += prediction["generation_requests"]
             loop = prediction["pipeline_trace"].get("agent_loop") or {}
@@ -195,6 +197,7 @@ def main():
     parser.add_argument("--eval", type=Path, default=ROOT / "data/eval/auto_financial_benchmark_v1.jsonl")
     parser.add_argument("--index-dir", type=Path, required=True)
     parser.add_argument("--kb-version", help="固定本轮评测的受管 KB 历史快照")
+    parser.add_argument("--planner-mode", choices=["rules", "legacy_single"], default="rules")
     parser.add_argument("--agent-mode", choices=["off", "auto"], default="off")
     parser.add_argument("--max-agent-steps", type=int, choices=range(3), default=2)
     parser.add_argument("--dry-run", action="store_true")

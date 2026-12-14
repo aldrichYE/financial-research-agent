@@ -324,6 +324,14 @@ python scripts/generation/generate_answers.py --index-dir "$NEW_KB" \
 
 计划只允许登记的公司、期间、科目和计算，数字通过参数化只读查询与 Python `Decimal` 计算签发。解释类问题用同一个快照和 `as_of_date` 检索已选公司，分别展示可追溯数字、已核验原文与缺口。Streamlit、CLI JSONL 和 FastAPI（含 SSE 最终负载）使用同一 `fact_layer` 结果。设置 `--dry-run` 和 BM25 可以取结构化结果并预览解释证据。未识别的问法或旧快照仍走文档问答。
 
+### 年报多步计算与离线对照
+
+含有效观测的受管快照默认使用 `planner_mode="rules"`。例如“比亚迪2024年研发费用率同比增长多少”计算两年比率的相对增长，改问“变化多少个百分点”则计算有符号的百分点差。两者均用未舍入的中间值。简化 ROE 须明确归母净利润与期初期末归母净资产算术平均口径，缺期初数时拒算。结果仅覆盖已登记的人民币年度报表。
+
+生成 CLI 和评测 CLI 均可用 `--planner-mode legacy_single` 重现单步规则。Python 的 `answer_question` 和 `run_fact_query` 接受同名参数 `planner_mode`。两种模式隔离精确缓存。Trace 的 `prepare` 记录模式、计划和静态校验，`answer` 记录各节点，`fact_layer.observations_used` 可按观测 ID 回查原表行与 PDF 物理页。确认的类型、披露截止日或公司范围冲突返回 `not_found` 和诊断。无法完整识别的问法仍走文档检索。
+
+离线验证可运行 `PYTHONPATH=scripts/ci/_offline:src:tests python -m unittest test_stage2_financial_dag`。测试从合成 PDF 构建受管 KB，验证 22 道冻结题。只有 BM25 文件的旧索引可验证文档检索与目录规划，无法验证真实财报的 SQL 数值。
+
 ### 财报重述与跨版本双阶段抗幻觉比对
 
 受管 KB 支持基于 `facts.sqlite` 的两阶段版本比对：阶段一用规则与 Python `Decimal` 对两个快照（或单快照内的更正/重述及跨年对比列重述）做精确差分，保留双方文档、版本、物理页和原文行；阶段二可选检索目标公司附注/正文片段并由 LLM 做语义归因，所有归因引用须通过原文逐字锚定核验，绝不改写阶段一数值。

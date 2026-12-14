@@ -18,6 +18,7 @@ from financial_report_rag.retrieval.routed_retriever import (
 from financial_report_rag.retrieval.snapshot_leases import lease_managed_answer
 from .calculator import calculate, parse_decimal
 from .citation_verifier import CitationVerifier, _anchored_numbers, literal_text_is_present, reference_number
+from ..facts.dag_ir import PlannerMode
 from .fact_answer import (FACT_PROTOCOL, NUMBER, UNIT, canonical_unit, compact, company_key, metric_text,
                           metric_years, ref_number, validate_facts)
 from .context_formatter import render_context_text
@@ -601,7 +602,7 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
                     as_of_date=None, version_registry=None, agent_mode="off", max_agent_steps=2,
                     session_id=None, session_rewrite=None, progress=None, answer_engine=None, rollout_bucket=None,
                     context_mode="stateless", memory_context=None, request_id=None, graph_mode_requested="off",
-                    use_fact_layer=True):
+                    use_fact_layer=True, planner_mode: PlannerMode = "rules"):
     """Run a scoped query. Evidence consumers may bypass the audited fact shortcut."""
     from ..agent.bounded_agent import correct_pre_generation_evidence, run_bounded_agent, validate_agent_options
     from ..facts.answer_path import compose_fact_answer, explanation_coverage, run_fact_query
@@ -789,7 +790,8 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
         structured = None
         if use_fact_layer:
             structured = run_fact_query(index_identity, query, question_type, as_of_date=as_of_date,
-                                        version_registry=version_registry, cache_namespace=cache_namespace)
+                                        version_registry=version_registry, cache_namespace=cache_namespace,
+                                        planner_mode=planner_mode)
     except (ValueError, sqlite3.Error, OSError) as exc:
         result = _error(_base_result(query, question_type, index_identity), "fact_layer", "无法读取或核对当前快照的财务事实。", exc)
         return finish(result, None)
