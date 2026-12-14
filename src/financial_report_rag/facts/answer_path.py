@@ -8,6 +8,7 @@ import time
 
 from .exact_cache import FACT_CACHE, bind_external_registry, fact_cache_enabled, fact_cache_key
 from .fact_executor import execute_plan
+from .metric_registry import EXPLANATION_METRIC_ALIASES as _METRIC_ALIAS
 from .query_plan import build_query_plan
 from ..retrieval.evidence import assess_query_coverage
 
@@ -15,16 +16,11 @@ from ..retrieval.evidence import assess_query_coverage
 _SCOPE = {"consolidated": "合并", "parent": "母公司", "unspecified": "未注明"}
 _CAUSE = re.compile(r"主要[是为系因]|(?:主要|变动|增加|增长|下降|减少)原因|(?:系|由于).+所致|由于|受.+影响|所致")
 _SENTENCE = re.compile(r"[^。！？；]+[。！？；]?")
-_METRIC_ALIAS = {
-    "revenue": ("营业收入", "营业总收入", "营收"),
-    "operating_cost": ("营业成本", "营业总成本"),
-    "net_profit": ("净利润",),
-    "net_profit_attributable": ("归属于母公司所有者的净利润", "归属于上市公司股东的净利润", "归母净利润"),
-    "total_assets": ("总资产", "资产总计"),
-    "total_liabilities": ("总负债", "负债合计"),
-    "operating_cash_flow": ("经营活动产生的现金流量净额", "经营活动现金流", "经营现金流"),
-    "rd_expense": ("研发费用",),
-}
+# Match the full caption first so 非流动资产 cannot justify 流动资产.
+_EXPLANATION_TERM = re.compile("|".join(map(re.escape, sorted(
+    {alias for aliases in _METRIC_ALIAS.values() for alias in aliases},
+    key=lambda alias: (-len(alias), alias),
+))))
 
 
 def run_fact_query(identity, query, question_type, *, as_of_date=None, version_registry=None, cache_namespace=None):
@@ -99,7 +95,7 @@ def _proven_explanations(target, narrative):
     refs = {int(ref["ref_id"][2:]): ref for ref in narrative.get("references", [])
             if ref["ref_id"].startswith("资料") and ref["doc_id"] in target["allowed_doc_ids"]}
     aliases = (term for key in target["metrics"] for term in _METRIC_ALIAS.get(key, ()))
-    terms = tuple(dict.fromkeys([*target["metric_labels"], *aliases]))
+    terms = set(target["metric_labels"]).union(aliases)
     proofs = []
     seen = set()
     for item in narrative.get("analysis", []):
@@ -112,7 +108,8 @@ def _proven_explanations(target, narrative):
                 sentence = match[0].strip()
                 normalized = "".join(sentence.split())
                 key = ref, normalized
-                if key not in seen and _CAUSE.search(normalized) and any(term in normalized for term in terms):
+                if (key not in seen and _CAUSE.search(normalized)
+                        and any(match[0] in terms for match in _EXPLANATION_TERM.finditer(normalized))):
                     seen.add(key)
                     # The signed sentence is a continuous slice of the anchored quote.
                     proofs.append({"kind": "source_fact", "point": sentence, "refs": [ref], "quotes": [sentence]})
