@@ -46,7 +46,8 @@ class ScheduledRetriever(RoutedRetriever):
         self.metadata = chunks
         self.documents = registered_documents(chunks)
         self.version_metadata = version_metadata
-        self.results = iter(results)
+        # Concurrent queries may acquire the adapter lock in either order.
+        self.results = results if callable(results) else iter(results)
         self.calls = []
         self.embedder = SimpleNamespace(requests=[], config=SimpleNamespace(model_digest=""))
         self.manifest = {"embedding": {"backend": "openai-compatible"}} if mode == "hybrid" else {}
@@ -56,7 +57,7 @@ class ScheduledRetriever(RoutedRetriever):
         cloud = actual == "hybrid"
         if cloud:
             self.embedder.requests.append({"status": "completed", "prompt_eval_count": 7, "total_tokens": 7, "attempts": 1})
-        rows = next(self.results)
+        rows = self.results(query) if callable(self.results) else next(self.results)
         if isinstance(rows, Exception):
             raise rows
         hits = [SearchResult(1.0 / rank, rank, c) for rank, c in enumerate(rows, 1)]
@@ -65,6 +66,16 @@ class ScheduledRetriever(RoutedRetriever):
         if cloud:
             trace["cloud_rerank"] = {"status": "completed", "attempts": 1, "total_tokens": 11, "input_ids": []}
         return RoutedRetrievalOutput(query, kind, actual, hits, [], [], trace)
+
+
+def two_step_rows(query):
+    if query == QUESTION or query.endswith("财务报表 变动说明"):
+        return [REVENUE]
+    if query.endswith("业务分部 明细"):
+        return [SEGMENT]
+    if query.endswith("管理层讨论 重大变动"):
+        return [CAUSE]
+    raise AssertionError(query)
 
 
 def fact(label, value, ref, quote):
@@ -98,7 +109,7 @@ def official(retriever, client, **options):
 
 class BoundedAgentTests(unittest.TestCase):
     def test_two_steps_report_real_costs_and_preserve_first_verified_evidence(self):
-        retriever = ScheduledRetriever([REVENUE, SEGMENT, CAUSE], [[REVENUE], [SEGMENT], [REVENUE], [CAUSE]], mode="hybrid")
+        retriever = ScheduledRetriever([REVENUE, SEGMENT, CAUSE], two_step_rows, mode="hybrid")
         client = model(
             draft("partial", ["销售分部明细", "附注中的变动原因"], [BASE_FACT]),
             draft("partial", ["附注中的变动原因"], [BASE_FACT, SEGMENT_FACT]),
@@ -184,7 +195,7 @@ class BoundedAgentTests(unittest.TestCase):
         self.assertEqual(result["generation_requests"], 2)
 
     def test_step_ceiling_even_when_more_gaps_and_evidence_exist(self):
-        retriever = ScheduledRetriever([REVENUE, SEGMENT, CAUSE], [[REVENUE], [SEGMENT], [REVENUE], [CAUSE], [SEGMENT]])
+        retriever = ScheduledRetriever([REVENUE, SEGMENT, CAUSE], two_step_rows)
         client = model(draft("partial", ["销售分部明细", "附注中的变动原因", "合同负债明细"], [BASE_FACT]),
                        draft("partial", ["附注中的变动原因", "合同负债明细"], [BASE_FACT, SEGMENT_FACT]),
                        draft("partial", ["合同负债明细"], [BASE_FACT, SEGMENT_FACT]))

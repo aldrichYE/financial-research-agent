@@ -141,6 +141,8 @@ python scripts/generation/generate_answers.py --dry-run --retrieval-mode bm25 \
 
 混合索引页面默认开启受控补检，CLI 默认关闭。用 `--agent-mode auto --max-agent-steps 2` 可启用。每一步至多检索两条去重查询，沿用原公司、口径和财报版本范围。生成前检查发现覆盖缺口时，最多使用一步补检，失败也计入总预算。新证据须改善覆盖，并继续通过原有引文和计算核验。越期、库外拒答、已确认空白子行及数学拒算由各自的守卫处理。Trace 顶层的 `pre_generation_eval` 记录覆盖判断和补检结果，`agent_loop` 记录步数与总用量。
 
+生成前纠错和生成后补检共用同一执行规则。单条查询直接执行，两条查询默认并行，设置 `FINANCIAL_RAG_FOLLOWUP_WORKERS=1` 可切回串行。证据和用量按查询计划顺序汇总。任一查询失败或降级时，整步不采纳新证据，仍统计两条查询的实际用量。客户端断连会触发协作取消，已发出的网络请求仍受供应商客户端超时限制。
+
 检索默认保守过滤低分尾部候选，保留公司槽位前列、受保护表格、总览方面和图谱关联证据。Trace 顶层的 `dynamic_threshold` 记录剔除数量与片段 ID。调用侧可通过 `RoutedRetrieverConfig.dynamic_threshold_mode="off"` 或 `routing_options(..., dynamic_threshold_mode="off")` 对照关闭过滤。
 
 ## FastAPI、SSE 与多轮会话

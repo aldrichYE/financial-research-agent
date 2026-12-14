@@ -194,6 +194,8 @@ def _track_embedding_requests(retriever, native):
             lock = threading.RLock()
             retriever._adapter_retrieval_lock = lock
     with lock:
+        # A sibling follow-up may have held the adapter lock across a provider call.
+        check_request_connected()
         embedder = getattr(retriever, "embedder", None)
         start = len(getattr(embedder, "requests", []))
 

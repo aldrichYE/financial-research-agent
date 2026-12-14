@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from copy import deepcopy
+import os
 import re
 import time
 import unicodedata
@@ -10,7 +13,7 @@ import unicodedata
 from ..generation.calculator import parse_decimal
 from ..generation.context_formatter import format_contexts
 from ..pipeline_trace import _safe_snapshot, current_trace_stages
-from ..request_context import RequestDisconnected
+from ..request_context import RequestDisconnected, check_request_connected
 from ..retrieval.evidence_evaluator import bound_evidence_doc_ids, evaluate_retrieved_evidence
 from ..retrieval.query_rewrite import plan_query
 from ..retrieval.routed_retriever import retrieval_error_detail, trace_results
@@ -210,29 +213,45 @@ def _merge_evidence(first, incumbent, result, attempts, query, allowed, *, prese
     return {**basis, "coverage": coverage, "record": record, "formatted": formatted}, added
 
 
+def _retrieval_fallback(stages):
+    return stages["retrieval"]["status"] == "fallback" or stages["rerank"]["status"] == "fallback"
+
+
 def _retrieve_followups(queries, coverage, *, search, snapshot):
-    attempts, traces, observed = [], [], {}
-    for query in queries:
+    def retrieve(query):
+        check_request_connected()
         observed = {}
-        attempted = None
-        failure = None
         try:
             attempted = search(query, coverage, observed)
         except RequestDisconnected:
             raise
         except (Exception, SystemExit) as exc:
-            failure = {"stage": "retrieval", "detail": retrieval_error_detail(exc)}
+            return None, observed, {"stage": "retrieval", "detail": retrieval_error_detail(exc)}
+        return attempted, observed, None
+
+    if len(queries) <= 1 or os.getenv("FINANCIAL_RAG_FOLLOWUP_WORKERS") == "1":
+        results = [retrieve(query) for query in queries]
+    else:
+        # Each worker needs its own Context. Join before releasing the request's snapshot lease.
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="rag-followup") as pool:
+            futures = [pool.submit(copy_context().run, retrieve, query) for query in queries]
+            results = [future.result() for future in futures]
+    check_request_connected()
+
+    # Snapshot on the caller in plan order, including work completed after a sibling failed.
+    attempts, traces, observed, first_failure = [], [], {}, None
+    for query, (attempted, observed, failure) in zip(queries, results, strict=True):
         trace = snapshot(query, {"status": "error" if failure else None, "error": failure,
                                  "generation_requests": 0, "messages": [], "references": []},
                          attempted, observed)
         traces.append(trace)
-        stages = current_trace_stages(trace)
-        if not failure and (stages["retrieval"]["status"] == "fallback" or stages["rerank"]["status"] == "fallback"):
+        if not failure and _retrieval_fallback(current_trace_stages(trace)):
             failure = {"stage": "retrieval", "detail": "受控补检的云端检索或精排发生降级"}
         if failure:
-            return attempts, traces, observed, failure
-        attempts.append(attempted)
-    return attempts, traces, observed, None
+            first_failure = first_failure or failure
+        else:
+            attempts.append(attempted)
+    return attempts, traces, observed, first_failure
 
 
 def correct_pre_generation_evidence(execution, receipt, *, query, search, snapshot):
@@ -350,8 +369,7 @@ def run_bounded_agent(first_result, first_execution, *, query, agent_mode, max_a
     allowed = _scope(coverage)
     stop = triage["stop_reason"]
     first_stages = current_trace_stages(first_trace)
-    if not stop and (first_stages["retrieval"]["status"] == "fallback"
-                     or first_stages["rerank"]["status"] == "fallback"):
+    if not stop and _retrieval_fallback(first_stages):
         stop = "initial_retrieval_fallback"
     if not stop and max_agent_steps == 0:
         stop = "step_budget_exhausted"
@@ -361,6 +379,8 @@ def run_bounded_agent(first_result, first_execution, *, query, agent_mode, max_a
             "max_steps": max_agent_steps, "steps_executed": 0, "triggered": False, "stop_reason": stop,
             "pre_generation_steps": int(bool(pre_generation_traces)),
             "gap_triage": triage, "rounds": []}
+    if pre_generation_traces:
+        loop["pre_generation_traces"] = pre_generation_traces
     retrieval_traces, answer_traces = [first_trace, *pre_generation_traces], [first_trace]
     if stop:
         return _finalize(first_result, first_execution, loop, retrieval_traces, answer_traces)
@@ -383,14 +403,19 @@ def run_bounded_agent(first_result, first_execution, *, query, agent_mode, max_a
                       "before_status": incumbent["status"], "after_status": incumbent["status"],
                       "retrieval_traces": [], "accepted": False}
         attempts, traces, observed, failure = _retrieve_followups(queries, coverage, search=search, snapshot=snapshot)
-        seen.update(queries[:len(traces)])
-        round_data.update(followup_queries=queries[:len(traces)], retrieval_traces=traces)
+        seen.update(queries)
+        round_data.update(followup_queries=queries, retrieval_traces=traces)
         retrieval_traces.extend(traces)
+        outcome = None
+        round_trace = traces[-1]
         if failure:
             round_data["error"] = failure
-
-        outcome = None
-        if "error" in round_data:
+            # The last query may have succeeded. Replay the first failed query instead.
+            for trace in traces:
+                stages = current_trace_stages(trace)
+                if stages["answer"]["output"].get("error") or _retrieval_fallback(stages):
+                    round_trace = trace
+                    break
             stop = "followup_error"
         else:
             try:
@@ -432,8 +457,7 @@ def run_bounded_agent(first_result, first_execution, *, query, agent_mode, max_a
             except Exception as exc:
                 round_data["error"] = {"stage": "context", "detail": retrieval_error_detail(exc)}
                 stop = "followup_error"
-        round_data["round_trace"] = outcome["pipeline_trace"] if outcome and "pipeline_trace" in outcome else (
-            round_data["retrieval_traces"][-1])
+        round_data["round_trace"] = outcome["pipeline_trace"] if outcome and "pipeline_trace" in outcome else round_trace
         loop["rounds"].append(round_data)
         if stop:
             break
