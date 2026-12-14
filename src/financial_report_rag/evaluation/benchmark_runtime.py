@@ -1,6 +1,7 @@
 """One benchmark adapter for the formal answer pipeline and offline quality gates."""
 import json
 from pathlib import Path
+from threading import Lock
 import time
 
 import pymupdf
@@ -14,9 +15,12 @@ from ..retrieval.routed_retriever import RoutedRetriever
 
 class MeasuredRetriever(RoutedRetriever):
     retrieval_calls = 0
+    _counter_lock = Lock()
 
     def retrieve(self, *args, **kwargs):
-        self.retrieval_calls += 1
+        # Parallel follow-ups share this counter, but must not serialize retrieval.
+        with self._counter_lock:
+            self.retrieval_calls += 1
         return super().retrieve(*args, **kwargs)
 
 
