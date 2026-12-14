@@ -6,6 +6,9 @@ from pathlib import Path
 import re
 import time
 
+from .dag_executor import refusal
+from .dag_ir import PlannerMode
+from .dag_planner import plan_dag_query
 from .exact_cache import FACT_CACHE, bind_external_registry, fact_cache_enabled, fact_cache_key
 from .fact_executor import execute_plan
 from .metric_registry import EXPLANATION_METRIC_ALIASES as _METRIC_ALIAS
@@ -23,7 +26,8 @@ _EXPLANATION_TERM = re.compile("|".join(map(re.escape, sorted(
 ))))
 
 
-def run_fact_query(identity, query, question_type, *, as_of_date=None, version_registry=None, cache_namespace=None):
+def run_fact_query(identity, query, question_type, *, as_of_date=None, version_registry=None,
+                   cache_namespace=None, planner_mode: PlannerMode = "rules"):
     path = identity.get("financial_facts_path")
     if not path or question_type not in {"auto", "fact", "compare"}:
         return None
@@ -34,14 +38,24 @@ def run_fact_query(identity, query, question_type, *, as_of_date=None, version_r
     catalog_path = Path(identity["snapshot_dir"]) / "catalog.json"
     catalog_bytes = catalog_path.read_bytes()
     catalog = json.loads(catalog_bytes.decode("utf-8"))
-    plan = build_query_plan(query, documents=catalog, as_of_date=as_of_date)
+    if planner_mode == "legacy_single":
+        plan = build_query_plan(query, documents=catalog, as_of_date=as_of_date)
+    elif planner_mode == "rules":
+        outcome = plan_dag_query(query, documents=catalog, as_of_date=as_of_date)
+        if outcome.status == "rejected":
+            result = refusal(outcome.plan, outcome.type_check, identity["kb_version_id"], as_of_date)
+            return {**result, "planner_mode": planner_mode,
+                    "elapsed_ms": round((time.perf_counter() - started) * 1000, 3)}
+        plan = outcome.plan
+    else:
+        raise ValueError("未知财务规划模式")
     if plan is None:
         return None
     key = None
     if cache_namespace is not None and identity.get("is_managed_kb") and fact_cache_enabled():
         if binding := bind_external_registry(version_registry):
             pinned_registry, registry_digest, registry_source = binding
-            key = fact_cache_key(identity, plan, catalog_bytes, registry_digest, cache_namespace)
+            key = fact_cache_key(identity, plan, catalog_bytes, registry_digest, cache_namespace, planner_mode=planner_mode)
             if key is not None:
                 if (cached := FACT_CACHE.get(key)) is not None:
                     return {**cached, "exact_cache": {"status": "hit", "fact_executor_called": False},
@@ -49,6 +63,7 @@ def run_fact_query(identity, query, question_type, *, as_of_date=None, version_r
                 version_registry = pinned_registry
     result = execute_plan(path, plan, kb_version_id=identity["kb_version_id"], documents=catalog,
                           as_of_date=as_of_date, version_registry=version_registry)
+    result["planner_mode"] = planner_mode
     if key is not None:
         if registry_source and "governance" in result:
             result["governance"]["version_registry_source"] = registry_source
@@ -166,6 +181,9 @@ def compose_fact_answer(result, solved, *, narrative=None, execution=None, expla
         explanation_status = "not_disclosed"
         gaps.append({"code": explanation_status, "message": "本次核验的原文未披露可确认的明确原因。"})
     status = solved["status"]
+    # Single-step answers also deliver the verified operands as independent facts.
+    if status == "not_found" and facts and (solved.get("dag_plan") or {}).get("single_plan"):
+        status = "partial"
     if status == "answered" and (gaps or explanation_status == "dry_run"):
         status = "partial"
     layer = {**solved, "status": status, "coverage_gaps": gaps, "calculations": calculations,
@@ -208,13 +226,17 @@ def render_fact_answer(result, *, include_gaps=True):
         for row in verified:
             label = row.get("company") or "、".join(row.get("companies", []))
             citations = "".join(f"[资料{ref}]" for ref in dict.fromkeys(term["ref"] for term in row["operands"]))
-            lines.append(f"- {_text(label)} {_text(row['formula'])} {citations}")
+            if "node_id" in row:
+                label = f"{row['node_id']} · {label} {row['period']}年 {row['label']}"
+            basis = f"（口径 `{row['basis_spec']}`）" if row.get("basis_spec") else ""
+            lines.append(f"- {_text(label)} {_text(row['formula'])}{basis} {citations}")
     if ranking := result["fact_layer"].get("ranking"):
         lines.append("### 库内可比结果")
         for row in ranking:
-            observation = row["observation"]
-            source = next(ref for ref in result["references"] if ref.get("observation_id") == observation["observation_id"])
-            lines.append(f"- {row['rank']}. {_text(row['company'])} {_text(row['value'])} {_text(row['unit'])} [{source['ref_id']}]")
+            ids = row.get("source_observation_ids", [row["observation"]["observation_id"]])
+            citations = "".join(f"[{ref['ref_id']}]" for ref in result["references"] if ref.get("observation_id") in ids)
+            lines.append(f"- {row['rank']}. {_text(row['company'])} {row['period']}年 "
+                         f"{_text(row['value'])} {_text(row['unit'])} {citations}")
     if result["analysis"]:
         lines.append("### 财报原文解释")
         for row in result["analysis"]:

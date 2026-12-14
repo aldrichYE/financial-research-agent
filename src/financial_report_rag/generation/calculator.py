@@ -123,6 +123,16 @@ def _ordered_operands(op: str, operands: list[dict]) -> tuple[dict, dict]:
     raise ValueError("操作数角色缺失或互相冲突")
 
 
+def relative_percent(current: Decimal, prior: Decimal) -> Decimal:
+    if prior <= _ZERO:
+        raise ValueError("同比基数必须大于 0")
+    return (current - prior) / prior * _HUNDRED
+
+
+def ratio_percent(numerator: Decimal, denominator: Decimal) -> Decimal:
+    return numerator / denominator * _HUNDRED
+
+
 def _calculate(op: str, operands: list[dict], allow_scope_comparison: bool) -> tuple[Decimal, str, str]:
     # A direct calculator call may use ordered values for ordinary binary ops.
     # The JSON protocol supplies roles so nonsymmetric operations can be ordered.
@@ -169,18 +179,21 @@ def _calculate(op: str, operands: list[dict], allow_scope_comparison: bool) -> t
             raise ValueError("百分点差需要两个百分比")
         return a - aligned_b, "个百分点", f"{left} − {right}"
     if op == "yoy_growth":
-        if aligned_b <= _ZERO:
-            raise ValueError("同比基数必须大于 0")
-        return (a - aligned_b) / aligned_b * _HUNDRED, "%", f"({left} − {right}) ÷ {right} × 100"
+        return relative_percent(a, aligned_b), "%", f"({left} − {right}) ÷ {right} × 100"
     if aligned_b == _ZERO:
         raise ValueError("分母不能为 0")
     if op == "ratio_percent":
-        return a / aligned_b * _HUNDRED, "%", f"{left} ÷ {right} × 100"
+        return ratio_percent(a, aligned_b), "%", f"{left} ÷ {right} × 100"
     return a / aligned_b, "", f"{left} ÷ {right}"
 
 
 def calculate(op: str, operands: list[dict], *, allow_scope_comparison: bool = False) -> dict:
     """Return a verified calculation or a reason with no numeric result."""
+    return calculate_with_value(op, operands, allow_scope_comparison=allow_scope_comparison)[0]
+
+
+def calculate_with_value(op, operands, *, allow_scope_comparison=False):
+    """Separate the serializable display result from its unrounded Decimal."""
     try:
         if not isinstance(op, str) or op not in _OPS:
             raise ValueError("不支持的计算操作")
@@ -199,6 +212,6 @@ def calculate(op: str, operands: list[dict], *, allow_scope_comparison: bool = F
                 text = _decimal_text(value)
     except (ValueError, TypeError, InvalidOperation) as exc:
         reason = str(exc) if isinstance(exc, ValueError) else "操作数或计算精度无效"
-        return {"status": "rejected", "computed_value": None, "result_unit": "", "formula": "", "reason": reason}
+        return {"status": "rejected", "computed_value": None, "result_unit": "", "formula": "", "reason": reason}, None
     return {"status": "verified", "computed_value": text, "result_unit": unit,
-            "formula": f"{formula} = {text}{unit}", "reason": ""}
+            "formula": f"{formula} = {text}{unit}", "reason": ""}, value

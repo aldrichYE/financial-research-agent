@@ -64,6 +64,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--sleep-seconds", type=float, default=0.0)
 
+    parser.add_argument("--planner-mode", choices=["rules", "legacy_single"], default="rules")
     parser.add_argument("--agent-mode", choices=["off", "auto"], default="off", help="是否按证据缺口执行受控补检。")
     parser.add_argument("--max-agent-steps", type=int, choices=range(3), default=2, help="最多补检 0 至 2 步。")
     parser.add_argument("--as-of-date", help="只使用该日期已披露的有效报告，格式 YYYY-MM-DD。")
@@ -249,6 +250,7 @@ def generate_one(question, retriever_factory, client_factory, identity, args, *,
         client_factory=client_factory, question_id=question["question_id"], context_config=context_config,
         dry_run=args.dry_run, summary_config=summary, as_of_date=getattr(args, "as_of_date", None),
         version_registry=getattr(args, "version_registry", None),
+        planner_mode=getattr(args, "planner_mode", "rules"),
         agent_mode=getattr(args, "agent_mode", "off"), max_agent_steps=steps,
         graph_mode_requested=getattr(args, "graph_mode", "off"), **(memory_options or {}))
     record = execution["record"] if execution else {}

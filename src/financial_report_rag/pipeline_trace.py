@@ -267,6 +267,8 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
                       "index_identity": identity, "coverage": coverage, **pin, **session, **governance, **memory,
                       **({"request_id": request_id} if request_id else {}),
                       **({"typo_corrections": observed["typo_corrections"]} if observed.get("typo_corrections") else {}),
+                      **({k: fact_layer[k] for k in ("planner_mode", "dag_plan", "type_check") if k in fact_layer}
+                         if fact_layer else {}),
                       **({"exact_cache": fact_layer["exact_cache"]} if fact_layer and "exact_cache" in fact_layer else {}),
                       "embedding": {"model": identity.get("model"), "dimension": identity.get("dimension"),
                                     "text_version": identity.get("text_version")}}),
@@ -330,7 +332,8 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
                       "summary_config": asdict(summary_config) if summary_config and fact_layer is None else None,
                       **({"document_answer_engine": fact_layer["dual_engine"]["document_answer_engine"]}
                          if fact_layer is not None else {})},
-              output=answer),
+              output={**answer, **({"dag_nodes": fact_layer["dag_nodes"]}
+                                   if fact_layer and "dag_nodes" in fact_layer else {})}),
         _node("judge", "executed", "runtime_guard.v1", ms=judge_ms,
               inputs={"prediction": stage8_prediction}, output=runtime),
     ]

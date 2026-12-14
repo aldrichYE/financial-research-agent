@@ -63,7 +63,7 @@ def bind_external_registry(registry):
     return registry, digest, source
 
 
-def fact_cache_key(identity, plan, catalog_bytes, registry_digest, namespace):
+def fact_cache_key(identity, plan, catalog_bytes, registry_digest, namespace, *, planner_mode="rules"):
     """Bind exact structured slots and the authority that may sign their result."""
     if not (identity.get("is_managed_kb") and identity.get("kb_version_id")
             and identity.get("identity_id") and identity.get("recorded_artifacts_verified")):
@@ -85,7 +85,7 @@ def fact_cache_key(identity, plan, catalog_bytes, registry_digest, namespace):
     numeric = getcontext()
     arithmetic = (numeric.prec, numeric.rounding, numeric.Emin, numeric.Emax, numeric.capitals, numeric.clamp,
                   tuple(sorted((signal.__name__, enabled) for signal, enabled in numeric.traps.items())))
-    return (identity["kb_version_id"], plan.as_of_date, mode, sha256(_json_bytes(plan.to_dict())).hexdigest(),
+    return (identity["kb_version_id"], plan.as_of_date, mode, planner_mode, sha256(_json_bytes(plan.to_dict())).hexdigest(),
             identity["identity_id"], identity["snapshot_dir"], identity["financial_facts_path"],
             hashes["facts.sqlite"], stamp, registry_digest, official_digest,
             sha256(_json_bytes([session_id, profile_id])).hexdigest(), arithmetic)
