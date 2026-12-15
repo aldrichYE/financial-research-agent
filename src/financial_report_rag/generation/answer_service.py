@@ -20,9 +20,9 @@ from .calculator import calculate, parse_decimal
 from .citation_verifier import CitationVerifier, _anchored_numbers, literal_text_is_present, reference_number
 from ..facts.dag_ir import PlannerMode
 from ..retrieval.query_rewrite import (
-    BUSINESS, LATEST, calendar_years, extract_broad_slots, implicit_subject, valid_periods,
+    BUSINESS, LATEST, calendar_years, extract_broad_slots, implicit_subject, pure_narrative, valid_periods,
 )
-from ..retrieval.bm25_store import narrative_terms
+from ..retrieval.bm25_store import is_table_chunk, narrative_terms
 from ..retrieval.evidence import assess_query_coverage
 from .fact_answer import (FACT_PROTOCOL, NUMBER, UNIT, canonical_unit, compact, company_key, metric_text,
                           metric_years, ref_number, validate_facts)
@@ -264,6 +264,41 @@ _DECLARED_FACT_UNIT = re.compile(rf"单位(?:均)?(?:为:?|:)\(?({_FACT_UNIT})")
 _INLINE_FACT_UNIT = re.compile(rf"(?<=[0-9(|])({_FACT_UNIT})(?=$|[)|、,。;:!?])")
 _CAPTION_PREFIX = re.compile(r"^(?:(?:其中|减|加):|[(]?[一二三四五六七八九十0-9]+[)）、.])+")
 _TABLE_HEADER_CAPTIONS = {"项目", "科目", "指标", "财务指标", "项目名称", "会计科目"}
+# A value with a unit (e.g. "4.6%" or "6562.4 亿元") is not a bare Decimal.
+_QUANTITY_IN_EXCERPT = re.compile(
+    rf"\d|[%‰¥$€£]|[百千]分之|(?!零件)[零〇一二两三四五六七八九十百千万亿兆]+(?:余|多)?(?:{_FACT_UNIT}|万|亿|成)"
+)
+_PROSE_IDENTIFIERS = re.compile(
+    r"(?<!\d)(?:\d{4}年\d{1,2}月\d{1,2}日|[23]d(?![a-z])|(?<=[街路巷道])\d+号)"
+    r'|[“"]\d+(?:\+\d+)+[”"](?=\w{0,6}(?:战略|策略|规划|模式|体系))'
+)
+_YEAR_DIGITS = str.maketrans("零〇一二三四五六七八九", "00123456789")
+
+
+def _prose_excerpt(fact, chunk, rows):
+    """Only a literal, non-quantitative passage may replace an unsupported heading."""
+    if (rows or is_table_chunk(chunk) or (fact["unit"] and fact["unit"] not in _NON_UNIT_LABELS)
+            or extract_broad_slots(fact["label"])[0]["metric"]):
+        return False
+    # Check both strings so a number taken out of an address/date cannot pass by itself.
+    return all(not _QUANTITY_IN_EXCERPT.search(_PROSE_IDENTIFIERS.sub("", compact(text)))
+               for text in (fact["value"], fact["quote"]))
+
+
+def _outlook_report(period, context, documents, contexts):
+    """An outlook horizon on the same printed page is not a second reporting period."""
+    year = _ANNUAL_FACT_PERIOD.fullmatch(compact(period))
+    if not year or not context.doc_id or len(context.pages) != 1:
+        return None
+    prior = str(int(year[1]) - 1)
+    if not any(start == prior + "-01-01" and end == prior + "-12-31"
+               for doc in documents for start, end in doc.get("periods", [])):
+        return None
+    for other in contexts:
+        if (other.doc_id == context.doc_id and other.source == context.source and other.pages == context.pages
+                and re.search(rf"(?<!\d){year[1]}年", compact(other.text).translate(_YEAR_DIGITS))):
+            return prior + "年报"
+    return None
 
 
 def _supports_fact_period(period, source, documents):
@@ -314,16 +349,13 @@ def _fact_units(quoted_lines, preceding, rows, value):
     return []
 
 
-def _verify_broad_fact(fact, context, chunk, documents, directory):
+def _verify_broad_fact(fact, context, chunk, documents, directory, *, narrative=False, outlook_contexts=()):
     company = fact["company"]
     owners = {owner for doc in documents for owner in doc.get("companies", [])}
     if company and owners and not any(directory.same_company(company, owner) for owner in owners):
         raise ValueError("所报公司与引用文档登记的公司不一致")
 
     quote, source = fact["quote"], context.text
-    if fact["period"] and not _supports_fact_period(fact["period"], source, documents):
-        raise ValueError("引用资料缺少所报期间的依据")
-
     # Include the rest of the quoted line so a numeric-only quote can bind to
     # its row caption and a unit printed in that row.
     before, _, after = source.partition(quote)
@@ -342,9 +374,21 @@ def _verify_broad_fact(fact, context, chunk, documents, directory):
 
     label = metric_text(fact["label"])
     rows = [cells for line in quoted_lines.splitlines() if (cells := _table_cells(line))]
+    excerpt = narrative and label and _prose_excerpt(fact, chunk, rows)
+    if excerpt and outlook_contexts:
+        report = _outlook_report(fact["period"], context, documents, outlook_contexts)
+        if report:
+            return {**fact, "period": report, "label": "展望原文", "value": quote, "unit": ""}
+    if fact["period"] and not _supports_fact_period(fact["period"], source, documents):
+        raise ValueError("引用资料缺少所报期间的依据")
     captions = {metric_text(re.sub(rf"\(({_FACT_UNIT})\)$", "", _CAPTION_PREFIX.sub("", compact(row))))
                 for row, *_ in rows}
     if not label or (label not in captions if rows else label not in metric_text(quoted_lines)):
+        # _ground_fact already anchored both the value and its quote. A model's
+        # descriptive heading is not evidence. Keep only the verbatim excerpt,
+        # including any qualifiers or negation around the selected phrase.
+        if excerpt:
+            return {**fact, "label": "原文摘录", "value": quote, "unit": ""}
         raise ValueError("引用原文或对应行中找不到所报指标")
 
     if fact["unit"] and fact["unit"] not in _NON_UNIT_LABELS:
@@ -352,9 +396,10 @@ def _verify_broad_fact(fact, context, chunk, documents, directory):
         unit = canonical_unit(fact["unit"])
         if unit not in units and "人民币" + unit not in units:
             raise ValueError("所报单位或量级与引用资料不一致")
+    return fact
 
 
-def _broad_fact_verifier(formatted, coverage):
+def _broad_fact_verifier(formatted, coverage, *, narrative=False, outlook=False):
     documents = coverage.get("documents", [])
     directory = CompanyDirectory(documents)
     contexts = {context.index: context for context in formatted.contexts}
@@ -368,7 +413,8 @@ def _broad_fact_verifier(formatted, coverage):
         cited = [doc for doc in documents if doc.get("doc_id") == doc_id] if doc_id else []
         if not doc_id:
             cited = [doc for doc in documents if context.source in doc.get("sources", [])]
-        _verify_broad_fact(fact, context, chunk, cited, directory)
+        return _verify_broad_fact(fact, context, chunk, cited, directory, narrative=narrative,
+                                  outlook_contexts=formatted.contexts if outlook else ())
 
     return verify
 
@@ -376,7 +422,10 @@ def _broad_fact_verifier(formatted, coverage):
 def _render_grounded(result):
     facts = []
     for item in result["facts"]:
-        summary = " · ".join(_plain_markdown(item[key]) for key in ("company", "period", "scope", "label") if item[key])
+        keys = ("company", "period", "scope", "label")
+        if compact(item["label"]) == compact(item["value"]):
+            keys = keys[:-1]
+        summary = " · ".join(_plain_markdown(item[key]) for key in keys if item[key])
         value, unit = item["value"].strip(), item["unit"].strip()
         if unit and unit not in _NON_UNIT_LABELS and not value.endswith(unit):
             value += unit
@@ -423,7 +472,7 @@ def _apply_grounded_answer(result, data, query, sources, references, *, verify_f
                     raise ValueError("条目格式无效")
                 grounded, refs = handler(item, verifier)
                 if key == "facts" and verify_fact_metadata is not None:
-                    verify_fact_metadata(grounded)
+                    grounded = verify_fact_metadata(grounded)
             except ValueError as exc:
                 gaps.append(f"{label}未获核验。{exc}。")
                 continue
@@ -469,6 +518,8 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
     if requested_graph != "off":
         result.update(graph_mode_requested=requested_graph, graph_retrieval=record.get("graph_retrieval"))
     broad = coverage.get("broad_query")
+    outlook = "展望" in query and not extract_broad_slots(query)[0]["metric"]
+    narrative = coverage.get("scope_bound") and (outlook or pure_narrative(query))
     legacy = not broad and (answer_engine or os.getenv("FINANCIAL_RAG_ANSWER_ENGINE")) == "legacy"
     result["answer_engine"] = "legacy" if legacy else "grounded"
     result["scope"]["sources"] = [{k: ref.get(k) for k in ("ref_id", "source", "pages")} for ref in fmt.references]
@@ -537,6 +588,11 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
         result["messages"] = build_grounded_answer_messages(query, fmt.text, broad_query=broad)
         if BUSINESS.search(query):
             result["messages"][0]["content"] += "\n业务范围按报告期内实际主营业务回答，不得以注册经营范围替代。"
+        if narrative:
+            result["messages"][0]["content"] += (
+                "\n叙事问题只回答所问主题，避免附带未要求的财务指标。文字事实的 label 和 value 均取自同一条连续引文，"
+                "归纳要点放入 analysis 并逐条引用原文。保留限定语、否定词及计划与已发生事项的区别。"
+                "若问工商注册范围，优先说明年报披露的最近一次变更日期和相应范围，区分历史记录。")
         if coverage.get("follow_up_topics"):
             result["messages"][0]["content"] += "\n逐项核验各子问题，并分别给出原文引文。证据不足的子项须逐项列入缺口。"
         if not dry_run and coverage.get("uncovered_years"):
@@ -581,7 +637,8 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
         data = json.loads(choice.message.content)
         if not legacy:
             strict = broad or coverage.get("follow_up_topics") or coverage.get("scope_bound") or coverage.get("uncovered_years")
-            verify_fact_metadata = _broad_fact_verifier(fmt, coverage) if strict else None
+            verify_fact_metadata = (_broad_fact_verifier(fmt, coverage, narrative=narrative, outlook=outlook)
+                                    if strict else None)
             _apply_grounded_answer(result, data, query, sources, fmt.references,
                                    verify_fact_metadata=verify_fact_metadata)
             if broad and broad["missing_coverage"]:
