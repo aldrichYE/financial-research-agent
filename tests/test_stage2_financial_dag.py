@@ -182,7 +182,7 @@ class ManagedTests(unittest.TestCase):
     def execute(self, plan):
         return execute_dag(self.path, plan, kb_version_id=self.identity["kb_version_id"], documents=self.catalog)
 
-    def test_fixture_all_21_metrics(self):
+    def test_fixture_all_registered_metrics(self):
         with closing(connect_fact_store(self.path)) as db:
             rows = db.execute("SELECT company,period_end,metric_code,normalized_value_yuan FROM fact_observations "
                               "WHERE statement_scope='consolidated' AND verification_status='verified'")
@@ -294,7 +294,7 @@ class ManagedTests(unittest.TestCase):
         tied = run_fact_query(self.identity, "2023年库内车企净利率最高的是哪家？", "auto")
         self.assertEqual([r["rank"] for r in tied["ranking"]], [1, 1, 1])
 
-    def test_ten_ops_including_non_topological_multi_step(self):
+    def test_all_ops_including_non_topological_multi_step(self):
         plan = graph(DAGNode("m", "MULTIPLY", ("a", "r")), lookup("a"), lookup("b", "rd_expense"),
                      DAGNode("r", "DIVIDE", ("b", "a")), outputs=("m",))
         result = self.execute(plan)
@@ -304,6 +304,18 @@ class ManagedTests(unittest.TestCase):
             executed.update(n["op"] for n in run_fact_query(self.identity, CASES[key]["question"], "auto")["dag_nodes"])
         cagr = run_fact_query(self.identity, "比亚迪2023至2025年营业收入CAGR是多少？", "auto")
         self.assertEqual(cagr["calculations"][0]["computed_value"], "22.47")
+        from financial_report_rag.facts.derived_formulas import build_derived_plan
+        plan = build_derived_plan(self.path, documents=self.catalog, kb_version_id=self.identity["kb_version_id"],
+                                  company=BYD, year=2024, formulas=("wc_cash_impact", "dso", "dio", "dpo"))
+        derived = self.execute(plan)
+        self.assertFalse(derived["coverage_gaps"])
+        outputs = [n for n in derived["dag_nodes"] if n["is_output"]]
+        self.assertEqual({n["label"]: Decimal(n["computed_value"]) for n in outputs},
+                         {"DSO": Decimal("36.50"), "DIO": Decimal("20.28"), "DPO": Decimal("40.56"),
+                          "营运资本现金影响（主表估算）": 0})
+        wc = next(n for n in outputs if "估算" in n["label"])
+        self.assertEqual(len(wc["source_observation_ids"]), 14)
+        executed.update(n["op"] for n in derived["dag_nodes"])
         self.assertEqual(executed | {cagr["dag_nodes"][-1]["op"]}, DAG_OPERATORS)
 
     def test_governance_and_cell_validation(self):

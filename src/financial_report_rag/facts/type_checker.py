@@ -60,6 +60,15 @@ def _infer(node, args, cutoff):
     op, p = node.op, node.params
     if op == "FACT_LOOKUP":
         return _lookup(p, cutoff)
+    if op == "DIVIDE":
+        _require(type(p.get("positive_denominator_only", False)) is bool, "invalid_denominator_policy")
+    if op == "DAYS_FROM_TURNOVER":
+        t, = args
+        days = p.get("days", 365)
+        _require(type(days) is int and days > 0, "invalid_days")
+        _require(t.dimension == "ratio" and t.temporal_kind == "hybrid_ratio"
+                 and t.company_id and t.basis_spec != "avg_equity_arithmetic", "invalid_turnover")
+        return replace(t, dimension="days", temporal_kind="derived")
     a, b = args[:2]
     dims = {t.dimension for t in args}
     companies = {t.company_id for t in args}
@@ -78,9 +87,17 @@ def _infer(node, args, cutoff):
         _require(len(years) == 1 or (op == "SUBTRACT" and same_metric and len(companies) == 1),
                  "period_mismatch")
         return base
+    if op == "STOCK_CHANGE":
+        _require(a.temporal_kind == b.temporal_kind == "stock" and a.company_id, "non_stock_change")
+        _require(same_metric and a.metric_code, "metric_mismatch")
+        _require(a.basis_spec == b.basis_spec, "basis_mismatch")
+        _require(not a.period_start and not b.period_start
+                 and int(a.period_end[:4]) == int(b.period_end[:4]) + 1, "period_mismatch")
+        return replace(a, temporal_kind="flow", period_start=a.period_end[:4] + "-01-01")
     if op == "AVG_BALANCE":
         _require(a.temporal_kind == b.temporal_kind == "stock", "non_stock_avg_balance")
-        _require(same_metric and a.metric_code, "metric_mismatch")
+        _require(same_metric and (a.metric_code or a.basis_spec and a.basis_spec == b.basis_spec),
+                 "metric_mismatch")
         _require(not a.period_start and not b.period_start, "period_mismatch")
         _require(int(a.period_end[:4]) + 1 == int(b.period_end[:4]), "period_mismatch")
         default = "avg_equity_arithmetic" if a.metric_code == "equity_attributable" else "avg_balance_arithmetic"
@@ -129,7 +146,7 @@ def validate_dag_plan(plan: FinancialDAGPlan) -> ValidationReport:
             _require(current not in nodes, "duplicate_node_id")
             _require(node.op in DAG_OPERATORS, "unknown_operator")
             n = len(node.inputs)
-            _require(n >= 2 if node.op == "ADD" else n == (0 if node.op == "FACT_LOOKUP" else 2),
+            _require(n >= 2 if node.op == "ADD" else n == {"FACT_LOOKUP": 0, "DAYS_FROM_TURNOVER": 1}.get(node.op, 2),
                      "wrong_arity")
             nodes[current] = node
         for current, node in nodes.items():
@@ -144,11 +161,24 @@ def validate_dag_plan(plan: FinancialDAGPlan) -> ValidationReport:
         for current in order:
             node = nodes[current]
             t = types[current] = _infer(node, [types[i] for i in node.inputs], plan.as_of_date)
+            if node.op == "DAYS_FROM_TURNOVER":
+                from .derived_formulas import TURNOVER
+                rate = nodes[node.inputs[0]]
+                _require(rate.op == "DIVIDE", "invalid_turnover")
+                numerator, denominator = rate.inputs
+                average = nodes[denominator]
+                _require(average.op == "AVG_BALANCE", "invalid_turnover")
+                balance = nodes[average.inputs[0]]
+                items = balance.inputs if balance.op == "ADD" else (balance.node_id,)
+                codes = [types[i].metric_code for i in items]
+                _require(len(set(codes)) == len(codes) and any(
+                    types[numerator].metric_code == flow and bucket[0] in codes and set(codes) <= set(bucket)
+                    for flow, bucket in TURNOVER.values()), "invalid_turnover")
             children = tuple(shapes[i] for i in node.inputs)
-            if node.op in ("YOY", "CAGR"):
+            if node.op in ("YOY", "CAGR", "STOCK_CHANGE", "AVG_BALANCE"):
                 _require(children[0] == children[1], "metric_mismatch")
             signature = (node.op, t.metric_code, t.basis_spec, node.params.get("exact_label"),
-                         node.params.get("absolute"), node.params.get("n"), children)
+                         node.params.get("absolute"), node.params.get("n"), node.params.get("days"), children)
             shapes[current] = signatures.setdefault(signature, len(signatures))
         for current, t in types.items():
             _require(t.dimension != "money" or t.currency == "CNY", "currency_unsupported")

@@ -34,7 +34,7 @@ _YEAR = re.compile(r"(20\d\d)(?:年度|年末|年初|年)")
 _MONTH_SPAN = re.compile(r"(20\d\d)年(\d{1,2})[-—–至](\d{1,2})月")
 _QUARTER = re.compile(r"(20\d\d)年第?([一二三四1-4])季度")
 _CURRENT = re.compile(r"(?:本期|本年|当期|当年)(?:发生额|金额|数|余额)?")
-_PRIOR = re.compile(r"(?:上年同期|上期|上年)(?:发生额|金额|数|余额)?")
+_PRIOR = re.compile(r"(?:上年年末|上年同期|上期|上年)(?:发生额|金额|数|余额)?")
 _POINT = {"期末", "期末余额", "本期末", "年末", "年末余额", "期末数", "本年末",
           "期初", "期初余额", "本期初", "年初", "年初余额", "期初数", "本年初"}
 _RESTATEMENT = re.compile(r"\(?((?:经|已)?重述(?:后)?|调整前|调整后|更正后)\)?")
@@ -82,9 +82,9 @@ def canonical_metric_label(label: str) -> str | None:
     if normalized.startswith("减营业成本"):
         normalized = normalized.removeprefix("减")
     for name in METRIC_LABELS:
-        if normalized == name or re.fullmatch(rf"{name}(?:\d{{1,3}}|[一二三四五六七八九十]{{1,3}})[、.]?", normalized):
+        if normalized == name or re.fullmatch(rf"{re.escape(name)}(?:\d{{1,3}}|[一二三四五六七八九十]{{1,3}})[、.]?", normalized):
             return name
-        if re.fullmatch(rf"[一二三四五六七八九十]{{1,3}}{name}[、.]?", normalized):
+        if re.fullmatch(rf"[一二三四五六七八九十]{{1,3}}{re.escape(name)}[、.]?", normalized):
             return name
     return None
 
@@ -177,6 +177,10 @@ def _number(cell: str) -> Decimal | None:
 def _aligned_markdown_cells(row, columns):
     """Handle an extra empty PDF grid cell only when no amount could be skipped."""
     cells = [row[col.index] if col.index < len(row) else "" for col in columns]
+    for i, col in enumerate(columns):
+        if (col.index + 1 < len(row) and _compact(row[col.index + 1]) == ")"
+                and re.fullmatch(r"\(\d{1,3}(?:\s+\d{3})+\s*[,\s]+", cells[i])):
+            cells[i] = re.sub(r"[,\s]", "", cells[i]) + ")"
     if (len(columns) == 2 and all(_CN_DATE.fullmatch(_compact(col.header)) for col in columns)
             and columns[1].index == columns[0].index + 1 and _number(cells[0]) is not None
             and not cells[1] and len(row) == columns[1].index + 2):
@@ -193,7 +197,7 @@ def _amount_text(value):
 
 def _observed_amounts(page_text, label, raw_cells):
     """Match one issuer metric row in physical PDF text, including localized tokens."""
-    label = re.escape(label).replace(r"\ ", r"\s*")
+    label = r"\s*".join(map(re.escape, label))
     candidates = tuple(_number(cell) for cell in raw_cells if _number(cell) is not None)
     for match in re.finditer(label, page_text):
         end = match.end()
@@ -234,17 +238,16 @@ def _pdf_page(pages, document, page_cache, label, raw_cells):
 def _continuation(table: _Table, text: str):
     compact = _compact(text)
     terms = {
-        "资产负债表": r"流动负债|流动资产|所有者权益|202\d年12月31日",
+        "资产负债表": r"流动负债|流动资产|所有者权益|股东权益合计|202\d年12月31日",
         "利润表": r"净利润|综合收益|每股收益",
         "现金流量表": r"现金流量|活动现金",
     }
     return bool(re.search(terms[table.family], compact))
 
 
-def _rows(chunk, document, page_cache, table, first, last, global_unit):
+def _rows(chunk, document, page_cache, table, first, last, global_unit, header):
     lines = chunk["text"].splitlines()
     pages = parse_pages(chunk.get("pages", ()))
-    header = []
     previous = None
     row_found = False
     for line in lines:
@@ -254,11 +257,11 @@ def _rows(chunk, document, page_cache, table, first, last, global_unit):
         declared = [_Column(index, cell, *period) for index, cell in enumerate(row)
                     if (period := _column_period(cell, first, last, table.family == "资产负债表"))]
         if declared:
-            header = declared
+            header[:] = declared
             previous = None
             continue
         if header and not row_found and any(_STANDALONE_RESTATEMENT.fullmatch(_compact(cell)) for cell in row):
-            header = [replace(col, header=f"{col.header} {row[col.index]}")
+            header[:] = [replace(col, header=f"{col.header} {row[col.index]}")
                       if col.index < len(row) and _STANDALONE_RESTATEMENT.fullmatch(_compact(row[col.index])) else col
                       for col in header]
             continue
@@ -316,6 +319,7 @@ def extract_observations(*, kb_version_id, chunks, catalog, relocated_documents=
         last_table, last_page = None, None
         page_cache = {}
         with document_context as pdf:
+            balances = defaultdict(dict)
             seen = set()
             for chunk in items:
                 lines = chunk["text"].splitlines()
@@ -324,6 +328,7 @@ def extract_observations(*, kb_version_id, chunks, catalog, relocated_documents=
                     continue
                 table = _statement(lines)
                 if table:
+                    header = []
                     last_table, last_page = table, pages[0]
                 elif any(_NOTES.match(_compact(line)) for line in lines[3:9]):
                     last_table = None
@@ -333,7 +338,7 @@ def extract_observations(*, kb_version_id, chunks, catalog, relocated_documents=
                 if not table or not any(line.startswith("|") for line in lines):
                     continue
                 for label, metric_label, quote, columns, raw_cells, unit, matched_page, fallback_page in _rows(
-                        chunk, pdf, page_cache, table, first, last, global_unit):
+                        chunk, pdf, page_cache, table, first, last, global_unit, header):
                     unit_name, currency, scale = unit or (None, None, None)
                     for column, raw_cell in zip(columns, raw_cells, strict=True):
                         number = _number(raw_cell)
@@ -351,7 +356,7 @@ def extract_observations(*, kb_version_id, chunks, catalog, relocated_documents=
                         if identity in seen:
                             continue
                         seen.add(identity)
-                        yield {
+                        observation = {
                             "observation_id": sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest(),
                             "kb_version_id": kb_version_id,
                             "doc_id": doc_id,
@@ -380,3 +385,31 @@ def extract_observations(*, kb_version_id, chunks, catalog, relocated_documents=
                             "raw_row_quote": quote,
                             "verification_status": status,
                         }
+                        yield observation
+                        if table.family == "资产负债表":
+                            balances[table.scope, column.end][observation["metric_code"]] = observation
+            for group in balances.values():
+                yield from _unlisted(group, pdf)
+
+
+def _unlisted(group, pdf):
+    """Use the verified span of the physical statement, never absence from retrieved chunks."""
+    optional = {"notes_receivable", "receivables_financing", "notes_payable", "contract_liabilities"}
+    required = _FAMILY["资产负债表"] - optional
+    if not pdf or not all(group.get(code, {}).get("verification_status") == "verified" for code in required):
+        return
+    anchor = group["accounts_receivable"]
+    start, end = anchor["physical_page"], group["total_equity"]["physical_page"]
+    if not 0 <= end - start <= 4:
+        return
+    pages = [_compact(pdf[i - 1].get_text()) for i in range(start, end + 1)]
+    if not all(pages) or "流动资产" not in pages[0]:
+        return
+    text = "".join(pages)
+    for label, code in METRIC_LABELS.items():
+        if code in optional and code not in group and label not in text:
+            key = f"{anchor['observation_id']}:{code}:not_listed"
+            yield {**anchor, "observation_id": sha256(key.encode()).hexdigest(),
+                   "metric_code": code, "metric_label_raw": label, "row_label": "",
+                   "raw_row_quote": "", "raw_value": None, "normalized_value_yuan": None,
+                   "verification_status": "not_listed_on_statement"}

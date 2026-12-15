@@ -85,6 +85,12 @@ _SPECS: tuple[MetricSpec, ...] = (
             "归属于上市公司股东的净利润",
         ),
     ),
+    *(MetricSpec(code, label, "资产负债表", "stock", extractor_labels=(label,))
+      for code, label in (
+          ("accounts_receivable", "应收账款"), ("inventory", "存货"), ("accounts_payable", "应付账款"),
+          ("notes_receivable", "应收票据"), ("receivables_financing", "应收款项融资"),
+          ("notes_payable", "应付票据"), ("contract_liabilities", "合同负债"),
+      )),
     MetricSpec(
         code="total_assets",
         canonical_label="资产总计",
@@ -138,7 +144,7 @@ _SPECS: tuple[MetricSpec, ...] = (
         canonical_label="所有者权益合计",
         statement_family="资产负债表",
         temporal_kind="stock",
-        extractor_labels=("所有者权益合计", "股东权益合计"),
+        extractor_labels=("所有者权益合计", "所有者权益(或股东权益)合计", "股东权益合计"),
         query_aliases=("所有者权益", "股东权益", "股东权益合计"),
     ),
     MetricSpec(
@@ -146,7 +152,7 @@ _SPECS: tuple[MetricSpec, ...] = (
         canonical_label="归属于母公司所有者权益合计",
         statement_family="资产负债表",
         temporal_kind="stock",
-        extractor_labels=("归属于母公司所有者权益合计", "归属于母公司股东权益合计"),
+        extractor_labels=("归属于母公司所有者权益合计", "归属于母公司所有者权益(或股东权益)合计", "归属于母公司股东权益合计"),
         query_aliases=("归母所有者权益", "归母股东权益", "归属于母公司股东权益合计"),
         explanation_aliases=("归属于上市公司股东的净资产", "归母净资产"),
     ),
@@ -155,7 +161,7 @@ _SPECS: tuple[MetricSpec, ...] = (
         canonical_label="经营活动产生的现金流量净额",
         statement_family="现金流量表",
         temporal_kind="flow",
-        extractor_labels=("经营活动产生的现金流量净额", "经营活动现金流量净额"),
+        extractor_labels=("经营活动(使用)/产生的现金流量净额", "经营活动产生的现金流量净额", "经营活动现金流量净额"),
         query_aliases=(
             "经营活动现金流量净额",
             "经营活动现金流净额",
@@ -171,7 +177,7 @@ _SPECS: tuple[MetricSpec, ...] = (
         canonical_label="投资活动产生的现金流量净额",
         statement_family="现金流量表",
         temporal_kind="flow",
-        extractor_labels=("投资活动产生的现金流量净额", "投资活动现金流量净额"),
+        extractor_labels=("投资活动使用的现金流量净额", "投资活动产生的现金流量净额", "投资活动现金流量净额"),
         query_aliases=(
             "投资活动现金流量净额",
             "投资活动现金流净额",
@@ -187,7 +193,8 @@ _SPECS: tuple[MetricSpec, ...] = (
         canonical_label="筹资活动产生的现金流量净额",
         statement_family="现金流量表",
         temporal_kind="flow",
-        extractor_labels=("筹资活动产生的现金流量净额", "筹资活动现金流量净额"),
+        extractor_labels=("筹资活动(使用)/产生的现金流量净额", "筹资活动产生/(使用)的现金流量净额",
+                          "筹资活动产生的现金流量净额", "筹资活动现金流量净额"),
         query_aliases=(
             "筹资活动现金流量净额",
             "筹资活动现金流净额",

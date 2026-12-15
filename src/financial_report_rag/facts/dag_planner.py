@@ -1,16 +1,17 @@
 """Bounded annual rules. Unsupported compositions must not become simpler queries."""
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import re
 import unicodedata
 from typing import Literal
 
 from ..data.company_identity import CompanyDirectory, normalize_name
 from . import query_plan as q
-from .dag_ir import DAGNode, ExplanationSpec, FinancialDAGPlan, RankSpec
+from .derived_formulas import FormulaBuilder as _Builder, add_formula as _expression, EXPENSES as _EXPENSES
+from .dag_ir import ExplanationSpec, FinancialDAGPlan, RankSpec
 from .fact_executor import calculation_inputs
-from .metric_registry import KNOWN_RATIOS, METRIC_LABELS
+from .metric_registry import KNOWN_RATIOS
 from .type_checker import ValidationReport, validate_dag_plan
 
 
@@ -32,31 +33,6 @@ def _reject(code):
 
 
 _DEFER = PlanningOutcome("deferred")
-
-
-class _Builder:
-    def __init__(self):
-        self.nodes = []
-        self.lookups = {}
-        self.outputs = []
-
-    def add(self, op, *inputs, **params):
-        key = f"n{len(self.nodes) + 1}"
-        self.nodes.append(DAGNode(key, op, inputs, params))
-        return key
-
-    def fact(self, company, year, metric, scope="consolidated", exact=None):
-        key = company, year, metric, scope, exact
-        if key not in self.lookups:
-            self.lookups[key] = self.add("FACT_LOOKUP", company=company, metric_code=metric, period=year,
-                                         statement_scope=scope, exact_label=exact, label=exact or METRIC_LABELS[metric])
-        return self.lookups[key]
-
-    def finish(self, intent, cutoff, rank=None, explanation=None, market=False, single=None):
-        outputs = set(self.outputs)
-        nodes = tuple(replace(n, is_output=n.node_id in outputs) for n in self.nodes)
-        return FinancialDAGPlan("rule_single_adapter" if single else "rule_dag", intent, nodes,
-                                tuple(self.outputs), cutoff, rank, explanation, market, single)
 
 
 def plan_to_dag(plan: q.FinancialQueryPlan, *, covered=None) -> FinancialDAGPlan:
@@ -90,35 +66,10 @@ def plan_to_dag(plan: q.FinancialQueryPlan, *, covered=None) -> FinancialDAGPlan
     return b.finish(plan.intent, plan.as_of_date, rank, explanation, plan.market_scope_requested, plan)
 
 
-_EXPENSES = ("selling_expense", "admin_expense", "rd_expense", "finance_expense")
 _ROE = re.compile(r"roe|净资产收益率", re.I)
 _SUM = re.compile(r"相加|合计|求和|加总")
 _EXTRA = re.compile(r"利润表|资产负债表|现金流量表|毛利率|净现比|哪一?年|这?四项|期间费用率?|"
                     r"算术平均值?|期初|年初|归母净资产|计算|个百分点|百分点|pp|了|全年|把|元|相加|合计|求和|加总", re.I)
-
-
-def _expression(b, company, year, scope, name, metrics, exact):
-    def fact(metric, period=year):
-        return b.fact(company, period, metric, scope, exact.get(metric, METRIC_LABELS[metric] if metric in q._EXACT_LABELS else None))
-
-    if name == "合计":
-        return b.add("ADD", *(fact(m) for m in metrics), label=name)
-    if name == "毛利率":
-        numerator = b.add("SUBTRACT", fact("revenue"), fact("operating_cost"), label="毛利")
-        denominator = fact("revenue")
-    elif name == "净现比":
-        return b.add("DIVIDE", fact("operating_cash_flow"), fact("net_profit"), label=name)
-    elif name == "期间费用率":
-        numerator = b.add("ADD", *(fact(m) for m in _EXPENSES), label="期间费用合计")
-        denominator = fact("revenue")
-    elif name == "ROE":
-        basis = "avg_equity_arithmetic"
-        average = b.add("AVG_BALANCE", fact("equity_attributable", year - 1), fact("equity_attributable"),
-                        label="期初期末归母净资产算术平均值", basis_spec=basis)
-        return b.add("RATIO", fact("net_profit_attributable"), average, label=name, basis_spec=basis)
-    else:
-        numerator, denominator = map(fact, KNOWN_RATIOS[name])
-    return b.add("RATIO", numerator, denominator, label=name)
 
 
 def _patterns(head, codes, named, summing):

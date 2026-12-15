@@ -11,13 +11,13 @@ if TYPE_CHECKING:
 PlannerMode = Literal["rules", "legacy_single"]
 Selection = Literal["highest", "lowest"]
 DAG_OPERATORS = frozenset(("FACT_LOOKUP", "ADD", "SUBTRACT", "MULTIPLY", "DIVIDE", "RATIO",
-                           "YOY", "CAGR", "AVG_BALANCE", "PERCENTAGE_POINT"))
+                           "STOCK_CHANGE", "DAYS_FROM_TURNOVER", "YOY", "CAGR", "AVG_BALANCE", "PERCENTAGE_POINT"))
 
 
 @dataclass(frozen=True)
 class FinancialType:
     metric_code: str | None
-    dimension: Literal["money", "ratio", "percent", "percentage_point", "count", "scalar"]
+    dimension: Literal["money", "ratio", "percent", "percentage_point", "count", "scalar", "days"]
     temporal_kind: Literal["flow", "stock", "hybrid_ratio", "derived"]
     period_start: str | None
     period_end: str | None

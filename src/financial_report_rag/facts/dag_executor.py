@@ -19,6 +19,7 @@ _MESSAGES = {
     "outside_universe_company": "所问公司未全部登记在本快照内，无法签发完整比较。",
     "cutoff_conflict": "问句中的披露截止日与固定时点冲突或格式无效。",
     "missing_required_period_for_avg_balance": "平均余额必须同时核实期初和期末，不能只用期末值。",
+    "non_positive_denominator": "分母必须为正数。",
     "division_by_zero": "分母为零，无法计算。",
     "non_positive_base": "增长率基数必须大于零。",
     "calculation_rejected": "单步计算未通过核验。",
@@ -27,7 +28,7 @@ _MESSAGES = {
     "label_conflict": "跨期或跨公司原始科目口径不一致。",
     "no_explanation_target": "缺少可比证据或存在并列，无法确定唯一解释对象。",
 }
-_UNITS = {"money": "人民币元", "percent": "%", "ratio": "", "percentage_point": "个百分点"}
+_UNITS = {"days": "天", "money": "人民币元", "percent": "%", "ratio": "", "percentage_point": "个百分点"}
 
 
 def refusal(plan, report, kb_version_id, cutoff):
@@ -40,7 +41,11 @@ def refusal(plan, report, kb_version_id, cutoff):
                 coverage_gaps=[facts._gap(code, _MESSAGES.get(code, f"财务计划校验失败（{code}）。"))])
 
 
-def _check_values(op, a, b, *_):
+def _check_values(node, a, b=None, *_):
+    op = node.op
+    if (op == "DAYS_FROM_TURNOVER" and a <= 0
+            or op == "DIVIDE" and node.params.get("positive_denominator_only") and b <= 0):
+        raise ValueError("non_positive_denominator")
     if op in ("RATIO", "DIVIDE") and not b:
         raise ValueError("division_by_zero")
     if op == "YOY" and b <= 0 or op == "CAGR" and a <= 0:
@@ -51,6 +56,10 @@ def _check_values(op, a, b, *_):
 
 def _arithmetic(node, args, types):
     """Inputs are unrounded. A ratio is a fraction, a percent already contains the factor 100."""
+    if node.op == "DAYS_FROM_TURNOVER":
+        return Decimal(node.params.get("days", 365)) / args[0]
+    if node.op == "STOCK_CHANGE":
+        return args[0] - args[1]
     op, (a, b, *_) = node.op, args
     if op == "ADD":
         return sum(args)
@@ -76,6 +85,10 @@ def _arithmetic(node, args, types):
 
 
 def _formula(node, inputs):
+    if node.op == "DAYS_FROM_TURNOVER":
+        return f"{node.params.get('days', 365)} ÷ {inputs[0]}"
+    if node.op == "STOCK_CHANGE":
+        return f"{inputs[0]} − {inputs[1]}"
     a, b = inputs[:2]
     op = node.op
     if op == "ADD":
@@ -211,7 +224,7 @@ class _Run:
             else:
                 try:
                     args = [self.values[i] for i in node.inputs]
-                    _check_values(op, *args)
+                    _check_values(node, *args)
                     if not self.plan.single_plan:
                         value = _arithmetic(node, args, [self.report.types[i] for i in node.inputs])
                 except ValueError as exc:
@@ -228,7 +241,7 @@ class _Run:
         text = None
         if value is not None:
             self.values[key] = value
-            digits = 2 if t.dimension in {"percent", "percentage_point"} else None
+            digits = 2 if t.dimension in {"percent", "percentage_point", "days"} else None
             text = _decimal_text(value, digits)
             if t.dimension == "ratio":
                 text = _decimal_text(value.quantize(Decimal("1e-10")))

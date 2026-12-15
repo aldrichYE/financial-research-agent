@@ -33,7 +33,7 @@ class RegistryTests(unittest.TestCase):
     def test_registry_coverage_and_exports(self):
         codes = registry.METRIC_CODES
         flow, stock = registry.FLOW_METRIC_CODES, registry.STOCK_METRIC_CODES
-        self.assertEqual((len(codes), len(flow), len(stock)), (21, 13, 8))
+        self.assertEqual((len(codes), len(flow), len(stock)), (28, 13, 15))
         self.assertEqual(flow | stock, codes)
         self.assertTrue(flow.isdisjoint(stock))
         self.assertEqual(stock, registry.STATEMENT_FAMILY_METRICS["资产负债表"])
