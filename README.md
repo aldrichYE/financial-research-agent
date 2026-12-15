@@ -37,7 +37,7 @@ export FINANCIAL_RAG_INDEX_DIR="$PWD/data/processed/bm25_my_reports/index"
 
 启动前可用 `python -B scripts/ci/check_runtime.py --index-dir "$FINANCIAL_RAG_INDEX_DIR"` 核对 Python、依赖及索引身份。受管 KB 可追加 `--kb-version` 验证历史快照。预检仅报告凭据是否配置。
 
-**3. 打开页面或运行 CLI。** 页面默认只检索，可点击事实、计算、对比、原因解释和越期示例。查看证据后取消“只检索证据”即可调用 DeepSeek。
+**3. 打开页面或运行 CLI。** 本机加载含年报与财务事实的受管快照时，先显示「深度分析」的仅计算预览。普通索引默认进入「财报问答」。问答默认只检索，在侧栏「问答生成设置」中取消“只检索证据”即可启用生成。
 
 ```bash
 streamlit run demo/app.py
@@ -333,7 +333,9 @@ python scripts/analysis/run_analysis.py --index-dir "$NEW_KB" \
   --execution-mode calc_plus_evidence --retrieval-mode bm25
 ```
 
-Streamlit「深度分析」、FastAPI 和只读 MCP 工具 `run_financial_analysis` 默认使用 `calc_plus_evidence`，离线检索附注和管理层讨论。离线模式的 `auto` 也固定走 BM25。显式选择 `full_generation` 才会进行可能付费的模型归因，每个维度至多一次。母公司口径不使用集团材料推断原因。MCP 离线模式拒绝生成。
+Streamlit「深度分析」可用「选择条件」指定公司、年度和合并或母公司口径，或切换到「输入问题」使用自然语言。侧栏「截止时点」对两种输入都生效。修改条件会清空旧报告和下载入口，重新运行后只显示本次结果。指标概览按最新可用年度展示，趋势图最多展示最近五个可用年度。年度对比表保留全部选中且可用的年份，明细保留原始精度。进入页面时的本地预览只计算，不调用模型或检索，导出的也是当前预览。详见[页面说明](docs/demo.md)。
+
+点击「运行深度分析」时，Streamlit「深度分析」、FastAPI 和只读 MCP 工具 `run_financial_analysis` 默认使用 `calc_plus_evidence`，离线检索附注和管理层讨论。离线模式的 `auto` 也固定走 BM25。显式选择 `full_generation` 才会进行可能付费的模型归因，每个维度至多一次。母公司口径不使用集团材料推断原因。MCP 离线模式拒绝生成。
 
 - `POST /v1/analysis/run` 与 MCP 共用结构化参数，例如 `{"companies":["比亚迪"],"periods":[2024,2025]}`。
 - `POST /v1/analysis/query` 接收 `{"query":"分析比亚迪盈利和经营现金流质量"}`。两个端点沿用问答的 Bearer Token、限流和请求 ID。

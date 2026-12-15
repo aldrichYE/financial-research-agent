@@ -1,4 +1,4 @@
-"""Streamlit Demo：金融研报 RAG 问答系统。"""
+"""Streamlit 财报研究室。"""
 
 from __future__ import annotations
 
@@ -27,7 +27,12 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from financial_report_rag.analysis import AnalysisEngine, render_markdown  # noqa: E402
+DEMO_DIR = ROOT / "demo"
+if str(DEMO_DIR) not in sys.path:
+    sys.path.insert(0, str(DEMO_DIR))
+
+from research.workspace import coverage_html, render_analysis, sidebar_brand  # noqa: E402
+from research.report import annual_catalog  # noqa: E402
 from financial_report_rag.evaluation.feedback_loop import TRIAGE_CATEGORIES, FeedbackStore  # noqa: E402
 from financial_report_rag.facts.query_plan import METRIC_LABELS  # noqa: E402
 from financial_report_rag.facts.version_diff import diff_kb_snapshots, scan_snapshot_restatements  # noqa: E402
@@ -105,50 +110,6 @@ def build_client(api_key: str, base_url: str, model: str, timeout: float, max_to
             max_tokens=max_tokens,
             timeout=timeout, max_retries=0,
         )
-    )
-
-
-def apply_page_style() -> None:
-    """注入少量页面样式，让 Demo 更适合现场展示。"""
-    st.markdown(
-        """
-        <style>
-        .block-container {
-            padding-top: 2rem;
-            padding-bottom: 3rem;
-            max-width: 1280px;
-        }
-        div[data-testid="stExpander"] {
-            border-radius: 8px;
-        }
-        .status-card {
-            border: 1px solid rgba(128, 128, 128, 0.28);
-            border-radius: 8px;
-            padding: 0.75rem 0.9rem;
-            background: rgba(128, 128, 128, 0.08);
-            min-height: 4.2rem;
-        }
-        .status-card span {
-            display: block;
-            color: #9ca3af;
-            font-size: 0.82rem;
-            margin-bottom: 0.25rem;
-        }
-        .status-card strong {
-            display: block;
-            font-size: 1.05rem;
-            line-height: 1.3;
-            word-break: break-word;
-        }
-        .demo-subtitle {
-            color: #4b5563;
-            font-size: 0.98rem;
-            margin-top: -0.4rem;
-            margin-bottom: 1.2rem;
-        }
-        </style>
-        """,
-        unsafe_allow_html=True,
     )
 
 
@@ -257,7 +218,7 @@ def render_pdf_downloads(references: list[dict], key_prefix: str = "pdf") -> Non
 
 
 def render_status_cards(items: list[tuple[str, str | int]]) -> None:
-    """用暗色主题友好的小卡片展示运行状态。"""
+    """展示问答检索状态。"""
     columns = st.columns(len(items))
     for column, (label, value) in zip(columns, items):
         with column:
@@ -427,7 +388,8 @@ def render_result(result: dict) -> None:
     """渲染一次问答结果。"""
     render_proposal_receipt(result)
     if result.get("index_identity"):
-        render_index_identity(result["index_identity"])
+        with st.expander("本次问答的数据源"):
+            render_index_identity(result["index_identity"])
     if result.get("rollout_bucket") in {"stable", "canary", "pinned"}:
         st.caption(f"灰度分流 · {result['rollout_bucket']}")
     render_pipeline_trace(result.get("pipeline_trace"))
@@ -811,7 +773,7 @@ def _render_session_panel(api=None, api_key="", *, context_mode="stateless"):
     names = {item["session_id"]: (f"{item['title']} · {item['session_id'][:8]}"
                                   if title_counts[item["title"]] > 1 else item["title"])
              for item in sessions}
-    with st.expander("多轮会话", expanded=True):
+    with st.expander("多轮会话", expanded=context_mode != "stateless", icon=":material/forum:"):
         label = "当前会话"
         session_id = st.selectbox(label, [None, *names], key=f"session_selector_{suffix}",
                                   format_func=lambda key: names.get(key, "单次问答"),
@@ -1440,146 +1402,106 @@ def render_ops(ops, api=None, kb=None):
                 st.rerun()
 
 
-def render_analysis(api, index_dir, version, cutoff):
-    st.subheader("盈利能力与利润现金流质量")
-    query = st.text_input("分析问题", key="analysis_query", placeholder="输入公司、年度及盈利与回款质量问题")
-    mode = st.selectbox("分析方式", ["calc_plus_evidence", "calc_only", "full_generation"],
-                        format_func={"calc_only": "仅计算", "calc_plus_evidence": "计算与取证（离线）",
-                                     "full_generation": "计算、取证与模型归因（可能付费）"}.get)
-    if not st.button("运行深度分析", key="run_analysis", disabled=not query.strip() or (not api and not index_dir)):
-        return
-    options = dict(query=query, kb_version=version, as_of_date=cutoff, execution_mode=mode)
-    try:
-        if api:
-            data = api("POST", "/v1/analysis/query", **options)
-        else:
-            result = AnalysisEngine(index_dir).run_query(**options)
-            data = result.to_dict() if result else None
-    except (ValueError, OSError, httpx.HTTPError):
-        st.warning("请核对单家公司、分析问题、截止日及知识库版本。")
-        return
-    if not data:
-        st.warning("未命中单公司年度分析模板。")
-        return
-    st.caption(f"{data['status']} · {data['kb_version_id']} · 截止日 {data['as_of_date'] or '未指定'}")
-    if not data["audited_claims"]:
-        st.write(data["coverage_gaps"])
-    for kind, title in (("disclosed_fact", "披露事实"), ("computed_metric", "DAG 计算"),
-                        ("deterministic_signal", "诊断信号"), ("llm_inference", "模型归因与逐字引文"),
-                        ("unconfirmed", "未确认事项")):
-        with st.expander(title):
-            rows = [c for c in data["audited_claims"] if c["kind"] == kind]
-            if not rows:
-                st.caption("暂无记录")
-            for row in rows:
-                st.text("–".join(map(str, row["periods"])) + " " + row["statement"])
-                st.caption(" ".join(c["ref_id"] for c in row["citations"]))
-    for ref in data["references"]:
-        if "dimensions" in ref:
-            with st.expander(f"{ref['ref_id']} · {ref['period']} · {ref['section']} · {' / '.join(ref['dimensions'])}"):
-                st.caption(f"{ref['source']} · 物理页 {ref['pages']}")
-                st.text(ref["text"])
-    st.download_button("导出 JSON", json.dumps(data, ensure_ascii=False, indent=2),
-                       "analysis.json", "application/json", on_click="ignore")
-    st.download_button("导出 Markdown", render_markdown(data), "analysis.md", "text/markdown", on_click="ignore")
-
-
 def main() -> None:
     """启动 Streamlit 页面。"""
-    st.set_page_config(page_title="金融研报 RAG Demo", layout="wide")
-    apply_page_style()
-    st.title("金融研报 RAG Demo")
-    st.markdown(
-        '<div class="demo-subtitle">输入问题后，系统会展示路由策略、召回证据、最终回答、引用来源，并支持下载对应 PDF。</div>',
-        unsafe_allow_html=True,
-    )
+    st.set_page_config(page_title="财报研究室", layout="wide", initial_sidebar_state="auto")
+    st.html(DEMO_DIR / "research" / "style.css")
 
     identity, api, api_key, pinned_version, selected_path = None, None, "", None, None
     with st.sidebar:
-        st.header("运行配置")
-        transport = st.selectbox("问答连接", ["本机直调", "FastAPI 服务"], key="qa_transport")
-        kb = None
-        api_requested = transport == "FastAPI 服务"
-        if api_requested:
-            configured_url = os.getenv("FINANCIAL_RAG_API_URL", "http://127.0.0.1:8000")
-            service_url = st.text_input("API 服务地址", value=configured_url, key="qa_api_url").strip()
-            api_key = sha256(service_url.encode()).hexdigest()[:12]
-            token = st.text_input("API Token（可选）", type="password", key=f"qa_token_{api_key}",
-                                  value=os.getenv("FINANCIAL_RAG_API_TOKEN", "") if service_url == configured_url else "")
-            try:
-                api = _api_client(service_url, token, timeout=180)
-                ready = api("GET", "/readyz")
-                identity = {"index_mode": "hybrid" if ready["vector_backend"] in {"faiss", "qdrant"} else "bm25",
-                            "kb_version_id": ready["kb_version_id"], "vector_backend": ready["vector_backend"]}
-                if ready["kb_version_id"]:
-                    versions = api("GET", "/v1/kb/versions")
-                    pinned_version = st.selectbox("知识库版本", [None, *[row["kb_version_id"] for row in versions]],
-                                                  format_func=lambda version: version or "当前生效版本",
-                                                  key="api_kb_version")
-                    st.caption(f"知识库版本：{pinned_version or ready['kb_version_id']} · {ready['vector_backend']}")
-            except (ValueError, httpx.HTTPError):
-                api, identity = None, None
-                st.error("API 服务不可用，请核对地址、服务状态和 Token。")
-        else:
-            selected_directory = st.text_input("索引目录", value=str(default_index_dir(ROOT)), key="index_directory",
-                                               help="可选择既有索引目录或受管知识库根目录。")
-            selected_path = (ROOT / Path(selected_directory).expanduser()).resolve()
-            kb = KnowledgeBase(selected_path)
-            try:
-                if (selected_path / "current.json").is_file():
-                    versions = kb.versions()
-                    pinned_version = st.selectbox("知识库版本", [None, *[row["kb_version_id"] for row in versions]],
-                                                  format_func=lambda value: value or "当前生效版本", key="kb_version")
-                identity = read_index_identity(selected_path, kb_version=pinned_version)
-                if identity.get("kb_root"):
-                    kb = KnowledgeBase(identity["kb_root"])
-                render_index_identity(identity)
-                if identity["fact_chunk_count"]:
-                    st.caption("完整证据上下文预算：4096 tokens（包含引用头；超预算整块跳过）。")
-            except (OSError, ValueError, TypeError) as exc:
-                st.error(f"所选索引不可用：{exc}")
+        sidebar_brand()
+        coverage = st.empty()
+        as_of_date = st.text_input("截止时点（可选，YYYY-MM-DD）", key="as_of_date", placeholder="不限披露日期",
+                                   help="仅使用截至该日已披露并可核验的财报。").strip() or None
+        st.html('<div class="desk-label">工作区设置</div>')
+        problem = st.empty()
+        with st.expander("数据源与版本", icon=":material/database:"):
+            transport = st.selectbox("问答连接", ["本机直调", "FastAPI 服务"], key="qa_transport")
+            kb = None
+            api_requested = transport == "FastAPI 服务"
+            if api_requested:
+                configured_url = os.getenv("FINANCIAL_RAG_API_URL", "http://127.0.0.1:8000")
+                service_url = st.text_input("API 服务地址", value=configured_url, key="qa_api_url").strip()
+                api_key = sha256(service_url.encode()).hexdigest()[:12]
+                token = st.text_input("API Token（可选）", type="password", key=f"qa_token_{api_key}",
+                                      value=os.getenv("FINANCIAL_RAG_API_TOKEN", "") if service_url == configured_url else "")
+                try:
+                    api = _api_client(service_url, token, timeout=180)
+                    ready = api("GET", "/readyz")
+                    identity = {"index_mode": "hybrid" if ready["vector_backend"] in {"faiss", "qdrant"} else "bm25",
+                                "kb_version_id": ready["kb_version_id"], "vector_backend": ready["vector_backend"]}
+                    if ready["kb_version_id"]:
+                        versions = api("GET", "/v1/kb/versions")
+                        pinned_version = st.selectbox("知识库版本", [None, *[row["kb_version_id"] for row in versions]],
+                                                      format_func=lambda version: version or "当前生效版本",
+                                                      key="api_kb_version")
+                        st.caption(f"知识库版本：{pinned_version or ready['kb_version_id']} · {ready['vector_backend']}")
+                except (ValueError, httpx.HTTPError):
+                    api, identity = None, None
+                    problem.error("API 服务不可用，请核对地址、服务状态和 Token。")
+            else:
+                selected_directory = st.text_input("索引目录", value=str(default_index_dir(ROOT)), key="index_directory",
+                                                   help="可选择既有索引目录或受管知识库根目录。")
+                selected_path = (ROOT / Path(selected_directory).expanduser()).resolve()
+                kb = KnowledgeBase(selected_path)
+                try:
+                    if (selected_path / "current.json").is_file():
+                        versions = kb.versions()
+                        pinned_version = st.selectbox("知识库版本", [None, *[row["kb_version_id"] for row in versions]],
+                                                      format_func=lambda value: value or "当前生效版本", key="kb_version")
+                    identity = read_index_identity(selected_path, kb_version=pinned_version)
+                    if identity.get("kb_root"):
+                        kb = KnowledgeBase(identity["kb_root"])
+                    render_index_identity(identity)
+                    if identity["fact_chunk_count"]:
+                        st.caption("完整证据上下文预算：4096 tokens（包含引用头；超预算整块跳过）。")
+                except (OSError, ValueError, TypeError) as exc:
+                    problem.error(f"所选索引不可用：{exc}")
+        catalog = annual_catalog(identity)
+        coverage.html(coverage_html(catalog, identity, api_requested))
+        source_key = (api_key, sha256(token.encode()).hexdigest()) if api_requested else str(selected_path)
         suffix = api_key if api_requested else "local"
         pending = f"pending_session_{suffix}"
         if pending in st.session_state:
             st.session_state[f"session_selector_{suffix}"] = st.session_state.pop(pending)
         _set_implicit_mode(suffix)
-        context_mode = st.selectbox("上下文模式", CONTEXT_MODES, key=f"context_mode_{suffix}",
-                                    on_change=_mark_context_mode_explicit, args=(suffix,))
-        profile_id = None
-        if context_mode == "profile_memory":
-            entered_profile = st.text_input("Profile ID", key=f"memory_profile_{suffix}").strip()
-            if entered_profile:
-                try:
-                    profile_id = validate_profile_id(entered_profile)
-                except ValueError as exc:
-                    st.error(str(exc))
-        modes = ["auto", "hybrid", "dense", "bm25"]
-        default_mode = "auto" if identity and identity.get("index_mode") == "hybrid" else "bm25"
-        retrieval_mode = st.selectbox("检索模式", modes, index=modes.index(default_mode), key="retrieval_mode")
-        rerank_modes = ["off", "auto", "cloud"]
-        hybrid_index = bool(identity and identity.get("index_mode") == "hybrid")
-        rerank_mode = st.selectbox("语义精排", rerank_modes, index=1 if hybrid_index else 0,
-                                  key="rerank_hybrid" if hybrid_index else "rerank_bm25",
-                                  disabled=not hybrid_index)
-        graph_mode = st.selectbox("图谱多跳检索", ["off", "auto", "on"], key="graph_mode")
-        agent_modes = ["off", "auto"]
-        agent_mode = st.selectbox("受控补检 Agent", agent_modes, index=1 if hybrid_index else 0,
-                                  key="agent_hybrid" if hybrid_index else "agent_bm25")
-        max_agent_steps = st.selectbox("最大补检步数", [1, 2], index=1, key="max_agent_steps",
-                                       disabled=agent_mode == "off")
-        dual_filter = hybrid_index and retrieval_mode in {"hybrid", "auto"}
-        st.caption("过滤策略：定向 + 通用" if dual_filter else "过滤策略：定向")
-        actual_mode = st.empty()
-        actual_mode.caption("实际检索模式：待查询")
-        as_of_date = st.text_input("截止时点（可选，YYYY-MM-DD）", key="as_of_date",
-                                   help="只使用截止日已披露且可核验的财报。").strip() or None
-        registry_text = ("" if api_requested else
-                         st.text_input("版本登记表路径（可选）", key="version_registry").strip())
-        version_registry = (ROOT / Path(registry_text).expanduser()) if registry_text else None
-        dry_run = st.checkbox("只检索证据（不调用生成模型）", value=True, key="retrieval_only")
-        model = default_deepseek_model()
-        timeout = st.number_input("超时秒数", min_value=10, max_value=300, value=90, step=10)
-        st.caption(f"DeepSeek 模型：{model}")
+        with st.expander("检索与上下文", icon=":material/tune:"):
+            context_mode = st.selectbox("上下文模式", CONTEXT_MODES, key=f"context_mode_{suffix}",
+                                        on_change=_mark_context_mode_explicit, args=(suffix,))
+            profile_id = None
+            if context_mode == "profile_memory":
+                entered_profile = st.text_input("Profile ID", key=f"memory_profile_{suffix}").strip()
+                if entered_profile:
+                    try:
+                        profile_id = validate_profile_id(entered_profile)
+                    except ValueError as exc:
+                        st.error(str(exc))
+            modes = ["auto", "hybrid", "dense", "bm25"]
+            default_mode = "auto" if identity and identity.get("index_mode") == "hybrid" else "bm25"
+            retrieval_mode = st.selectbox("检索模式", modes, index=modes.index(default_mode), key="retrieval_mode")
+            rerank_modes = ["off", "auto", "cloud"]
+            hybrid_index = bool(identity and identity.get("index_mode") == "hybrid")
+            rerank_mode = st.selectbox("语义精排", rerank_modes, index=1 if hybrid_index else 0,
+                                      key="rerank_hybrid" if hybrid_index else "rerank_bm25",
+                                      disabled=not hybrid_index)
+            graph_mode = st.selectbox("图谱多跳检索", ["off", "auto", "on"], key="graph_mode")
+            agent_modes = ["off", "auto"]
+            agent_mode = st.selectbox("受控补检 Agent", agent_modes, index=1 if hybrid_index else 0,
+                                      key="agent_hybrid" if hybrid_index else "agent_bm25")
+            max_agent_steps = st.selectbox("最大补检步数", [1, 2], index=1, key="max_agent_steps",
+                                           disabled=agent_mode == "off")
+            dual_filter = hybrid_index and retrieval_mode in {"hybrid", "auto"}
+            st.caption("过滤策略：定向 + 通用" if dual_filter else "过滤策略：定向")
+            actual_mode = st.empty()
+            actual_mode.caption("实际检索模式：待查询")
+            registry_text = ("" if api_requested else
+                             st.text_input("版本登记表路径（可选）", key="version_registry").strip())
+            version_registry = (ROOT / Path(registry_text).expanduser()) if registry_text else None
+        with st.expander("问答生成设置", icon=":material/forum:"):
+            dry_run = st.checkbox("只检索证据（不调用生成模型）", value=True, key="retrieval_only")
+            model = default_deepseek_model()
+            timeout = st.number_input("超时秒数", min_value=10, max_value=300, value=90, step=10)
+            st.caption(f"DeepSeek 模型：{model}")
 
     ops = None
     if not api_requested and kb is not None and identity is not None:
@@ -1587,15 +1509,21 @@ def main() -> None:
             ops = OpsRuntime(kb.root)
         except (OSError, ValueError, sqlite3.Error):
             pass
-    qa, analysis, management, governance = st.tabs(["财报问答", "深度分析", "知识库管理", "运行治理"])
+    qa, analysis, management, governance = st.tabs(
+        ["财报问答", "深度分析", "知识库管理", "运行治理"],
+        default="深度分析" if catalog else "财报问答", key="workspace_tabs",
+    )
     with analysis:
-        render_analysis(api, selected_path if not api_requested else None, pinned_version, as_of_date)
+        render_analysis(api, selected_path if not api_requested else None, identity, pinned_version,
+                        as_of_date, catalog, source_key)
     with governance:
+        st.html('<h1 class="desk-title">运行治理</h1>')
         try:
             render_ops(ops, api, kb)
         except (OSError, ValueError, sqlite3.Error, httpx.HTTPError):
             st.warning("运行治理暂不可用。")
     with management:
+        st.html('<h1 class="desk-title">知识库管理</h1>')
         try:
             if kb is not None:
                 render_kb_management(kb)
@@ -1609,6 +1537,7 @@ def main() -> None:
         except (ValueError, OSError, httpx.HTTPError):
             st.error("知识库状态暂不可用。")
     with qa:
+        st.html('<h1 class="desk-title">财报问答</h1>')
         store, session = None, None
         if not api_requested or api is not None:
             try:
@@ -1641,28 +1570,23 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
               context_mode="stateless", profile_id=None, graph_mode="off"):
     session_id = session["session_id"] if session else None
     samples = sample_questions()
-    st.subheader("示例问题")
-    cols = st.columns(len(samples))
-    for col, (label, (sample_type, sample_query)) in zip(cols, samples.items()):
-        col.button(label, width="stretch", on_click=_fill_question, args=(sample_query, sample_type))
-
-    st.subheader("输入问题")
-    question_types = ["auto", "fact", "compare", "summary"]
-    st.session_state.setdefault("question_type", "auto")
-    st.session_state.setdefault("query", samples["单项事实"][1])
-    question_type = st.radio(
-        "问题类型",
-        options=question_types,
-        horizontal=True,
-        key="question_type",
-    )
-    query = st.text_area(
-        "问题",
-        key="query",
-        height=90,
-    )
-    run = st.button("开始问答", key="run_answer", type="primary", width="stretch",
-                    disabled=identity is None or (context_mode == "profile_memory" and not profile_id))
+    with st.container(key="question_box", border=True):
+        question_types = ["auto", "fact", "compare", "summary"]
+        st.session_state.setdefault("question_type", "auto")
+        st.session_state.setdefault("query", samples["单项事实"][1])
+        question_type = st.radio(
+            "问题类型", question_types, horizontal=True, key="question_type", label_visibility="collapsed",
+            format_func={"auto": "自动识别", "fact": "财务查数", "compare": "横向对比", "summary": "经营分析"}.get,
+        )
+        query = st.text_area("问题", key="query", height=108, label_visibility="collapsed",
+                             placeholder="输入公司、年份与希望核对的指标")
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.html('<div class="qa-mode">' + ("仅检索证据" if dry_run else "生成回答 · 可能付费") + '</div>')
+            run = st.button("开始问答", key="run_answer", type="primary", icon=":material/arrow_forward:",
+                            icon_position="right", disabled=identity is None or (context_mode == "profile_memory" and not profile_id))
+    with st.container(horizontal=True, key="sample_questions"):
+        for label, (sample_type, sample_query) in samples.items():
+            st.button(label, on_click=_fill_question, args=(sample_query, sample_type))
     if identity is None:
         st.info("请在左侧明确选择可用索引。当前未加载其他索引。")
         return
@@ -1724,7 +1648,7 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
             render_result(last_result)
             render_feedback(last_result)
         else:
-            st.info("可以先点一个示例问题，也可以直接输入自己的问题。")
+            st.caption("选择示例可填入问题。点击开始问答后，可回查年报原文与引用页码。")
         return
 
     if not query.strip():
