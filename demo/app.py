@@ -32,7 +32,7 @@ if str(DEMO_DIR) not in sys.path:
     sys.path.insert(0, str(DEMO_DIR))
 
 from research.workspace import coverage_html, render_analysis, sidebar_brand  # noqa: E402
-from research.report import annual_catalog  # noqa: E402
+from financial_report_rag.analysis.engine import annual_catalog  # noqa: E402
 from financial_report_rag.evaluation.feedback_loop import TRIAGE_CATEGORIES, FeedbackStore  # noqa: E402
 from financial_report_rag.facts.query_plan import METRIC_LABELS  # noqa: E402
 from financial_report_rag.facts.version_diff import diff_kb_snapshots, scan_snapshot_restatements  # noqa: E402
@@ -1457,9 +1457,17 @@ def main() -> None:
                         st.caption("完整证据上下文预算：4096 tokens（包含引用头；超预算整块跳过）。")
                 except (OSError, ValueError, TypeError) as exc:
                     problem.error(f"所选索引不可用：{exc}")
-        catalog = annual_catalog(identity)
-        coverage.html(coverage_html(catalog, identity, api_requested))
         source_key = (api_key, sha256(token.encode()).hexdigest()) if api_requested else str(selected_path)
+        catalog = annual_catalog(identity)
+        remote_status = None
+        if api and identity.get("kb_version_id"):
+            version = pinned_version or identity["kb_version_id"]
+            try:
+                remote_status = api("GET", f"/v1/kb/status?catalog_version={version}")
+                catalog = remote_status.get("annual_catalog", {})
+            except (ValueError, httpx.HTTPError):
+                problem.warning("未能获取所选版本的年报目录，可输入分析问题。")
+        coverage.html(coverage_html(catalog, identity, api_requested))
         suffix = api_key if api_requested else "local"
         pending = f"pending_session_{suffix}"
         if pending in st.session_state:
@@ -1528,10 +1536,10 @@ def main() -> None:
             if kb is not None:
                 render_kb_management(kb)
             elif api and identity and identity.get("kb_version_id"):
-                state = api("GET", "/v1/kb/status")
+                state = remote_status or api("GET", "/v1/kb/status")
                 st.caption(f"生效版本 {state['current']['kb_version_id']}")
                 st.dataframe(state["documents"], hide_index=True)
-                _render_kb_diff(api=api, versions=api("GET", "/v1/kb/versions"))
+                _render_kb_diff(api=api, versions=versions)
             else:
                 st.info("所选服务未提供受管知识库。")
         except (ValueError, OSError, httpx.HTTPError):

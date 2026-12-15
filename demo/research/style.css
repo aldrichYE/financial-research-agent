@@ -213,3 +213,13 @@
   .rr-heading {font-size:15px; flex-wrap:wrap}
   .rr-summary {gap:12px}
 }
+
+.rr-charts {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,390px),1fr)); gap:16px}
+.rr-bar {display:grid; grid-template-columns:minmax(0,1fr) minmax(48px,1fr) auto; align-items:center; gap:12px; margin-top:16px; font-size:13px}
+.rr-bar b {min-width:90px; text-align:right; font-family:var(--figures)}
+.rr-axis {position:relative; height:10px; background:linear-gradient(90deg,#eff4f2 49.5%,#9aafa8 49.5% 50.5%,#eff4f2 50.5%); border-radius:4px}
+.rr-axis i {position:absolute; height:100%; border-radius:3px}
+.rr-axis .positive {left:50%; background:var(--accent)}
+.rr-axis .negative {right:50%; background:#c86750}
+.rr-rank {display:inline-block; margin-left:8px; padding:2px 6px; border-radius:6px; color:#096459; background:#e4f4ef}
+.rr-matrix .rr-dimension th {font-weight:650; color:var(--accent); background:#edf6f2}

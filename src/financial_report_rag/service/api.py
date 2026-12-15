@@ -29,6 +29,7 @@ from starlette.datastructures import UploadFile as FormFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ..analysis import AnalysisEngine
+from ..analysis.engine import annual_catalog
 from ..evaluation.feedback_loop import FeedbackStore, _clean_feedback
 from ..facts.answer_path import render_fact_answer
 from ..facts.version_diff import diff_kb_snapshots, scan_snapshot_restatements
@@ -42,7 +43,7 @@ from ..governance.rollout import RolloutConflict
 from ..pipeline_trace import _safe_snapshot, current_trace_stages, public_payload
 from ..retrieval.evidence_evaluator import pre_generation_summary
 from ..request_context import REQUEST_ID_PATTERN, RequestDisconnected, check_request_connected, request_scope
-from ..retrieval.index_identity import default_index_dir, resolve_snapshot
+from ..retrieval.index_identity import default_index_dir, read_index_identity, resolve_snapshot
 from ..retrieval.routed_retriever import GraphUnavailableError, graph_receipt
 from ..retrieval.snapshot_leases import snapshot_lease
 from .analysis_inputs import AnalysisInput, AnalysisQueryInput
@@ -61,7 +62,7 @@ from .session_store import SessionConflict, SessionStore, persist_session_turn
 _LOGGER = logging.getLogger(__name__)
 _ProfileID = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]{1,80}$")]
 _MESSAGES = {
-    "analysis_not_matched": "未命中单公司年度分析模板。",
+    "analysis_not_matched": "未命中年度分析模板。",
     "analysis_unavailable": "分析快照或财务事实不可用。",
     "unauthorized": "需要有效的 Bearer Token。", "rate_limited": "请求频率超过限制。",
     "invalid_request": "请求参数无效。", "not_found": "指定资源不存在。",
@@ -1311,16 +1312,25 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
         return receipt
 
     @app.get("/v1/kb/status")
-    def kb_status():
+    def kb_status(catalog_version: str | None = Query(None, max_length=80)):
         require_kb()
         state = kb.status()
-        return {"current": {key: state["current"][key] for key in
+        payload = {"current": {key: state["current"][key] for key in
                             ("kb_version_id", "vector_backend", "published_at", "doc_count", "chunk_count")},
                 "documents": [{key: row.get(key) for key in ("doc_id", "company", "document_title", "report_year",
                                                             "report_version", "filing_date", "status")}
                               for row in state["documents"]],
                 "jobs": [{key: job.get(key) for key in ("job_id", "status", "operation", "kb_version_id")}
                          for job in state["jobs"]]}
+
+        if catalog_version is not None:
+            try:
+                snapshot = resolve_snapshot(index_dir, catalog_version)
+                with snapshot_lease(*snapshot):
+                    payload["annual_catalog"] = annual_catalog(read_index_identity(index_dir, _resolved=snapshot))
+            except (OSError, ValueError, RuntimeError):
+                _reject(503, "analysis_unavailable")
+        return payload
 
     @app.get("/v1/kb/versions")
     def kb_versions():

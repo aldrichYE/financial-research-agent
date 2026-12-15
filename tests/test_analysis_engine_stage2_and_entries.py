@@ -92,6 +92,7 @@ class StageTwoTests(unittest.TestCase):
         cls.root = Path(tmp.name)
         identity = fixture(cls.root)
         cls.kb = identity["kb_root"]
+        cls.version = identity["kb_version_id"]
         cls.documents = json.loads((Path(identity["snapshot_dir"]) / "catalog.json").read_text())
         cls.request = AnalysisRequest(TEMPLATE_ID, (BYD,), (2024, 2025), execution_mode="full_generation")
 
@@ -260,12 +261,53 @@ class StageTwoTests(unittest.TestCase):
         app = create_app(index_dir=self.kb, api_token="secret", ops_db=self.root / "ops.sqlite",
                          session_db=self.root / "sessions.sqlite")
         with TestClient(app, headers={"Authorization": "Bearer secret"}) as client:
-            question = "比亚迪2024年净利润是多少"
-            self.assertEqual(client.post("/v1/analysis/query", json={"query": question}).status_code, 422)
+            for question in ("比亚迪2024年净利润是多少", "对比比亚迪和上汽2024年营业收入是多少"):
+                self.assertEqual(client.post("/v1/analysis/query", json={"query": question}).status_code, 422)
+                qa = client.post("/v1/qa", json=dict(question=question, analysis_mode="auto", dry_run=True))
+                self.assertIn("answer", qa.json())
             self.assertEqual(client.post("/v1/analysis/run", json={"companies": [BYD],
                                                                    "kb_version": "../escape"}).status_code, 422)
-            qa = client.post("/v1/qa", json=dict(question=question, analysis_mode="auto", dry_run=True))
-            self.assertIn("answer", qa.json())
+
+    def test_registered_panel_subjects(self):
+        docs = [dict(company=name) for name in ("中国甲股份有限公司", "乙方股份有限公司")]
+        single = route_analysis_query("中国甲24年杜邦分析", docs)
+        self.assertEqual(single.companies, ("中国甲股份有限公司",))
+        panel = route_analysis_query("中国甲与乙方2023至2025年横向对比", docs)
+        self.assertEqual(set(panel.companies), {d["company"] for d in docs})
+        self.assertEqual(panel.periods, (2023, 2024, 2025))
+        for group in ("三家车企", "所有覆盖公司", "库内车企"):
+            self.assertEqual(route_analysis_query(group + "财务对比", docs).companies, ("ALL_COVERED",))
+        for question in ("中国甲和乙方横向对比净利润", "中国甲和乙方与999999横向对比",
+                         "截至2025-02-30中国甲杜邦分析", "中国甲2024年权益乘数是多少"):
+            self.assertIsNone(route_analysis_query(question, docs))
+
+    def test_deterministic_entries(self):
+        app = create_app(index_dir=self.kb, api_token="secret", ops_db=self.root / "ops.sqlite",
+                         session_db=self.root / "sessions.sqlite")
+        validate_route_auth_policy(app)
+        with TestClient(app) as client, FinancialRagMCPServer(self.kb, offline_only=True) as server:
+            path = f"/v1/kb/status?catalog_version={self.version}"
+            self.assertEqual(client.get(path).status_code, 401)
+            client.headers.update({"Authorization": "Bearer secret"})
+            self.assertEqual(client.get(path).json()["annual_catalog"][BYD], [2023, 2024, 2025])
+            for template, companies, question in (
+                ("dupont_roe_analysis", [BYD], "比亚迪24-25年杜邦分析"),
+                ("peer_comparison", ["ALL_COVERED"], "所有覆盖公司24-25年横向对比"),
+                ("peer_comparison", ["比亚迪", "上汽"], "比亚迪和上汽24-25年财务对比"),
+            ):
+                args = dict(template_id=template, companies=companies, periods=[2024, 2025])
+                tool = server._call_tool("run_financial_analysis", args)
+                self.assertFalse(tool["isError"])
+                for result in (tool["structuredContent"], client.post("/v1/analysis/run", json=args).json(),
+                               client.post("/v1/analysis/query", json={"query": question}).json()):
+                    self.assertEqual(result["template_id"], template)
+                    self.assertEqual(result["execution_mode"], "calc_only")
+                    self.assertEqual(result["trace_summary"]["llm_calls"], 0)
+                    self.assertTrue(result["comparison_matrix"] if template == "peer_comparison"
+                                    else result["computed_metrics"])
+                    self.assertNotIn(str(self.root), json.dumps(result))
+                self.assertTrue(server._call_tool("run_financial_analysis",
+                                                  dict(args, execution_mode="full_generation"))["isError"])
 
     def test_mcp_offline(self):
         with FinancialRagMCPServer(self.kb, offline_only=True) as server:

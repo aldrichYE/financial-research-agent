@@ -194,7 +194,7 @@ python scripts/service/run_mcp.py --index-dir /absolute/path/to/index-or-kb --of
 | `get_report_evidence` | 用离线 BM25 获取经范围检查的原文、来源文件名和物理页。 |
 | `lookup_audited_facts` | 从受管快照读取已审计事实并执行 Decimal 计算。 |
 | `query_financial_report` | 使用正式问答链路，返回核验后的事实、计算、引用和流水线摘要。 |
-| `run_financial_analysis` | 执行盈利与现金流质量分析，按维度返回附注和管理层讨论证据。 |
+| `run_financial_analysis` | 执行盈利与现金流质量分析、杜邦 ROE 拆解或多公司横向对比。 |
 | `diff_report_versions` | 同时指定 `from_version` 与 `to_version` 比较两个快照，或用 `kb_version` 扫描快照中的重述。 |
 
 MCP 客户端的 stdio 配置示例。将路径换成本机 Python 环境、脚本以及索引或 KB 的绝对路径。
@@ -335,8 +335,16 @@ python scripts/analysis/run_analysis.py --index-dir "$NEW_KB" \
 
 Streamlit「深度分析」可用「选择条件」指定公司、年度和合并或母公司口径，或切换到「输入问题」使用自然语言。侧栏「截止时点」对两种输入都生效。修改条件会清空旧报告和下载入口，重新运行后只显示本次结果。指标概览按最新可用年度展示，趋势图最多展示最近五个可用年度。年度对比表保留全部选中且可用的年份，明细保留原始精度。进入页面时的本地预览只计算，不调用模型或检索，导出的也是当前预览。详见[页面说明](docs/demo.md)。
 
-点击「运行深度分析」时，Streamlit「深度分析」、FastAPI 和只读 MCP 工具 `run_financial_analysis` 默认使用 `calc_plus_evidence`，离线检索附注和管理层讨论。离线模式的 `auto` 也固定走 BM25。显式选择 `full_generation` 才会进行可能付费的模型归因，每个维度至多一次。母公司口径不使用集团材料推断原因。MCP 离线模式拒绝生成。
+盈利能力与现金流质量模板（`profitability_cashflow_quality`）在 Streamlit「深度分析」、FastAPI 和只读 MCP 工具 `run_financial_analysis` 中默认使用 `calc_plus_evidence`，离线检索附注和管理层讨论。离线模式的 `auto` 也固定走 BM25。显式选择 `full_generation` 才会进行可能付费的模型归因，每个维度至多一次。母公司口径不使用集团材料推断原因。MCP 离线模式拒绝生成。
 
+杜邦和同行模板仅支持合并报表、固定规则和 `calc_only`，不调用生成模型。结构化请求省略分析方式时自动采用该模式，自然语言按问题自动路由。可直接使用下列请求体。
+
+| 模板 | FastAPI 或 MCP 结构化参数 | 自然语言示例 |
+|---|---|---|
+| 杜邦 ROE 拆解 | `{"template_id":"dupont_roe_analysis","companies":["比亚迪"],"periods":[2024,2025]}` | 比亚迪近三年 ROE 拆解 |
+| 多公司横向对比 | `{"template_id":"peer_comparison","companies":["ALL_COVERED"],"periods":[2024,2025]}` | 比亚迪和上汽近三年横向对比 |
+
+- `GET /v1/kb/status?catalog_version=...` 在知识库状态中附带所选快照的公司和年度清单 `annual_catalog`，沿用知识库接口鉴权。可用至少两家公司的名称列表替换 `["ALL_COVERED"]`。
 - `POST /v1/analysis/run` 与 MCP 共用结构化参数，例如 `{"companies":["比亚迪"],"periods":[2024,2025]}`。
 - `POST /v1/analysis/query` 接收 `{"query":"分析比亚迪盈利和经营现金流质量"}`。两个端点沿用问答的 Bearer Token、限流和请求 ID。
 - `POST /v1/qa` 仅在显式设置 `analysis_mode="auto"` 且匹配时返回离线分析结果。其余问句仍走原问答流程。
