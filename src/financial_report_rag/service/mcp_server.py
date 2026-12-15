@@ -161,7 +161,7 @@ class FinancialRagMCPServer:
         self._client_factory = client_factory if client_factory is not None else self._open_client
         self._analysis = AnalysisEngine(self.index_dir, client_factory=client_factory)
         self._tools = {
-            "run_financial_analysis": (AnalysisInput, self._run_analysis, "单公司年度盈利与现金流质量分析，默认离线取证。"),
+            "run_financial_analysis": (AnalysisInput, self._run_analysis, "年度盈利与现金流质量分析、杜邦 ROE 拆解或多公司横向对比（可传 ALL_COVERED）。后两项仅支持 calc_only。"),
             "list_kb_coverage": (_CoverageInput, self._coverage, "查看固定索引的财报覆盖范围与知识库版本。"),
             "get_report_evidence": (_EvidenceInput, self._evidence, "离线检索财报原文、来源文件名与物理页。"),
             "lookup_audited_facts": (_FactInput, self._facts, "查询已审计财务事实与确定性计算。"),

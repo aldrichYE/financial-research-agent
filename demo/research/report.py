@@ -2,29 +2,9 @@
 from decimal import Decimal
 from html import escape
 from math import ceil, floor, log10
-from pathlib import Path
-import json
 
-from financial_report_rag.facts.query_plan import document_rows
-
-
-def annual_catalog(identity):
-    """Use only the local catalog whose snapshot was checked by the page."""
-    path = (identity or {}).get("snapshot_dir")
-    if not path or not identity.get("financial_facts_path"):
-        return {}
-    issuers = {}
-    try:
-        docs = document_rows(json.loads((Path(path) / "catalog.json").read_text(encoding="utf-8")))
-        for row in docs:
-            period = row.get("report_period") or {}
-            end = period.get("end") or ""
-            if (len(row["companies"]) == 1 and end.endswith("-12-31")
-                    and period.get("start") == end[:4] + "-01-01"):
-                issuers.setdefault(row["companies"][0], set()).add(int(end[:4]))
-    except (OSError, TypeError, ValueError, KeyError, AttributeError):
-        return {}
-    return {name: sorted(years) for name, years in issuers.items()}
+from financial_report_rag.analysis.templates import dupont_roe, peer_comparison
+from financial_report_rag.facts.derived_formulas import DUPONT_BASIS, DUPONT_FACTORS, EFFECTS
 
 
 def _money(value):
@@ -133,7 +113,7 @@ def _comparison(rows, years):
 
 def _signals(data, year):
     signals = [s for s in data["diagnostic_signals"] if s["periods"] and s["periods"][-1] == year]
-    labels = {"profitability": "盈利", "cash_quality": "现金流", "divergence": "背离",
+    labels = {"dupont": "杜邦", "profitability": "盈利", "cash_quality": "现金流", "divergence": "背离",
               "working_capital": "营运资本"}
     body = "".join(
         f'<li><span>{escape(s["title"])}</span><small>{labels.get(s["category"], "指标")}</small></li>'
@@ -168,6 +148,10 @@ def overview_html(data):
     if not years or data["status"] not in {"completed", "partial"}:
         gaps = " ".join(g["message"] for g in data.get("coverage_gaps", []))
         return f'<div class="rr-warning">{escape(gaps or "没有可用的分析结果，请核对公司、期间和快照。")}</div>'
+    if data.get("template_id") == dupont_roe.TEMPLATE_ID:
+        return _dupont(data, years)
+    if data.get("template_id") == peer_comparison.TEMPLATE_ID:
+        return _peer(data, years[-1])
     rows = _series(data, years)
     unavailable = sorted(set(resolved.get("requested_periods", [])) - set(years))
     notes = []
@@ -184,3 +168,89 @@ def overview_html(data):
     return ('<div class="rr-summary">' + _scorecard(rows, years) + (notice if unavailable else "") + '<div class="rr-split">'
             + _comparison(rows, years) + _signals(data, years[-1]) + '</div>'
             + ('' if unavailable else notice) + _matrix(rows, years) + '</div>')
+
+
+def _value(cell):
+    return escape(f'{cell["computed_value"]}{cell["unit"]}') if cell else "—"
+
+
+def _bars(title, items):
+    # Scale only the rendered lengths. Keep labels and units exactly as returned.
+    peak = max((abs(Decimal(cell["computed_value"])) for _, cell in items if cell), default=0)
+    rows = []
+    for name, cell in items:
+        value = Decimal(cell["computed_value"]) if cell else 0
+        width = abs(value) / peak * 50 if peak else 0
+        sign = "negative" if value < 0 else "positive"
+        rows.append(f'<div class="rr-bar"><span>{escape(name)}</span><div class="rr-axis">'
+                    f'<i class="{sign}" style="width:{width:.2f}%"></i></div><b>{_value(cell)}</b></div>')
+    return f'<section class="rr-panel"><div class="rr-heading">{escape(title)}</div>{"".join(rows)}</section>'
+
+
+def _table(title, headers, rows, note):
+    columns = "".join(f"<th>{escape(h)}</th>" for h in headers)
+    return (f'<section class="rr-panel rr-matrix"><div class="rr-heading">{escape(title)}</div>'
+            f'<div class="rr-overflow"><table><thead><tr>{columns}</tr></thead><tbody>{"".join(rows)}</tbody>'
+            f'</table></div><div class="rr-note">{escape(note)}</div></section>')
+
+
+def _dupont(data, years):
+    latest = years[-1]
+    metrics = {(m["period"], m["metric_code"]): m for m in data["computed_metrics"]}
+    factors = ("归母净利率", "总资产周转率", "权益乘数")
+    cards = "".join(
+        f'<div class="rr-stat"><div>{label}<span class="rr-year-tag">{latest}</span></div>'
+        f'<strong>{_value(metrics.get((latest, code)))}</strong></div>'
+        for code, label in zip(("roe", *DUPONT_FACTORS), ("ROE", *factors), strict=True))
+    effects = [(name, metrics.get((latest, key))) for name, key in zip(factors, EFFECTS, strict=True)]
+    chart = _bars(f"{latest} 年贡献 · 百分点", effects)
+    rows = []
+    for year in years:
+        cells = "".join(f"<td>{_value(metrics.get((year, key)))}</td>"
+                        for key in (*EFFECTS, "dupont_effect_sum_pp", "roe_pp"))
+        rows.append(f"<tr><th>{year}</th>{cells}</tr>")
+    table = _table("连环替代贡献拆解", ("年度", *factors, "贡献合计", "ROE 变化"), rows,
+                   DUPONT_BASIS + "。贡献需要相邻两年数据，缺失时显示 —。")
+    gaps = "".join(f'<div class="rr-warning">{escape(g["message"])}</div>'
+                   for g in data["coverage_gaps"] if g.get("code") in ("excluded_report", "missing_report"))
+    return (f'<div class="rr-summary">{gaps}<div class="rr-stats">{cards}</div>'
+            f'<div class="rr-split">{chart}{_signals(data, latest)}</div>{table}</div>')
+
+
+def _peer(data, latest):
+    companies = data["request_resolved"]["companies"]
+    charts, rows = [], []
+    ranks = {(r["period"], r["metric_code"], e["company"]): e["rank"]
+             for r in data["rankings"] for e in r["entries"]}
+    groups = {}
+    for row in data["comparison_matrix"]:
+        groups.setdefault(row["dimension"], []).append(row)
+    for dimension, matrix in groups.items():
+        rows.append(f'<tr class="rr-dimension"><th colspan="{len(companies)+2}">{escape(dimension)}</th></tr>')
+        for row in matrix:
+            year, code = row["period"], row["metric_code"]
+            items = [(c, row["cells"].get(c)) for c in companies]
+            if year == latest and code in ("roe", "gross_margin", "ocf_to_net_profit", "研发费用率"):
+                charts.append(_bars(f'{latest} 年 · {row["label"]}', items))
+            cells = []
+            for company, cell in items:
+                rank = ranks.get((year, code, company))
+                badge = f'<small class="rr-rank">第 {int(rank)} 名</small>' if rank else ""
+                cells.append(f"<td>{_value(cell)}{badge}</td>")
+            rows.append(f'<tr><th>{escape(row["label"])}</th><td>{int(year)}</td>{"".join(cells)}</tr>')
+    table = _table("横向对比矩阵", ("指标", "年度", *companies), rows,
+                   "名次按未舍入值降序排列，数值高低不代表优劣。— 表示缺失或截止日不可用。")
+    notices = []
+    for item in data["comparability_notices"]:
+        prefix = f'{item["period"]} 年 · ' if item.get("period") else ""
+        if item.get("metric_code") == "dso":
+            prefix += "DSO · "
+        notices.append(prefix + item["message"])
+    for gap in data["coverage_gaps"]:
+        if gap["code"] in ("excluded_report", "missing_report"):
+            reason = "截止日或快照排除" if gap["code"] == "excluded_report" else "缺少年报"
+            notices.append(f'{reason} · {gap["period"]} 年 · {gap["message"]}')
+    notes = "".join(f"<li>{escape(n)}</li>" for n in notices)
+    return (f'<div class="rr-summary"><div class="rr-charts">{"".join(charts)}</div>'
+            f'<section class="rr-panel rr-notes"><div class="rr-heading">跨公司可比性提示</div>'
+            f'<ul>{notes}</ul></section>{table}</div>')

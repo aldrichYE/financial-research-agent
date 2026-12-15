@@ -1,12 +1,13 @@
 """Snapshot-pinned analysis and claim rendering."""
 from dataclasses import replace
 import json
+from pathlib import Path
 from sqlite3 import Error as DatabaseError
 
 from ..data.company_identity import CompanyDirectory
 from ..facts.dag_executor import execute_dag
 from ..facts.fact_executor import _time_context
-from ..facts.query_plan import ALL_COVERED, _date
+from ..facts.query_plan import ALL_COVERED, _date, document_rows
 from ..retrieval.index_identity import read_index_identity, resolve_snapshot
 from ..retrieval.snapshot_leases import snapshot_lease
 from .evidence_collector import collect_evidence
@@ -14,6 +15,25 @@ from .narrator import narrate
 from .router import route_analysis_query
 from .schema import AnalysisResult, AuditedClaim, PeerComparisonResult
 from .templates import dupont_roe, peer_comparison, profitability_cashflow
+
+
+def annual_catalog(identity):
+    """Use only the annual filings from a resolved financial snapshot."""
+    path = (identity or {}).get("snapshot_dir")
+    if not path or not identity.get("financial_facts_path"):
+        return {}
+    issuers = {}
+    try:
+        docs = document_rows(json.loads((Path(path) / "catalog.json").read_text(encoding="utf-8")))
+        for row in docs:
+            period = row.get("report_period") or {}
+            end = period.get("end") or ""
+            if (len(row["companies"]) == 1 and end.endswith("-12-31")
+                    and period.get("start") == end[:4] + "-01-01"):
+                issuers.setdefault(row["companies"][0], set()).add(int(end[:4]))
+    except (OSError, TypeError, ValueError, KeyError, AttributeError):
+        return {}
+    return {name: sorted(years) for name, years in issuers.items()}
 
 
 def _resolve(documents, request):

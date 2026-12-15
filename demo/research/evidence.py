@@ -127,6 +127,8 @@ def _claim_html(claim, nodes, labels):
     if kind in ("disclosed_fact", "computed_metric") and len(inputs) == 1:
         node = inputs[0]
         label = _text(_label(node["label"], labels))
+        if claim.get("company"):
+            label = _text(claim["company"]) + " · " + label
         content = f'<div class="ev-number"><span>{label}</span><b>{_number(node)}</b></div>'
     if basis := claim.get("basis_spec"):
         label = _text(_label(basis, labels).replace("辅助项:", "辅助项 · "))
@@ -165,7 +167,8 @@ def _reference_html(ref, facts):
     else:
         fact = facts.get(ref.get("observation_id"), {})
         year = (fact.get("period_end") or "")[:4]
-        label = " · ".join(filter(None, (f"{year} 年数据" if year else "", ref["table_title"], ref["row_label"])))
+        label = " · ".join(filter(None, (fact.get("company"), f"{year} 年数据" if year else "",
+                                           ref["table_title"], ref["row_label"])))
         description = f'原表列名　{ref["col_header"]}'
         if fact.get("unit"):
             description += f'　金额单位　{fact["unit"]}'

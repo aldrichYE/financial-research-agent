@@ -141,3 +141,70 @@ class ResearchWorkspaceTests(unittest.TestCase):
             self.assertEqual(any(field.key == "analysis_company" for field in tab.selectbox), mode == "选择条件")
             self.assertEqual(any(field.key == "analysis_query" for field in tab.text_input), mode == "输入问题")
             self.assert_cleared()
+
+    def report_html(self):
+        return "".join(row.value for row in self.ui.tabs[1].html)
+
+    def check_panels(self):
+        for template, title in (("dupont_roe_analysis", "连环替代贡献拆解"),
+                                ("peer_comparison", "横向对比矩阵")):
+            self.ui.segmented_control(key="analysis_template").set_value(template).run()
+            self.assert_cleared()
+            self.assertNotIn("rr-summary", self.report_html())
+            self.assertNotIn("report-evidence", self.report_html())
+            self.ui.text_input(key="as_of_date").set_value("").run()
+            if template == "peer_comparison":
+                self.assertEqual(set(self.ui.multiselect(key="analysis_companies").value), {BYD, SAIC, CHANGAN})
+            result = self.submit()
+            self.assertEqual(result["template_id"], template)
+            self.assertEqual(result["execution_mode"], "calc_only")
+            self.assertIn(title, self.report_html())
+            self.assertIn("物理页", self.report_html())
+            self.assertIn("2025 年", self.report_html())
+            self.ui.text_input(key="as_of_date").set_value("2025-04-01").run()
+            self.assert_cleared()
+            self.assertNotIn(title, self.report_html())
+            self.assertNotIn("物理页", self.report_html())
+            limited = self.submit()
+            self.assertEqual(limited["request_resolved"]["periods"], [2023, 2024])
+            self.assertNotIn("2025 年 ·", self.report_html().split("跨公司可比性提示")[0])
+            self.assertNotIn("2025 年数据", self.report_html())
+            self.assertIn(title, self.report_html())
+        self.ui.multiselect(key="analysis_companies").set_value([BYD]).run()
+        self.assert_cleared()
+        self.assertTrue(self.ui.button(key="run_analysis").disabled)
+        self.ui.multiselect(key="analysis_companies").set_value([BYD, SAIC]).run()
+        self.assertEqual(set(self.submit()["request_resolved"]["companies"]), {BYD, SAIC})
+        self.ui.selectbox(key="analysis_start").set_value(2024).run()
+        self.assert_cleared()
+        self.submit()
+        self.ui.segmented_control(key="analysis_template").set_value("profitability_cashflow_quality").run()
+        self.assert_cleared()
+        self.assertNotIn("横向对比矩阵", self.report_html())
+        self.assertNotIn("物理页", self.report_html())
+        self.ui.segmented_control(key="analysis_input").set_value("输入问题").run()
+        for question, template in (("上汽近两年杜邦分析", "dupont_roe_analysis"),
+                                   ("库内车企近两年横向对比", "peer_comparison")):
+            self.ui.text_input(key="analysis_query").set_value(question).run()
+            self.assert_cleared()
+            self.assertEqual(self.submit()["template_id"], template)
+        self.generate.assert_not_called()
+
+    def test_local_panels(self):
+        self.check_panels()
+
+    def test_api_panels(self):
+        from contextlib import nullcontext
+        from fastapi.testclient import TestClient
+        from financial_report_rag.service.api import create_app
+
+        root = Path(self.identity["kb_root"]).parent
+        # AppTest reruns every tab for the entire sequence in seconds.
+        app = create_app(index_dir=self.identity["kb_root"], api_token="offline", rate_limit_per_minute=300,
+                         ops_db=root / "ops.sqlite", session_db=root / "api-sessions.sqlite")
+        with TestClient(app, base_url="http://127.0.0.1:8000") as client, patch.dict(
+                os.environ, FINANCIAL_RAG_API_TOKEN="offline", FINANCIAL_RAG_API_URL="http://127.0.0.1:8000"), \
+                patch("httpx.Client", return_value=nullcontext(client)):
+            self.ui.selectbox(key="qa_transport").select("FastAPI 服务").run()
+            self.assert_cleared()
+            self.check_panels()

@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from financial_report_rag.analysis import AnalysisEngine, AnalysisRequest, render_markdown
+from financial_report_rag.analysis.router import route_analysis_query
 from financial_report_rag.facts import fact_executor
 from financial_report_rag.facts.dag_executor import execute_dag
 from financial_report_rag.facts.derived_formulas import DUPONT_FACTORS, EFFECTS, build_derived_plan
@@ -48,6 +49,54 @@ class PanelTests(unittest.TestCase):
 
         with patch.object(fact_executor, "_observations", edited):
             return self.engine.run(request)
+
+    def test_panel_routing(self):
+        for query, template, years in (
+            ("比亚迪23-25年杜邦分析", DUPONT, (2023, 2024, 2025)),
+            ("上汽24 年ROE 拆解", DUPONT, (2024,)),
+            ("长安汽车ROE 变化是由净利率、周转率还是财务杠杆驱动？", DUPONT, None),
+            ("比亚迪近两年权益乘数 as_of_date=2025-04-01", DUPONT, (2023, 2024)),
+            ("比亚迪与上汽近 3 年横向对比", PEER, (2023, 2024, 2025)),
+            ("比亚迪对标长安汽车2024年", PEER, (2024,)),
+            ("库内车企综合财务对比", PEER, None),
+            ("三家车企横向比较", PEER, None),
+            ("所有覆盖公司近两年横向对比", PEER, (2024, 2025)),
+        ):
+            with self.subTest(query=query):
+                result = self.engine.run_query(query, execution_mode="full_generation")
+                self.assertIsNotNone(result)
+                self.assertEqual((result.template_id, result.execution_mode), (template, "calc_only"))
+                self.assertIn(result.status, ("completed", "partial"))
+                if years:
+                    self.assertEqual(result.request_resolved["requested_periods"], years)
+        for query in ("对比比亚迪和上汽2024年营业收入是多少", "横向对比比亚迪和上汽营业收入",
+                      "比亚迪与上汽杜邦分析", "比亚迪和库外汽车ROE拆解", "比亚迪母公司杜邦分析",
+                      "比亚迪、上汽和库外汽车横向对比", "比亚迪一季度ROE拆解", "比亚迪横向对比",
+                      "上汽权益乘数是多少", "库内车企毛利率对标", "比亚迪2025-2023年杜邦分析"):
+            self.assertIsNone(self.engine.run_query(query), query)
+
+    def test_panel_research_topics_and_single_metric_boundaries(self):
+        docs = [{"company": company} for company in OWNERS]
+        for query, years in (
+            ("横向对比比亚迪、上汽和长安2023-2025年的核心财务指标", (2023, 2024, 2025)),
+            ("从盈利能力、研发投入和现金流质量横向对比比亚迪、上汽和长安", None),
+            ("对标比亚迪、上汽、长安2024年主要盈利和营运能力", (2024,)),
+            ("比亚迪、上汽和长安多维度横向对比", None),
+            ("全面横向对比比亚迪、上汽和长安的规模、成长、营运效率、偿债结构和杜邦杠杆维度", None),
+        ):
+            with self.subTest(query=query):
+                request = route_analysis_query(query, docs)
+                self.assertIsNotNone(request)
+                self.assertEqual((request.template_id, request.execution_mode), (PEER, "calc_only"))
+                self.assertCountEqual(request.companies, OWNERS)
+                self.assertEqual(request.periods, years)
+        request = route_analysis_query("比亚迪2024年整体盈利能力杜邦分析", docs)
+        self.assertEqual((request.template_id, request.execution_mode), (DUPONT, "calc_only"))
+        for query in ("横向对比比亚迪和特斯拉2024年核心财务指标", "宁德时代2024年杜邦分析",
+                      "横向对比比亚迪、上汽和特斯拉2024年核心财务指标", "比亚迪和宁德时代整体杜邦分析",
+                      "对比比亚迪和上汽2024年营业收入是多少？", "横向对比比亚迪和上汽2024年研发费用",
+                      "横向对比比亚迪和上汽2024年研发投入", "横向对比比亚迪和上汽经营现金流净额"):
+            self.assertIsNone(route_analysis_query(query, docs), query)
 
     def test_exact_substitution_and_lineage(self):
         with patch("financial_report_rag.analysis.engine.execute_dag", wraps=execute_dag) as run:
