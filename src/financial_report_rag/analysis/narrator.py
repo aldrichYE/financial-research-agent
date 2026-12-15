@@ -69,9 +69,10 @@ def _dimension(name, refs, locked, factory):
     rejected, accepted = [], []
     tokens = calls = 0
     try:
-        # Bound each prompt independently, including requests spanning many years.
+        # Three annual reports, each with up to four note chunks and two MD&A excerpts.
+        limit = 3 * (4 + 2) if name == "cashflow_wc" else 12
         sources = {i: r["text"][:1800] for i, r in sorted(
-            refs.items(), key=lambda pair: pair[1]["period"], reverse=True)[:12]}
+            refs.items(), key=lambda pair: pair[1]["period"], reverse=True)[:limit]}
         verifier = CitationVerifier(sources, list(refs.values()))
         payload = dict(dimension=name, topics=TOPICS[name], locked=locked, evidence=sources)
         messages = [dict(role="system", content=_SYSTEM),
