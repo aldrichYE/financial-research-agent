@@ -115,26 +115,36 @@ def add_formula(b, company, year, scope, name, metrics=(), exact=None, *, unlist
     return b.add("RATIO", numerator, denominator, label=name)
 
 
-def build_derived_plan(path, *, kb_version_id, documents, company, year, formulas,
-                       scope="consolidated", as_of_date=None, version_registry=None):
-    """Bind optional components to the governed snapshot, retaining missing or one-sided inputs."""
+def working_capital_exclusions(path, *, kb_version_id, documents, company, year, scope,
+                               as_of_date=None, version_registry=None):
+    """Return only optional components absent at both governed endpoints."""
     from . import fact_executor as facts
     from .query_plan import FinancialQueryPlan
 
+    exclusions = {}
+    periods = (year - 1, year)
+    docs, governance = facts._time_context(documents, as_of_date, version_registry)
+    rows = facts._observations(path, kb_version_id, [company], sorted(OPTIONAL), periods)
+    plan = FinancialQueryPlan("lookup", (company,), tuple(sorted(OPTIONAL)), periods, scope, as_of_date)
+    _, gaps = facts._select_observations(rows, docs, governance, plan, [company])
+    reasons = {"blank_cell": "空白", "not_listed_on_statement": "未列示"}
+    absent = {(g["metric_code"], g["period"]): reasons[g["code"]]
+              for g in gaps if g["code"] in reasons}
+    for metric in OPTIONAL:
+        if all((metric, y) in absent for y in periods):
+            exclusions[metric] = "/".join(dict.fromkeys(absent[metric, y] for y in periods))
+    return exclusions
+
+
+def build_derived_plan(path, *, kb_version_id, documents, company, year, formulas,
+                       scope="consolidated", as_of_date=None, version_registry=None):
+    """Bind optional components to the governed snapshot, retaining missing or one-sided inputs."""
     names = tuple(formulas)
     exclusions = {}
     if any(NAMES.get(m, m) in {"wc_cash_impact", *TURNOVER} or m.lower() in DAYS for m in names):
-        periods = (year - 1, year)
-        docs, governance = facts._time_context(documents, as_of_date, version_registry)
-        rows = facts._observations(path, kb_version_id, [company], sorted(OPTIONAL), periods)
-        plan = FinancialQueryPlan("lookup", (company,), tuple(sorted(OPTIONAL)), periods, scope, as_of_date)
-        _, gaps = facts._select_observations(rows, docs, governance, plan, [company])
-        reasons = {"blank_cell": "空白", "not_listed_on_statement": "未列示"}
-        absent = {(g["metric_code"], g["period"]): reasons[g["code"]]
-                  for g in gaps if g["code"] in reasons}
-        for metric in OPTIONAL:
-            if all((metric, y) in absent for y in periods):
-                exclusions[metric] = "/".join(dict.fromkeys(absent[metric, y] for y in periods))
+        exclusions = working_capital_exclusions(
+            path, kb_version_id=kb_version_id, documents=documents, company=company, year=year,
+            scope=scope, as_of_date=as_of_date, version_registry=version_registry)
     builder = FormulaBuilder()
     for name in names:
         builder.outputs.append(add_formula(builder, company, year, scope, name, exclusions=exclusions))
