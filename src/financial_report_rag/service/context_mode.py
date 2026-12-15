@@ -14,6 +14,7 @@ from ..facts.query_plan import (
 )
 from ..generation.calculator import parse_decimal
 from ..retrieval.evidence import FORWARD_LOOKING, _report_year_mentions, registered_documents
+from ..retrieval.query_rewrite import LATEST, calendar_years, implicit_subject
 from .query_contextualizer import (
     _directory, _expand_years, _extract, _FILLER, _FOLLOWUP, _METRIC_RE, _PARAMETER, _POINTER,
     _REFERENCE_MARKER, _SUBTOPIC, contextualize_query, is_concept_question,
@@ -189,6 +190,7 @@ def _history_turns(history, pin, cutoff, valid, directory):
             verified and verified.get("profile_derived")) else None)
         yield {"turn_id": turn.get("turn_id"), "original_query": original, "status": turn.get("status"),
                "continuation_slots": continuation, "finding": verified, "verified_slots": verified_slots,
+               "follow_up": turn.get("follow_up") if index == len(recent) - 1 else None,
                "clarification": turn.get("clarification") if index == len(recent) - 1 else None}
 
 
@@ -320,7 +322,10 @@ def resolve_context(query, mode, *, memory=None, identity=None, as_of_date=None,
     display = "auto"
     rows = None
     early_recap = recap_session_findings(findings, pin, cutoff) if active and _RECAP.fullmatch(body) else None
-    if early_recap is not None:
+    if active and re.fullmatch(r"(?:谢谢[，, ]*)?(?:不用了|不需要了|先这样|到此为止|谢谢)(?:[，, ]*谢谢)?[。！!]*", body):
+        shortcut = {"code": "memory_close", "status": "answered", "answer": "好的，先到这里。",
+                    "missing": [], "references": [], "follow_up": None}
+    elif early_recap is not None:
         shortcut = {"code": "memory_recap", **{key: early_recap[key] for key in ("status", "answer", "missing", "references")},
                     "recap": early_recap}
     elif updates and not body:
@@ -333,14 +338,25 @@ def resolve_context(query, mode, *, memory=None, identity=None, as_of_date=None,
             rows = document_rows(documents)
         elif active or (identity.get("snapshot_dir") and any(_report_year_mentions(body))):
             rows = _read_identity_documents(identity)
+    body = re.sub(r"^(?:不用了|不需要了|先这样)[，,。 ]+", "", body)
+    body, calendar = calendar_years(body, cutoff)
     rewrite = contextualize_query(original if shortcut else body, (), documents=rows, track_topic=active)
     if shortcut is None:
         directory = _directory(rows)
         history = list(_history_turns(memory.get("history", ()), pin, cutoff, valid, directory)) if active else []
         concept = active and is_concept_question(body, rewrite["resolved_slots"])
         completed = contextualize_query(body, history[-1:], documents=rows) if (
-            not concept and history and history[-1].get("clarification")) else None
-        follow_up = completed and completed.get("clarification_completed")
+            history and (history[-1].get("clarification") or history[-1].get("follow_up"))) else None
+        follow_up = completed and (completed.get("clarification_completed") or completed.get("selected_topics"))
+        if active and not history and memory.get("upload_doc_id") and implicit_subject(body):
+            document = next((row for row in rows or [] if row.get("doc_id") == memory["upload_doc_id"]), {})
+            if len(document.get("companies", [])) == 1:
+                period = (document.get("report_period") or {}).get("end")
+                if not period and document.get("periods"):
+                    period = document["periods"][0][1]
+                year = period[:4]+"年" if period and not rewrite["resolved_slots"]["year"] and not LATEST.search(body) else ""
+                body = f"{document['companies'][0]}{year} {_POINTER.sub('', body)}"
+                receipt["constraints_applied"].append("upload_doc_id")
         query_for_rewrite, display = _apply_slots(completed["standalone_query"] if follow_up else body,
                                                  memory, rows, directory, choose, receipt, active, concept)
         if query_for_rewrite is None:
@@ -357,7 +373,14 @@ def resolve_context(query, mode, *, memory=None, identity=None, as_of_date=None,
             rewrite = ({**completed, "standalone_query": query_for_rewrite} if follow_up else
                        contextualize_query(query_for_rewrite, history, max_turns=4, documents=rows, track_topic=active))
 
-    if shortcut is None and _beyond_inventory(rewrite["standalone_query"], rows):
+    if calendar:
+        rewrite["calendar_years"] = calendar
+    if rewrite.get("clarification_completed") and history:
+        previous = (history[-1].get("clarification") or {}).get("calendar_years")
+        if previous and not calendar:
+            rewrite["calendar_years"] = previous
+    if (shortcut is None and _beyond_inventory(rewrite["standalone_query"], rows)
+            and _directory(rows).match_query(rewrite["standalone_query"]).status in {"unique", "multiple"}):
         message = "所问报告期间晚于当前知识库中已登记报告的覆盖范围。"
         shortcut = {"code": "outside_registered_report_periods", "status": "not_found", "answer": message,
                     "missing": [message], "references": []}

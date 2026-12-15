@@ -63,14 +63,30 @@ class JobRunner:
         finally:
             partial.unlink(missing_ok=True)
 
-    def submit_upload(self, filename, stream, *, operation, **options):
-        if operation not in {"add", "correct"}:
-            raise ValueError("unsupported upload operation")
+    @staticmethod
+    def _validate_filename(filename):
         if (not isinstance(filename, str) or len(filename.encode("utf-8")) > 220 or
                 not filename.lower().endswith(".pdf") or filename.startswith(".") or
                 any(part in filename for part in ("/", "\\", "\x00", ":")) or
                 any(ord(c) < 32 for c in filename)):
             raise UploadError("invalid_filename")
+
+    def submit_batch(self, files, **options):
+        job_id = uuid4().hex
+        folder = self._receipt(job_id).parent
+        paths = []
+        for index, file in enumerate(files):
+            self._validate_filename(file.filename)
+            destination = folder / str(index) / file.filename
+            destination.parent.mkdir(parents=True, exist_ok=False)
+            self._save_upload(destination, file.file)
+            paths.append(str(destination))
+        return self._queue(job_id, "add_batch", {"pdfs": paths, **options})
+
+    def submit_upload(self, filename, stream, *, operation, **options):
+        if operation not in {"add", "correct"}:
+            raise ValueError("unsupported upload operation")
+        self._validate_filename(filename)
         job_id = uuid4().hex
         receipt = self._receipt(job_id)
         receipt.parent.mkdir(parents=True, exist_ok=False)
@@ -86,7 +102,7 @@ class JobRunner:
         return self._queue(job_id, operation, options)
 
     def _queue(self, job_id, operation, options):
-        if operation not in {"add", "correct", "deprecate", "rollback"}:
+        if operation not in {"add", "add_batch", "correct", "deprecate", "rollback"}:
             raise ValueError("unsupported job operation")
         row = {"job_id": job_id, "operation": operation, "options": options, "status": "queued"}
         with self._lock:
@@ -163,8 +179,13 @@ class JobRunner:
 
     @staticmethod
     def _public(row):
-        return {key: row.get(key) for key in ("job_id", "operation", "status", "kb_version_id", "doc_id",
+        public = {key: row.get(key) for key in ("job_id", "operation", "status", "kb_version_id", "doc_id",
                                               "stats", "failed_phase")}
+
+        if row.get("results"):
+            public["results"] = [{key: item[key] for key in ("status", "doc_id", "error") if key in item}
+                                 for item in row["results"]]
+        return public
 
     def resume(self, job_id):
         receipt = self._receipt(job_id)

@@ -103,9 +103,8 @@ class MockIndexContractTests(unittest.TestCase):
                 read_reuse_index(output, EmbeddingConfig(), "digest")
 
     def test_failed_embedding_attempt_remains_in_usage(self):
-        model = FlagEmbeddingModel.__new__(FlagEmbeddingModel)
-        model.config = EmbeddingConfig(backend="ollama", model_name="qwen3-embedding:0.6b")
-        model.backend, model.requests = "ollama", []
+        with patch.object(FlagEmbeddingModel, "_ollama_digest", return_value="fixture"):
+            model = FlagEmbeddingModel(EmbeddingConfig(backend="ollama", model_name="qwen3-embedding:0.6b"))
         with patch.object(model, "_http_json", side_effect=RuntimeError("fixture transport failure")):
             with self.assertRaises(RuntimeError):
                 model.encode_passages(["完整事实"])

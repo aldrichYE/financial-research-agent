@@ -81,6 +81,12 @@ def main():
     init.add_argument("--vector-backend", choices=("bm25", "faiss", "qdrant"))
     init.add_argument("--embedding", choices=("deterministic", "cloud"))
     init.add_argument("--qdrant-url")
+    batch = command("add-batch")
+    batch.set_defaults(command="add_batch")
+    batch.add_argument("pdfs", type=Path, nargs="+")
+    batch.add_argument("--manifest", type=Path)
+    batch.add_argument("--skip-invalid", action="store_true")
+    batch.add_argument("--candidate-only", action="store_true")
     for name in ("add", "correct"):
         child = command(name)
         child.add_argument("pdf", type=Path)
@@ -89,6 +95,10 @@ def main():
                            default="restated" if name == "correct" else "original")
         child.add_argument("--version-rank", type=int)
         child.add_argument("--candidate-only", action="store_true")
+        if name == "add":
+            child.add_argument("--company-override")
+            child.add_argument("--report-period-override")
+            child.add_argument("--aliases-override", nargs="+")
         if name == "correct":
             child.add_argument("--supersedes-doc-id", required=True)
     deprecate = command("deprecate")

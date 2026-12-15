@@ -30,7 +30,7 @@ from .hybrid_retriever import HybridSearchResult
 from .hybrid_retriever import FusionMethod, fuse_results
 from .hybrid_retriever import result_key
 from .parent_document import ParentDocumentStore, SearchLikeResult, expand_results_to_parents, parse_pages, structure_rejection
-from .query_rewrite import analyze_broad_query, bind_broad_coverage, plan_query
+from .query_rewrite import analyze_broad_query, bind_broad_coverage, plan_query, pure_narrative
 from .report_governance import ReportGovernanceError, index_version_metadata
 from .reranker import CloudRerankError, CloudReranker, CrossEncoderReranker, RerankConfig, RerankResult
 from .vector_backends import VectorStoreUnavailableError, open_vector_store
@@ -228,6 +228,15 @@ def _general_candidates(store, dense, scope, lexical_queries, parent_store):
 
 
 _BROAD_ASPECT_TERMS = {
+    "registered_business_scope": re.compile(r"经营范围|經營範圍|营业执照|registeredbusinessscope", re.I),
+    "revenue_breakdown": re.compile(r"分产品|分地区|营业收入构成|收入结构|收入分解"),
+    "profitability": re.compile(r"归属于.{0,16}净利润|毛利率|营业收入|营业成本"),
+    "revenue": re.compile(r"营业收入"),
+    "profit": re.compile(r"归属于.{0,16}净利润"),
+    "latest": re.compile(r"经营情况|营业收入|净利润|现金流量"),
+    "comparison": re.compile(r"营业收入|净利润|现金流量"),
+    "principal_business": re.compile(r"主要业务|主营业务|主要从事"),
+    "outlook": re.compile(r"展望|未来发展|经营计划"),
     "broad_profitability": re.compile(r"营业(?:总)?收入|归属.{0,20}净利润|毛利率|盈利能力"),
     "broad_cashflow_balance": re.compile(r"经营活动.{0,8}现金流量净额|资产总计|负债合计|资产负债率"),
     "broad_business_mda": re.compile(r"主营业务|分行业|分产品|研发(?:投入|费用|人员|项目)|核心竞争力|经营模式"),
@@ -239,7 +248,8 @@ def _broad_candidates(store, subqueries, scope, limit, report_weights, statement
     """Interleave numeric and narrative aspects before filling the rest of a slot."""
     tables, prose = [], []
     for subquery in subqueries:
-        numeric = subquery.purpose in {"broad_profitability", "broad_cashflow_balance"}
+        numeric = subquery.purpose in {"broad_profitability", "broad_cashflow_balance", "revenue_breakdown",
+                                       "profitability", "revenue", "profit", "comparison", "latest"}
         search = store.search_tables if numeric else store.search_prose
         signal = _BROAD_ASPECT_TERMS[subquery.purpose]
         hits = []
@@ -600,6 +610,8 @@ class RoutedRetriever:
         grouped = len(groups) >= 2
         broad = coverage.get("broad_query")
         route_config = self.route_config
+        if route_config.table_channel_top_k > 1 and pure_narrative(query):
+            route_config = replace(route_config, table_channel_top_k=1)
         if broad and grouped:
             route_config = replace(route_config, compare_top_k=max(route_config.compare_top_k, 2 * len(groups)),
                                    compare_entity_top_k=max(route_config.compare_entity_top_k, 2))
@@ -613,7 +625,7 @@ class RoutedRetriever:
         metadata = getattr(self, "metadata", [])
         store = getattr(self, "bm25_store", None)
         cloud = self._is_cloud_index()
-        dual_channel = actual not in {"dense", "skipped"} and store is not None and self.route_config.table_channel_top_k > 0
+        dual_channel = actual not in {"dense", "skipped"} and store is not None and route_config.table_channel_top_k > 0
         report_weights = coverage["report_year_weights"]
         statement_scope = coverage["query_statement_scope"]
         vector_top_k = 0
@@ -623,7 +635,8 @@ class RoutedRetriever:
         advanced = cloud and actual == "hybrid" and dual_channel
         route_ms = (time.perf_counter() - route_started) * 1000
         rewrite_started = time.perf_counter()
-        plan = plan_query(query, coverage, kind) if advanced or broad else None
+        multiple_topics = coverage.get("follow_up_topics")
+        plan = plan_query(query, coverage, kind) if advanced or broad or multiple_topics else None
         sanitized_query = (None if actual in {"dense", "skipped"} else
                            remove_uncovered_years(query, coverage["uncovered_years"]))
         bm25_query = None
@@ -690,7 +703,7 @@ class RoutedRetriever:
             for scope, target in zip(scopes, slot_targets, strict=True):
                 prose_pool = len(store.chunks) if report_weights else slot_top_k
                 table_target = max(1, target - 1) if grouped and kind == "compare" else target // 2
-                table_quota = min(target, self.route_config.table_channel_top_k, table_target)
+                table_quota = min(target, route_config.table_channel_top_k, table_target)
                 prose = _rank_report_candidates(
                     store.search_prose(bm25_query, top_k=prose_pool, allowed_doc_ids=scope), slot_top_k, report_weights)
                 tables = store.search_tables(bm25_query, top_k=len(store.chunks), allowed_doc_ids=scope)
@@ -743,7 +756,7 @@ class RoutedRetriever:
         general_slots = [[] for _ in scopes]
         protected_keys = []
         broad_slots = []
-        if broad and bm25_query is not None and store is not None:
+        if (broad or multiple_topics) and bm25_query is not None and store is not None:
             companies = list(groups) if grouped else list(groups) or coverage["matched_companies"]
             for position, scope in enumerate(scopes):
                 lexical = [sub for sub in plan.subqueries if sub.company == companies[position]]
@@ -797,7 +810,7 @@ class RoutedRetriever:
                  "table_candidates": trace_results(_interleave(table_slots)),
                  "fused_before_compare": trace_results(fused)}
         trace.update(rewrite_plan=asdict(plan) if plan else None,
-                     general_enabled=advanced and not broad,
+                     general_enabled=advanced and not (broad or multiple_topics),
                      targeted_candidates=trace_results(_interleave(targeted_slots)),
                      general_candidates=trace_results(_interleave(general_slots)),
                      structural_rejections=list(blocked.values()))

@@ -281,6 +281,8 @@ class BroadQueryEntryPointTests(unittest.TestCase):
             self.assertEqual(kb.init(vector_backend="bm25")["status"], "published")
             pdf = make_pdf(path / "byd.pdf")
             self.assertEqual(kb.add(pdf, filing_date="2025-04-01")["status"], "published")
+            other = make_pdf(path / "other.pdf", company=ISSUERS[1])
+            self.assertEqual(kb.add(other, filing_date="2025-04-02")["status"], "published")
             db = path / "sessions.sqlite"
             app = create_app(index_dir=kb.root, session_db=db, trace_dir=path / "traces",
                              feedback_dir=path / "feedback")

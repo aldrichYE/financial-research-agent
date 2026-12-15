@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -35,7 +36,7 @@ class KBValidationError(ValueError):
 
 _PHASES = ("pending", "validating", "parsing", "embedding", "indexing", "verifying")
 _FINAL = {"published", "noop_duplicate", "prepared"}
-_PARSE_SIGNATURE = "bm25-corpus-v1-prose800-table1200"
+_PARSE_SIGNATURE = "bm25-corpus-v2-prose800-table1200"
 _GOVERNANCE_FIELDS = ("report_version", "version_rank", "filing_date", "status", "supersedes_doc_id",
                       "deprecated_at", "deprecation_reason", "restatement_note")
 
@@ -180,6 +181,7 @@ def verify_snapshot_consistency(snapshot_dir, *, relocated_documents=None):
         physical = parse_pages(row.get("pages"))
         if (not doc or row.get("source") != doc["stored_pdf"] or row.get("source_file") != doc["stored_pdf"]
                 or row.get("source_sha256") != doc["source_sha256"] or row.get("company") != doc["company"]
+                or row.get("aliases", []) != doc.get("aliases", [])
                 or row.get("report_period") != doc["report_period"] or not physical
                 or min(physical) < 1 or max(physical) > pages[key]):
             raise KBValidationError(f"块与原 PDF 或物理页映射不闭合：{row.get('chunk_id')}")
@@ -289,8 +291,55 @@ class KnowledgeBase:
         return self._submit("init", from_index=str(source) if source else None, vector_backend=vector_backend,
                             embedding=embedding, qdrant_url=qdrant_url)
 
-    def add(self, pdf, *, filing_date=None, report_version="original", version_rank=None, job_id=None, candidate_only=False):
+    def upload_focus(self, session_id, version):
+        """Only the uploading session can inherit a newly published single-document focus."""
+        if not session_id or not version:
+            return None
+        pointer = _managed_pointer(self.root)
+        if not pointer or pointer.get("kb_version_id") != version or not pointer.get("job_id"):
+            return None
+        path = self._job_path(pointer["job_id"])
+        job = _read(path) if path.is_file() else {}
+        if job.get("options", {}).get("session_id") != str(session_id):
+            return None
+        docs = [item["doc_id"] for item in job.get("results", []) if item["status"] == "parsed"]
+        return docs[0] if len(docs) == 1 else None
+
+    @staticmethod
+    def validate_manifest(overrides, filenames):
+        allowed = {"company_override", "report_period_override", "aliases_override", "filing_date"}
+        if not isinstance(overrides, dict) or any(
+                not isinstance(row, dict) or set(row) - allowed for row in overrides.values()):
+            raise KBValidationError("manifest 须按 PDF 文件名提供元数据")
+        if set(overrides) - set(filenames):
+            raise KBValidationError("manifest 包含未上传的文件")
+
+    def add_batch(self, pdfs, *, manifest=None, skip_invalid=False, job_id=None, candidate_only=False,
+                  filing_date=None, session_id=None):
+        paths = []
+        for source in ([pdfs] if isinstance(pdfs, (Path, str)) else pdfs):
+            path = Path(source).expanduser().resolve()
+            if path.is_dir():
+                paths.extend(sorted(p for p in path.rglob("*") if p.is_file() and p.suffix.lower() == ".pdf"))
+            else:
+                paths.append(path)
+        if not paths:
+            raise KBValidationError("没有可入库的 PDF")
+        overrides = _read(Path(manifest)) if isinstance(manifest, (Path, str)) else manifest
+        overrides = {} if overrides is None else overrides
+        self.validate_manifest(overrides, (p.name for p in paths))
+        if any(len({p for p in paths if p.name == key}) > 1 for key in overrides):
+            raise KBValidationError("同名文件无法唯一匹配 manifest")
+        items = [{"pdf": str(p), "filing_date": filing_date, "report_version": "original",
+                  "version_rank": None, **overrides.get(p.name, {})} for p in paths]
+        return self._submit("add_batch", job_id=job_id, items=items, skip_invalid=skip_invalid, session_id=session_id,
+                            candidate_only=candidate_only)
+
+    def add(self, pdf, *, filing_date=None, report_version="original", version_rank=None, job_id=None,
+            candidate_only=False, company_override=None, report_period_override=None, aliases_override=None):
         return self._submit("add", job_id=job_id, pdf=str(Path(pdf).expanduser().resolve()), filing_date=filing_date,
+                            company_override=company_override, report_period_override=report_period_override,
+                            aliases_override=aliases_override,
                             report_version=report_version, version_rank=version_rank, candidate_only=candidate_only)
 
     def correct(self, pdf, *, supersedes_doc_id, filing_date, report_version="restated", version_rank=None, job_id=None, candidate_only=False):
@@ -466,6 +515,32 @@ class KnowledgeBase:
         if kind in {"add", "correct"}:
             report, new_chunks = self._parse(job, job_dir, catalog, stats)
             catalog[report["doc_id"]] = report
+        elif kind == "add_batch":
+            results = job["results"] = []
+            for index, item in enumerate(options["items"]):
+                folder = job_dir / f"item-{index}"
+                folder.mkdir(exist_ok=True)
+                entry = {"filename": Path(item["pdf"]).name}
+                results.append(entry)
+                try:
+                    report, rows = self._parse(job, folder, catalog, stats, item)
+                except _Duplicate as duplicate:
+                    entry.update(status="skipped_duplicate", doc_id=duplicate.doc_id)
+                    continue
+                except (ValueError, FileNotFoundError, pymupdf.FileDataError, TypeError) as error:
+                    detail = str(error) if isinstance(error, KBValidationError) else "PDF 或元数据无效"
+                    entry.update(status="skipped_invalid" if options["skip_invalid"] else "invalid", error=detail)
+                    if not options["skip_invalid"]:
+                        raise KBValidationError(f"{entry['filename']}: {detail}") from error
+                    continue
+                catalog[report["doc_id"]] = report
+                new_chunks.extend(rows)
+                entry.update(status="parsed", doc_id=report["doc_id"], company=report["company"])
+            job.pop("doc_id", None)
+            if not new_chunks:
+                if all(r["status"] == "skipped_duplicate" for r in results):
+                    raise _Duplicate(results[0]["doc_id"])
+                raise KBValidationError("无有效新增文档")
         elif kind == "deprecate":
             key = options["doc_id"]
             if key not in catalog or catalog[key]["status"] != "active":
@@ -601,15 +676,15 @@ class KnowledgeBase:
             raise KBValidationError("源索引文档台账与块元数据不一致")
         return catalog
 
-    def _parse(self, job, job_dir, catalog, stats):
-        options = job["options"]
+    def _parse(self, job, job_dir, catalog, stats, options=None):
+        options = options or job["options"]
         source = Path(options["pdf"])
         copy = job_dir / _name(source.name)
         if not copy.is_file():
             if source.suffix.lower() != ".pdf":
                 raise KBValidationError("知识库仅接收 PDF")
             source_hash = _file_hash(source)
-            if job["operation"] == "add":
+            if job["operation"] in {"add", "add_batch"}:
                 self._reject_duplicate(catalog, source_hash)
             temporary = job_dir / f".upload-{uuid4().hex}.tmp"
             shutil.copyfile(source, temporary)
@@ -620,7 +695,7 @@ class KnowledgeBase:
             os.replace(temporary, copy)
             _fsync_dir(job_dir)
         digest = _file_hash(copy)
-        if job["operation"] == "add":
+        if job["operation"] in {"add", "add_batch"}:
             self._reject_duplicate(catalog, digest)
         link = options.get("supersedes_doc_id")
         old = catalog.get(link) if link else None
@@ -632,13 +707,22 @@ class KnowledgeBase:
         fields = _metadata({"report_version": options["report_version"], "filing_date": options["filing_date"],
                             "version_rank": rank, "supersedes_doc_id": [link] if link else []}, None)
         self._persist(job, "parsing", stats=stats)
-        cache = self.root / ".parse_cache" / f"{digest}_{_PARSE_SIGNATURE}.json"
+        overrides = {k: options[k] for k in ("company_override", "report_period_override", "aliases_override")
+                     if options.get(k) is not None}
+        signature = hashlib.sha256(json.dumps(overrides, sort_keys=True).encode()).hexdigest() if overrides else ""
+        cache = self.root / ".parse_cache" / f"{digest}_{_PARSE_SIGNATURE}{signature}.json"
         if cache.is_file():
             parsed = _read(cache)
             stats["parse_cache_hits"] += 1
         else:
             stats["parse_calls"] += 1
-            report, chunks = bm25_corpus._report_chunks(copy, None, None, 800, 1200)
+            try:
+                report, chunks = bm25_corpus._report_chunks(
+                    copy, None, overrides.pop("company_override", None), 800, 1200, **overrides)
+            except ValueError as error:
+                raise KBValidationError("无法确认公司、报告期或 PDF 内容，请检查 company_override / report_period_override / aliases_override") from error
+            if not report.get("report_period"):
+                raise KBValidationError("缺失报告期，请指定 report_period_override")
             parsed = {"report": report, "chunks": chunks}
             _write(cache, parsed)
         report = parsed["report"]

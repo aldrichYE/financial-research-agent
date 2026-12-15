@@ -122,6 +122,33 @@ python scripts/evaluation/run_benchmark.py --index-dir "$KB" --kb-version "$KB_V
 - 远端 Qdrant 通过 `init --vector-backend qdrant --qdrant-url https://your-qdrant.example` 配置，密钥从 `QDRANT_API_KEY` 读取，版本使用独立集合。应为应用分配独立的受管库目录与访问凭据。
 - 空向量库可用 `--embedding deterministic` 运行零付费验收。该模式使用词项哈希。百炼索引新增或更正时，仅向量化缓存未命中的输入。若从纯 BM25 索引启用向量，请显式选择 `--embedding cloud` 或 `--embedding deterministic`。
 
+### 多市场批量入库与追问
+
+在「知识库管理」选择多份 PDF，或向已初始化的受管库提交目录和文件。批次继承库的向量后端。离线验收可先在新目录用 `init --vector-backend qdrant --embedding deterministic` 建库。
+
+```bash
+python scripts/retrieval/manage_kb.py --kb-root "$KB" add-batch reports/ extra.pdf --manifest overrides.json
+```
+
+前 10 页的可选文本用于识别发行人、报告期和证券简称或代码，支持简体、繁体及英文年报和美股 10-K、10-Q。扫描件需要已有文本层。自动识别不到公司或期间时拒绝入库。可选的 `overrides.json` 按文件名提供覆盖值，例如
+
+```json
+{
+  "extra.pdf": {
+    "company_override": "示例股份有限公司",
+    "report_period_override": {"start": "2024-10-01", "end": "2025-09-30"},
+    "aliases_override": ["示例", "EXM"],
+    "filing_date": "2025-11-12"
+  }
+}
+```
+
+自然年度也可填 `"2025"`。跨公司重名的别名须用全称消歧。单份 `add` 支持 `--company-override`、`--report-period-override` 和 `--aliases-override`。批量默认整体校验，重复内容标为 `skipped_duplicate`。任一文件无效时保留原发布指针及可恢复的任务、原件和缓存。加 `--skip-invalid` 可按文件跳过并查看 `results`。有效新增文件共用一次快照发布，索引、向量或事实校验失败仍阻止整个批次发布。
+
+FastAPI 的 `POST /v1/kb/documents/batch` 接收 multipart 重复字段 `files`，可附带 JSON 字符串 `manifest`、`skip_invalid`、`candidate_only` 和会话 `session_id`。沿用上传总量限制、Bearer 鉴权、审计及 `Idempotency-Key`，通过 `GET /v1/kb/jobs/{job_id}` 查看结果。同一会话在新版本只新增一份报告时可以用「这份财报」指代它。
+
+多轮问答在相同快照和披露截止日下承接追问。例如「比亚迪的业务范围是什么？」默认查最新有效年报中的实际主营业务，再选「第一个」「1和2」「都看看」或直接换题。「不用了」结束当前追问。「今年」「去年」按截止日或北京时间解析，「本期」按目标公司的最新有效报告解析。接口返回的 `follow_up` 可为空，选项查询也保留在 `follow_up_suggestions`。追问提示不作为答案证据。
+
 ## 历史时点与反馈回归
 
 页面侧栏的「截止时点」只使用当日或此前已经登记披露的有效报告。选择截止日时，缺少可核验披露日的报告会被排除。版本登记表按索引中的 `doc_id` 填写，可用 `documents` 包装。单个条目可填写 `report_version`、`version_rank`、`filing_date`、`status`、`supersedes_doc_id` 和 `restatement_note`。省略截止日及额外登记表时，既有无版本元数据的索引沿用原检索行为。

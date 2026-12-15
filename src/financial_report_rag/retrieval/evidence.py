@@ -260,6 +260,7 @@ def registered_documents(chunks: list[dict]) -> list[dict]:
             doc["version_metadata"] = version
         if company:
             doc["companies"].add(str(company))
+            doc["aliases"].update(chunk.get("aliases", ()))
             doc["aliases"].update((str(company), re.sub(r"(?:股份)?有限公司$", "", str(company))))
         key = str(meta.get("company_key") or "")
         if len(key) >= 3:
@@ -380,7 +381,7 @@ def assess_query_coverage(query: str, chunks: list[dict], *, inventory: list[dic
     # issuer must not become an unscoped query against other issuers.
     matched = initial["matched_companies"]
     excluded = set()
-    years = set(initial["covered_years"])
+    years = set(initial["requested_years"])
     for company in matched:
         documents = [doc for doc in inventory if company in doc["companies"]]
         requested_period = [doc for doc in documents
@@ -390,14 +391,14 @@ def assess_query_coverage(query: str, chunks: list[dict], *, inventory: list[dic
             excluded.update(doc["doc_id"] for doc in relevant)
     if not active and inventory:
         excluded.update(doc["doc_id"] for doc in inventory)
-    if excluded:
+    # The unfiltered inventory can guard against a missing issuer, but must
+    # never supply report dates or refusal text after the disclosure cutoff.
+    if excluded or set(matched) - set(current["matched_companies"]):
         cutoff = governance["as_of_date"]
         when = f"截至 {cutoff}" if cutoff else "按当前版本登记"
         current.update(allow_context=False, code="no_effective_report_version",
                        matched_companies=matched, requested_period=initial["requested_period"],
-                       message=f"{when}无可用于所问公司或期间的有效财报。已排除版本：{'、'.join(sorted(excluded))}。")
-    elif not initial["allow_context"]:
-        current.update(allow_context=False, code=initial["code"], message=initial["message"])
+                       message=f"{when}无可用于所问公司或期间的有效财报。")
     return current
 
 

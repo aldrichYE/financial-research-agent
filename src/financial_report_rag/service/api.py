@@ -119,6 +119,7 @@ ROUTE_AUTH_POLICY: dict[tuple[str, str], str] = {
     ("GET", "/v1/kb/versions"): "api_token",
     ("GET", "/v1/kb/graph/summary"): "api_token",
     ("POST", "/v1/kb/diff"): "api_token",
+    ("POST", "/v1/kb/documents/batch"): "api_token",
     ("POST", "/v1/kb/documents"): "api_token",
     ("POST", "/v1/kb/deprecate"): "api_token",
     ("POST", "/v1/kb/rollback"): "api_token",
@@ -145,7 +146,7 @@ _OPENAPI_DOC_PATHS = {"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc
 _KEY_PATTERN = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 _WRITE_POSTS = {
     "/v1/sessions", "/v1/feedback",
-    "/v1/kb/documents", "/v1/kb/deprecate", "/v1/kb/rollback", "/v1/kb/jobs/{job_id}/resume",
+    "/v1/kb/documents/batch", "/v1/kb/documents", "/v1/kb/deprecate", "/v1/kb/rollback", "/v1/kb/jobs/{job_id}/resume",
     "/v1/ops/feedback/promote", "/v1/ops/gc", "/v1/ops/samples/export", "/v1/ops/gates/evaluate",
     "/v1/ops/rollout/start", "/v1/ops/rollout/promote", "/v1/ops/rollout/rollback", "/v1/ops/rollout/evaluate",
     "/v1/memory/profiles/{profile_id}/proposals",
@@ -439,7 +440,7 @@ class _UploadLimit:
         self.max_bytes = max_bytes + 64 * 1024
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope["path"] != "/v1/kb/documents":
+        if scope["type"] != "http" or scope["path"] not in {"/v1/kb/documents", "/v1/kb/documents/batch"}:
             await self.app(scope, receive, send)
             return
         consumed = 0
@@ -528,6 +529,8 @@ def _projection(result, execution, request_id, rewrite, session_id, payload):
         gaps = ["已核验资料只覆盖问题的一部分。"]
         if broad:
             gaps.extend(broad["missing_coverage"])
+        gaps.extend(f"当前有效报告未覆盖{year}年。" for year in
+                    (execution or {}).get("coverage", {}).get("uncovered_years", []))
         display = signed + "\n\n" + "\n".join(gaps)
     elif status == "not_found" and (pre_eval or {}).get("action") == "short_circuit_insufficient":
         display, gaps = result["answer"], result["missing"]
@@ -551,7 +554,7 @@ def _projection(result, execution, request_id, rewrite, session_id, payload):
         **({"pre_generation_eval": pre_generation_summary(pre_eval)} if pre_eval else {}),
         **{key: result[key] for key in ("context_mode", "profile_id", "memory_applied", "effective_as_of_date",
                                        "display_amounts", "recap", "clarification", "broad_query",
-                                       "follow_up_suggestions", "assumed_defaults") if key in result},
+                                       "follow_up", "follow_up_suggestions", "assumed_defaults") if key in result},
         "missing": gaps,
         "retrieval_mode_actual": receipt.get("retrieval_mode_actual"),
         "graph_mode_requested": result.get("graph_mode_requested", "off"),
@@ -712,7 +715,7 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
                 if (len(keys) != 1 or not _KEY_PATTERN.fullmatch(key) or _clean_feedback(key) != key
                         or (token and token in key) or (api_key and api_key in key)):
                     _reject(400, "invalid_idempotency_key")
-                if self.path == "/v1/kb/documents":
+                if self.path in {"/v1/kb/documents", "/v1/kb/documents/batch"}:
                     # FastAPI reuses this Request's cached form. Close it even on early replay.
                     async with request.form() as form:
                         digest = await run_in_threadpool(_form_fingerprint, form)
@@ -871,7 +874,8 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
                 context = {}
                 if mode != "stateless":
                     board = working.get(session_id) if use_session else {}
-                    context.update(documents=retriever.documents,
+                    context.update(upload_doc_id=kb.upload_focus(session_id, identity.get("kb_version_id")),
+                                   documents=retriever.documents,
                                    history=[t for t in turns if t.get("kb_version_id") == identity.get("kb_version_id")],
                                    constraints=board.get("session_constraints", {}),
                                    findings=board.get("pinned_findings", []))
@@ -1398,6 +1402,28 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
         except (OSError, RuntimeError):
             _reject(503, "index_unavailable")
         return _safe_snapshot({"request_id": request.state.request_id, **result})
+
+    @app.post("/v1/kb/documents/batch", status_code=202)
+    def upload_batch(files: list[UploadFile], request: Request, manifest: str = Form("{}"),
+                     skip_invalid: bool = Form(False), candidate_only: bool = Form(False),
+                     session_id: str | None = Form(None)):
+        require_kb()
+        if session_id is not None and sessions.get_session(session_id) is None:
+            _reject(404, "not_found")
+        if sum(file.size or 0 for file in files) > jobs.max_upload_bytes:
+            _reject(413, "upload_too_large")
+        before = kb_pointer_summary()
+        try:
+            overrides = json.loads(manifest)
+            KnowledgeBase.validate_manifest(overrides, (file.filename for file in files))
+            receipt = jobs.submit_batch(files, manifest=overrides, skip_invalid=skip_invalid,
+                                        candidate_only=candidate_only, session_id=session_id)
+        except UploadError as error:
+            _reject(413 if error.code == "upload_too_large" else 422, error.code)
+        except ValueError:
+            _reject(422, "invalid_request")
+        return audit_queued_job(request, "add_batch", before, receipt, count=len(files),
+                                skip_invalid=skip_invalid, candidate_only=candidate_only)
 
     @app.post("/v1/kb/documents", status_code=202)
     def upload_document(file: UploadFile, request: Request, operation: Literal["add", "correct"] = Form("add"),

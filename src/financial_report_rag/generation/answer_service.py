@@ -19,6 +19,11 @@ from financial_report_rag.retrieval.snapshot_leases import lease_managed_answer
 from .calculator import calculate, parse_decimal
 from .citation_verifier import CitationVerifier, _anchored_numbers, literal_text_is_present, reference_number
 from ..facts.dag_ir import PlannerMode
+from ..retrieval.query_rewrite import (
+    BUSINESS, LATEST, calendar_years, extract_broad_slots, implicit_subject, valid_periods,
+)
+from ..retrieval.bm25_store import narrative_terms
+from ..retrieval.evidence import assess_query_coverage
 from .fact_answer import (FACT_PROTOCOL, NUMBER, UNIT, canonical_unit, compact, company_key, metric_text,
                           metric_years, ref_number, validate_facts)
 from .context_formatter import render_context_text
@@ -530,6 +535,12 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
         result["messages"][0]["content"] += "\n" + FACT_PROTOCOL
     else:
         result["messages"] = build_grounded_answer_messages(query, fmt.text, broad_query=broad)
+        if BUSINESS.search(query):
+            result["messages"][0]["content"] += "\n业务范围按报告期内实际主营业务回答，不得以注册经营范围替代。"
+        if coverage.get("follow_up_topics"):
+            result["messages"][0]["content"] += "\n逐项核验各子问题，并分别给出原文引文。证据不足的子项须逐项列入缺口。"
+        if not dry_run and coverage.get("uncovered_years"):
+            result["messages"][0]["content"] += f"\n仅回答可核验部分，以下年份没有报告，须列为缺口：{coverage['uncovered_years']}。"
     if dry_run:
         result["answer"] = "当前为 dry-run，仅展示检索证据与提示词。"
         return result
@@ -569,7 +580,8 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
             raise ValueError("模型输出被截断或未正常结束")
         data = json.loads(choice.message.content)
         if not legacy:
-            verify_fact_metadata = _broad_fact_verifier(fmt, coverage) if broad else None
+            strict = broad or coverage.get("follow_up_topics") or coverage.get("scope_bound") or coverage.get("uncovered_years")
+            verify_fact_metadata = _broad_fact_verifier(fmt, coverage) if strict else None
             _apply_grounded_answer(result, data, query, sources, fmt.references,
                                    verify_fact_metadata=verify_fact_metadata)
             if broad and broad["missing_coverage"]:
@@ -593,6 +605,140 @@ def answer_from_evidence(query, question_type, execution, *, client_factory, dry
         reason = str(exc) if type(exc) is ValueError else "返回格式无法解析或引用无效"
         return _error(result, "validation", f"模型输出未通过核验：{reason}。", exc)
     return result
+
+
+def _scope_query(query, coverage, cutoff):
+    """Resolve report defaults only from eligible, single-owner documents."""
+    documents = coverage.get("documents", [])
+    matched = coverage.get("matched_companies", [])
+    owners = {name for row in documents for name in row["companies"]}
+    defaults = []
+    if not matched and len(owners) == 1 and implicit_subject(query) and coverage.get("allow_context"):
+        matched = list(owners)
+        query = f"{matched[0]} {query}"
+        defaults.append(f"当前库仅有一家有效公司，按{matched[0]}回答")
+    if len(matched) != 1:
+        return query, defaults, None
+    periods = valid_periods(documents, matched[0])
+    slots, _ = extract_broad_slots(query)
+    chosen = None
+    latest = LATEST.search(query)
+    narrative = narrative_terms(query)
+    if periods and not slots["year"] and (latest or narrative or slots["metric"] and not re.search(
+            r"近|过去|连续|历年|排名|最高|最低|年度间", query)):
+        annual = [key for key in periods if key.endswith("年")]
+        choices = list(periods) if latest and latest[0] != "最新一年" else annual
+        if choices:
+            ends = {doc["doc_id"]: doc["periods"][0][1] for doc in documents if doc.get("periods")}
+            chosen = max(choices, key=lambda k: max(ends[d] for d in periods[k]))
+            prefix = f"截至 {cutoff}，" if cutoff else ""
+            defaults.append(prefix + ("按最新有效报告" if latest else "未指定年份，默认使用最新有效报告") + f"（{chosen}）")
+            query = LATEST.sub(chosen, query) if latest else f"{query.rstrip('？?')} {chosen}"
+    if BUSINESS.search(query):
+        defaults.append("默认按报告期内实际主营业务口径回答")
+    if not chosen and len(slots["year"]) == 1 and (narrative or "展望" in query or "收入结构" in query):
+        chosen = slots["year"][0]
+    return query, defaults, periods.get(chosen)
+
+
+def _attach_follow_up(result, query, coverage, defaults, cutoff, rewrite, *, research_intent=None):
+    """Offer only registered alternatives after citation and calculation verification."""
+    result["follow_up"] = None
+    result.setdefault("follow_up_suggestions", [])
+    broad = result.get("broad_query") or {}
+    notes = list(dict.fromkeys([*defaults, *result.get("assumed_defaults", []), *broad.get("assumed_defaults", [])]))
+    result["assumed_defaults"] = notes
+    status = result["status"]
+    if notes and not broad and status in {"answered", "partial", "dry_run"}:
+        result["answer_scope_note"] = "\n".join(notes)
+        result["answer"] += "\n\n" + result["answer_scope_note"]
+    companies = coverage.get("matched_companies", [])
+    if len(companies) != 1 or result.get("clarification") or status == "error":
+        return
+    company = companies[0]
+    periods = valid_periods(coverage.get("documents", []), company)
+    if not periods:
+        return
+    slots, _ = extract_broad_slots(query)
+    annual = sorted(k for k in periods if k.endswith("年"))
+    covered = [k for k in slots["year"] if k in periods]
+    outside = coverage.get("code") in {"outside_registered_report_periods", "no_effective_report_version"}
+    gap = outside or bool(coverage.get("uncovered_years")) or status == "partial"
+    focus = covered or annual[-1:] or sorted(periods)[-1:]
+    period = focus[-1]
+    selected = rewrite.get("selected_topics", [])
+    scope = "母公司口径" if "母公司口径" in slots["scope"] else "合并口径"
+    subject = f"{company} {period}{scope}"
+    principal = bool(BUSINESS.search(query) or "实际主营业务" in query)
+    answered = list(rewrite.get("answered_topics", []))
+    if status in {"answered", "partial"} and result.get("references"):
+        if status == "answered":
+            answered.extend(selected)
+            labels = {item["label"] for item in result.get("facts", []) if item.get("label")}
+            if "营业收入" in labels:
+                answered.append("revenue")
+            if labels.intersection({"归母净利润", "归属于母公司所有者的净利润"}):
+                answered.append("profit")
+            if any("毛利率" in item.get("label", "") for item in result.get("calculations", [])):
+                answered.append("profitability")
+        if principal and status == "answered":
+            answered.append("principal_business")
+    options = []
+
+    def offer(topic, label, question, *keywords):
+        if topic in answered or topic in selected or len(options) >= 4:
+            return
+        options.append({"ordinal": len(options)+1, "label": label, "query": question,
+                        "topic": topic, "keywords": list(keywords)})
+
+    if gap:
+        reason = "partial_answer" if status == "partial" else "coverage_gap_alternative"
+        metric = "、".join(slots["metric"]) or ("实际主营业务" if principal else "经营情况")
+        if status == "partial" and len(annual) >= 2 and slots["metric"]:
+            focus = annual[-2:]
+            label = f"{'与'.join(focus)}{metric}对比"
+            offer("comparison", label, f"{company} {'与'.join(focus)}{scope}{metric}分别是多少？", "对比", "同比")
+        elif outside or coverage.get("uncovered_years"):
+            offer("principal_business" if principal else "latest", f"改查{period}{metric}",
+                  f"{subject}{metric}是什么？", "最新", "改查")
+        offer("outlook", f"{period}未来发展与经营展望", f"{subject}报告披露的未来发展计划与经营展望是什么？", "未来", "展望", "计划")
+    elif status == "not_found":
+        return
+    elif principal or "principal_business" in answered:
+        reason = "business_scope_default"
+        offer("registered_business_scope", "工商注册经营范围", f"{subject}报告披露的工商注册经营范围是什么？",
+              "工商", "注册", "经营范围", "营业执照")
+        offer("revenue_breakdown", "分产品/分地区收入结构", f"{subject}营业收入按产品和地区的收入结构如何？",
+              "收入结构", "分产品", "分地区", "收入构成")
+        earnings = "归母净利润" if scope == "合并口径" else "净利润"
+        offer("profitability", "盈利能力与毛利率变化", f"{subject}营业收入、{earnings}及毛利率变化如何？",
+              "盈利能力", "盈利", "利润", "毛利率")
+    elif broad or notes:
+        reason = "broad_overview" if broad else "assumed_defaults"
+        if "营业收入" not in slots["metric"]:
+            offer("revenue", "营业收入", f"{subject}营业收入是多少？", "营收")
+        if "归母净利润" not in query and "母公司口径" not in scope:
+            offer("profit", "归母净利润", f"{subject}归母净利润是多少？", "利润")
+    else:
+        result["follow_up_suggestions"] = []
+        return
+    result["follow_up_suggestions"] = [option["query"] for option in options]
+    if not options:
+        return
+    prompt = f"{company}（{period}）还有以下可选方向，想继续看哪一项？" if not gap else "如需继续，可以改查以下已登记报告。"
+    # Never export model-provided missing labels or draft text via the session/SSE card.
+    gaps = [f"{year}年没有有效报告" for year in coverage.get("uncovered_years", [])]
+    if layer := result.get("fact_layer"):
+        gaps.extend(item["message"] for item in layer.get("coverage_gaps", []) if item.get("message"))
+    if gap and not gaps:
+        gaps.append("所问期间没有有效报告" if outside else "已核验资料只覆盖问题的一部分")
+    result["follow_up"] = {
+        "active": True, "prompt": prompt, "options": options, "reason": reason,
+        "answered_topics": list(dict.fromkeys(answered)), "pending_gaps": list(dict.fromkeys(gaps)),
+        "assumed_defaults": notes, "research_intent": research_intent,
+        "context_snapshot": {"companies": companies, "periods": focus, "as_of_date": cutoff,
+                             "statement_scope": "parent" if scope.startswith("母") else "consolidated"},
+    }
 
 
 @lease_managed_answer
@@ -637,6 +783,10 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
         query = session_rewrite["standalone_query"]
         if progress:
             progress("rewrite", "applied" if session_rewrite["rewritten"] else "skipped")
+    query, changes = calendar_years(query, as_of_date)
+    if changes:
+        observation["calendar_years"] = changes
+    scope_coverage, scope_notes, bound_ids = {}, [], None
     session_background = memory.session_background if memory is not None else ""
 
     def with_display(result):
@@ -755,6 +905,17 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
             result["assumed_defaults"] = defaults["assumed_defaults"]
             if defaults["follow_up_suggestions"]:
                 result["follow_up_suggestions"] = defaults["follow_up_suggestions"]
+        if (not result.get("fact_layer") and scope_coverage.get("uncovered_years")
+                and result["status"] in {"answered", "partial"}):
+            for year in scope_coverage["uncovered_years"]:
+                message = f"当前有效报告未覆盖{year}年。"
+                if message not in result["missing"]:
+                    result["missing"].append(message)
+                    result["answer"] += "\n\n" + message
+            result["status"] = "partial"
+        # Preserve the legacy evidence-only dry-run record when there is no conversation or default.
+        if not dry_run or session_rewrite is not None or scope_notes or index_identity.get("kb_version_id"):
+            _attach_follow_up(result, query, scope_coverage, scope_notes, as_of_date, session_rewrite or {})
         result.update(snapshot_trace_fields(index_identity))
         if rollout_bucket is not None:
             result["rollout_bucket"] = rollout_bucket
@@ -774,10 +935,36 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
         kwargs = RoutedRetrieverConfig(index_dir=index_identity["index_dir"])
         return retriever_factory(kwargs) if retriever_factory else RoutedRetriever(kwargs)
 
+    def apply_scope(initial):
+        nonlocal query, scope_coverage, scope_notes, bound_ids
+        scope_coverage = initial
+        query, scope_notes, bound_ids = _scope_query(query, initial, as_of_date)
+        if session_rewrite is not None and query != session_rewrite["standalone_query"]:
+            session_rewrite.update(standalone_query=query, rewritten=True)
+            slots = session_rewrite["resolved_slots"]
+            slots["year"] = extract_broad_slots(query)[0]["year"]
+            slots["company"] = list(CompanyDirectory(initial["documents"]).match_query(query).companies)
+
+    if index_identity.get("snapshot_dir") and (not memory or not memory.shortcut or
+                                               memory.shortcut["code"] == "outside_registered_report_periods"):
+        from ..service.context_mode import _read_identity_documents
+        try:
+            rows = _read_identity_documents(index_identity)
+            if rows:
+                initial = assess_query_coverage(query, rows, as_of_date=as_of_date, version_registry=version_registry,
+                                                version_metadata={"documents": {doc["doc_id"]: doc for doc in rows}})
+                apply_scope(initial)
+        except (ValueError, OSError) as exc:
+            return finish(_error(_base_result(query, question_type, index_identity), "fact_layer",
+                                 "无法读取或核对当前快照的财报登记。", exc), None)
     if memory is not None and memory.shortcut is not None:
         shortcut = dict(memory.shortcut)
         code = shortcut.pop("code")
-        observation.update(query=query, coverage={"allow_context": False, "code": code})
+        boundary = {"allow_context": False, "code": code}
+        if code == "outside_registered_report_periods" and scope_coverage.get("allow_context") is False:
+            boundary = scope_coverage
+            shortcut.update(answer=boundary["message"], missing=[boundary["message"]])
+        observation.update(query=query, coverage=boundary)
         result = _base_result(query, question_type, index_identity)
         result.update(shortcut)
         return finish(result, None)
@@ -788,7 +975,9 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
         cache_namespace = (state["context_mode"], session_id, state.get("profile_id"))
     try:
         structured = None
-        if use_fact_layer:
+        if (use_fact_layer and not narrative_terms(query) and "经营展望" not in query
+                and "收入结构" not in query and scope_coverage.get("company_match_status") != "ambiguous"
+                and not (scope_coverage and not scope_coverage.get("matched_companies") and implicit_subject(query))):
             structured = run_fact_query(index_identity, query, question_type, as_of_date=as_of_date,
                                         version_registry=version_registry, cache_namespace=cache_namespace,
                                         planner_mode=planner_mode)
@@ -836,6 +1025,21 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
         classify_started = time.perf_counter()
         coverage = assess_retriever_coverage(retriever, query.strip(), as_of_date=as_of_date,
                                              version_registry=version_registry)
+        if not scope_coverage:
+            previous_query = query
+            apply_scope(coverage)
+            if query != previous_query:
+                coverage = assess_retriever_coverage(retriever, query, as_of_date=as_of_date,
+                                                     version_registry=version_registry)
+        scope_coverage = coverage
+        selected = (session_rewrite or {}).get("selected_topics", [])
+        if len(selected) > 1 and len(selected) == len(query.split("；")):
+            coverage["follow_up_topics"] = selected
+        if bound_ids and len(coverage.get("matched_companies", [])) == 1:
+            owner = coverage["matched_companies"][0]
+            ids = sorted(set(bound_ids).intersection(coverage.get("matched_doc_ids", [])))
+            if ids:
+                coverage.update(matched_doc_ids=ids, matched_company_doc_ids={owner: ids}, scope_bound=True)
         analysis = analyze_broad_query(query, coverage, question_type=question_type)
         if question_type == "auto":
             if analysis.mode == "broad_overview":
@@ -844,6 +1048,8 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
                 question_type = "compare" if len(coverage.get("matched_company_doc_ids", {})) >= 2 else "fact"
         classify_ms = (time.perf_counter() - classify_started) * 1000
         if clarification := analysis.clarification:
+            if calendar := (session_rewrite or {}).get("calendar_years") or changes:
+                clarification["calendar_years"] = calendar
             coverage = {**coverage, "allow_context": False, "code": clarification["code"],
                         "message": clarification["prompt"]}
             config = getattr(retriever, "config", None)

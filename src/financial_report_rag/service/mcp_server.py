@@ -51,7 +51,7 @@ _TOOL_ERRORS = {
     "internal_error": "服务未能完成本次查询。",
 }
 _COVERAGE_FIELDS = ("code", "allow_context", "matched_companies", "requested_years", "uncovered_years")
-_QUERY_NOTES = ("clarification", "broad_query", "follow_up_suggestions", "assumed_defaults")
+_QUERY_NOTES = ("clarification", "broad_query", "follow_up", "follow_up_suggestions", "assumed_defaults")
 _FACT_FIELDS = ("status", "answer", "facts", "calculations", "missing", "references", "fact_layer")
 
 _Version = Annotated[str, Field(max_length=80, pattern=f"^{KB_VERSION_RE.pattern}$")]
@@ -288,6 +288,7 @@ class FinancialRagMCPServer:
             **{key: result[key] for key in ("status", "question_type", "kb_version_id", "run_id")},
             **{key: result[key] for key in ("clarification", "broad_query") if key in result},
             **({"pre_generation_eval": pre_generation_summary(pre_eval)} if pre_eval else {}),
+            "follow_up": result.get("follow_up"),
             "follow_up_suggestions": result.get("follow_up_suggestions", []),
             "assumed_defaults": result.get("assumed_defaults", result.get("broad_query", {}).get("assumed_defaults", [])),
             "coverage": {key: coverage.get(key) for key in _COVERAGE_FIELDS},

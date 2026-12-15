@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import asdict, dataclass, field
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 from ..data.company_identity import CompanyDirectory
 from ..facts.metric_registry import (
@@ -15,7 +15,7 @@ from ..facts.metric_registry import (
     METRIC_LABELS,
     RANK_INTENT_RE as _RANK,
 )
-from .bm25_store import _ACCOUNT_CAPTIONS, expand_bm25_query
+from .bm25_store import _ACCOUNT_CAPTIONS, expand_bm25_query, narrative_terms
 from .evidence import _report_routing, _report_year_mentions
 
 # High-confidence financial & issuer typos. Never alters numbers, periods, or valid terms.
@@ -137,6 +137,59 @@ _SCOPES = ("合并口径", "母公司口径")
 _SLOT_LABELS = {"company": "公司", "year": "年份或报告期间", "metric_or_topic": "指标或分析主题"}
 
 
+LATEST = re.compile(r"最新一年|最近一期|最新财报|本期(?!金额|发生额)")
+CALENDAR = re.compile(r"今年|当年|去年|上年(?!同期|度|末)")
+BUSINESS = re.compile(r"业务范围|業務範圍|(?<!registered )business scope", re.I)
+
+
+def calendar_years(query, cutoff):
+    year = int(str(cutoff)[:4]) if cutoff else datetime.now(timezone(timedelta(hours=8))).year
+    changes = []
+    # In a dated report comparison, 上年/当年 are anaphoric, not a request for today's year.
+    anchored = any(_report_year_mentions(query))
+
+    def expand(hit):
+        if anchored and (hit[0] == "上年" and query[:hit.start()].endswith(("比", "较"))
+                         or hit[0] == "当年" and not query[:hit.start()].endswith(("和", "与", "、"))):
+            return hit[0]
+        value = str(year - int(hit[0] in {"去年", "上年"})) + "年"
+        changes.append({"from": hit[0], "to": value})
+        return value
+    return CALENDAR.sub(expand, query), changes
+
+
+def implicit_subject(query):
+    """Do not assign an unfamiliar issuer to a default company."""
+    _, residue = extract_broad_slots(query)
+    if _RANK.search(query) or _AMOUNT.search(query) or _MARKET.search(query) or _UNIVERSE.search(query):
+        return False
+    for word in sorted(narrative_terms(query), key=len, reverse=True):
+        residue = re.sub(re.escape(word), "", residue, flags=re.I)
+    residue = re.sub(r"其(?!他|中)|它|本公司|该公司|这份(?:财报|年报|报告)|这家(?:公司)?|我想看|想了解|有哪些|主要|那|收入结构|未来|发展|经营计划|风险因素|第[一二三四]个|都看看|未来的吧|^[1-4](?:和[1-4])?$", "", LATEST.sub("", residue))
+    return bool(query.strip() and not broad_slot_residue(residue))
+
+
+def valid_periods(documents, company):
+    periods = {}
+    for doc in documents:
+        if doc.get("companies") != [company]:
+            continue
+        start, end = _registered_period(doc)
+        if not start or not end:
+            continue
+        annual = (date.fromisoformat(end) - date.fromisoformat(start)).days >= 360
+        marker = "" if annual else {"03-31": "Q1", "06-30": "上半年" if start.endswith("01-01") else "Q2",
+                                   "09-30": "Q3", "12-31": "Q4"}.get(end[5:])
+        if marker is not None:
+            periods.setdefault(end[:4]+"年"+marker, []).append(doc["doc_id"])
+    return periods
+
+
+def pure_narrative(query):
+    return bool(narrative_terms(query) and not (_METRIC_PATTERN.search(query) or _NARROW.search(query)
+                or re.search(r"收入|利[润潤]|成本|金额|金額|多少|占比|比率|盈利|revenue|profit|margin|ratio|amount|cost", query, re.I)))
+
+
 def extract_broad_slots(query: str) -> tuple[dict, str]:
     """Extract explicit slots and keep unrecognized words for caller-side guards."""
     query = unicodedata.normalize("NFKC", query)
@@ -234,7 +287,7 @@ def _period_documents(documents, periods):
 
 def _clarification(slots, documents, companies, years, *, ambiguous=False):
     missing = ["company"]
-    if not slots["year"]:
+    if not slots["year"] and not slots.get("pending_query"):
         missing.append("year")
     if not slots["metric"] and not slots["broad_topic"]:
         missing.append("metric_or_topic")
@@ -310,7 +363,11 @@ def analyze_broad_query(query: str, coverage: dict, *, question_type="auto") -> 
         return BroadQueryAnalysis()
     if not matched and companies and not universe_mentioned:
         ambiguous = coverage.get("company_match_status") == "ambiguous"
-        if ambiguous or (coverage.get("allow_context", True) and query.strip() and not broad_slot_residue(residue)):
+        if ambiguous or implicit_subject(query) or narrative_terms(query) or (
+                coverage.get("allow_context", True) and query.strip() and not broad_slot_residue(residue)):
+            if narrative_terms(query) or LATEST.search(query) or re.search("收入结构|经营计划|展望", query):
+                slots["broad_topic"] = next(iter(narrative_terms(query)), None)
+                slots["pending_query"] = query if implicit_subject(query) else slots["broad_topic"] or "经营表现"
             years = sorted({int(end[:4]) for doc in documents for _, end in doc.get("periods", ())
                             if end and end[:4].isdigit()})
             return BroadQueryAnalysis("clarification_needed",
@@ -424,7 +481,10 @@ def plan_query(query: str, coverage: dict, kind: str) -> QueryRewritePlan:
     if broad is None:
         analysis = analyze_broad_query(query, coverage, question_type=kind)
         broad = analysis.metadata()
-    if broad["mode"] == "broad_overview":
+    if coverage.get("follow_up_topics") and len(companies) == 1:
+        subqueries = [Subquery(topic, expand_bm25_query(part), companies[0])
+                      for topic, part in zip(coverage["follow_up_topics"], query.split("；"), strict=True)]
+    elif broad["mode"] == "broad_overview":
         subqueries = [Subquery(**sub) for sub in broad["expanded_subqueries"]]
     elif kind == "compare" and len(companies) >= 2:
         directory = CompanyDirectory(coverage.get("documents", []))

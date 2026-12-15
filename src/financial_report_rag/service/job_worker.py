@@ -37,12 +37,12 @@ def execute_job(kb, job_id):
         result = {"status": "published", "kb_version_id": result["kb_version_id"]}
     elif engine_job(kb.root, job_id) is not None:
         result = kb.resume(job_id)
-    elif operation in {"add", "correct", "deprecate"}:
+    elif operation in {"add", "add_batch", "correct", "deprecate"}:
         result = getattr(kb, operation)(**row["options"], job_id=job_id)
     else:
         raise ValueError("unsupported operation")
     _write(receipt, {**row, "status": result["status"], "kb_version_id": result.get("kb_version_id"),
-                     "stats": result.get("stats"), "failed_phase": result.get("failed_phase"),
+                     "results": result.get("results"), "stats": result.get("stats"), "failed_phase": result.get("failed_phase"),
                      "doc_id": result.get("doc_id")})
 
 
