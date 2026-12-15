@@ -45,6 +45,109 @@ def answer(payload, *, query=QUERY, body=BODY):
     return answer_from_evidence(query, "fact", execution(body), client_factory=lambda: client)
 
 
+class ProseFactTests(unittest.TestCase):
+    def answer(self, source, label, value, *, neighbor=None, query="比亚迪2025年业务范围和经营展望", **fields):
+        evidence = execution(source)
+        if neighbor:
+            current = evidence["formatted"].contexts[0]
+            current.doc_id = "byd"
+            contexts = [current, neighbor]
+            evidence["formatted"] = FormattedContexts(render_context_text(contexts),
+                                                       [context_reference(c) for c in contexts], contexts)
+        evidence["coverage"].update(scope_bound=True, documents=[
+            {"doc_id": "byd", "sources": ["report.pdf"], "companies": ["比亚迪股份有限公司"],
+             "aliases": ["比亚迪"], "periods": [("2025-01-01", "2025-12-31")]}])
+        item = {"label": label, "value": value, "unit": "", "quote": source, "ref": 3,
+                "company": "比亚迪", "period": "2025年", "scope": "未注明", **fields}
+        response = receipt({"status": "answered", "facts": [item]})
+        return answer_from_evidence(query, "fact", evidence,
+                                    client_factory=lambda: SimpleNamespace(generate_response=lambda *a, **k: response))
+
+    def test_descriptive_label_is_not_a_claim_and_quote_keeps_negation(self):
+        for label, quote, value in [
+            ("技术路线展望", "以技术为根、以出海为引擎，奋力向高生长。", "以技术为根、以出海为引擎"),
+            ("已进入海外市场", "公司尚未进入海外市场。", "进入海外市场"),
+        ]:
+            with self.subTest(label=label):
+                result = self.answer(quote, label, value)
+                self.assertEqual(result["status"], "answered", result["missing"])
+                self.assertIn(quote, result["answer"])
+                self.assertNotIn(label, result["answer"])
+                self.assertEqual(result["references"][0]["pages"], [12])
+
+    def test_dates_identifiers_and_quoted_strategy_names_are_not_amounts(self):
+        scope = "2017 年5 月18 日公司经营范围变更为：3D 眼镜、关键零件的研发、自有物业租赁（宝荷路3001 号）。"
+        strategy = "本集团将通过“7+4”全市场战略推动新能源汽车的全方位拓展"
+        for text, period in [(scope, "2017年5月18日"), (strategy, "2025年度")]:
+            with self.subTest(period=period):
+                result = self.answer(text, "业务说明", text, period=period)
+                self.assertEqual(result["status"], "answered", result["missing"])
+                self.assertEqual(result["facts"][0]["value"], text)
+        repeated = self.answer(strategy, strategy, strategy)
+        self.assertEqual(repeated["answer"].count(strategy), 1)
+        for text in (scope + "全年实现销售额5亿元。", strategy + "，计划增长20%。"):
+            self.assertEqual(self.answer(text, "业务说明", text)["status"], "not_found")
+        self.assertEqual(self.answer(scope, "业务说明", "3001")["status"], "not_found")
+
+    def test_outlook_year_is_not_a_new_financial_period(self):
+        quote = "我们将充分利用两个市场、两种资源，携手全球产业链伙伴。"
+        prefix = "二零二六年，是规划开局之年。"
+        def ask(page=12, doc="byd", intro=prefix, **fields):
+            neighbor = FormattedContext(4, "report.pdf", [page], "d", 0.8, intro, doc_id=doc)
+            return self.answer(quote, "全球化计划", quote, period="2026年度", neighbor=neighbor, **fields)
+
+        result = ask()
+        self.assertEqual(result["status"], "answered", result["missing"])
+        self.assertEqual(result["facts"][0]["period"], "2025年报")
+        self.assertIn("展望原文", result["answer"])
+        self.assertNotIn("2026年度", result["answer"])
+        for changes in ({"page": 13}, {"doc": "other"}, {"intro": "二零二七年"},
+                        {"query": "比亚迪2025年主要业务"}, {"unit": "亿元"}, {"scope": "母公司", "company": "上汽"}):
+            with self.subTest(changes=changes):
+                self.assertEqual(ask(**changes)["status"], "not_found")
+
+    def test_descriptive_facts_still_require_matching_evidence(self):
+        text = "公司主要从事汽车制造。"
+        wrong_topic = self.answer(text, "业务概况", "汽车制造", query="比亚迪2025年营业收入是多少？")
+        self.assertEqual(wrong_topic["status"], "not_found")
+        for changes in ({"company": "上汽集团"}, {"period": "2024年"}, {"unit": "亿元"},
+                        {"ref": 2}, {"quote": "公司只从事汽车制造。"}, {"value": "航空制造"},
+                        {"scope": "母公司", "quote": text}):
+            with self.subTest(changes=changes):
+                source = "合并利润表\n" + text if "scope" in changes else text
+                fact = {"label": "业务概况", "value": "汽车制造", **changes}
+                result = self.answer(source, **fact)
+                self.assertEqual(result["status"], "not_found", result["answer"])
+                self.assertFalse(result["references"])
+
+    def test_numeric_phrases_and_rows_cannot_bypass_metric_checks(self):
+        source = "全年公司实现合并营业总收入6562.4 亿元，同比增长4.6%。"
+        for text, label, value in [
+            (source, "主营业务收入", "6562.4 亿元"),
+            (source, "归母净利润增速", "4.6%"),
+            (source, "归母净利润", "6562.4"),
+            ("营业收入达到十亿元。", "归母净利润", "十亿元"),
+            ("公司未披露产能。", "营业收入", "未披露"),
+            ("| 主要业务 | 汽车制造 |", "注册范围", "汽车制造"),
+        ]:
+            with self.subTest(value=value):
+                result = self.answer(text, label, value)
+                self.assertEqual(result["status"], "not_found", result["answer"])
+                self.assertFalse(result["facts"])
+
+    def test_only_prose_requests_get_excerpt_guidance(self):
+        evidence = execution("公司主营汽车业务。")
+        evidence["coverage"]["scope_bound"] = True
+        for query, expected in (("比亚迪2025年报告期内主要业务是什么？", True),
+                                ("比亚迪2025年报告披露的未来发展计划与经营展望是什么？", True),
+                                ("比亚迪2025年工商注册经营范围是什么？", True),
+                                ("比亚迪2025年主要业务及营业收入是多少？", False)):
+            with self.subTest(query=query):
+                result = answer_from_evidence(query, "fact", evidence, dry_run=True,
+                                              client_factory=lambda: self.fail("unexpected generation"))
+                self.assertEqual("叙事问题" in result["messages"][0]["content"], expected)
+
+
 class AnswerServiceTests(unittest.TestCase):
     def setUp(self):
         # The original target/evidence fixtures still exercise the fallback engine.

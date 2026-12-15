@@ -122,6 +122,33 @@ class Conversations(unittest.TestCase):
         self.assertIn("毛利率", third["query"])
         self.assertIsNone(third["follow_up"])
 
+    def test_prose_fact_with_paraphrased_label_keeps_business_followup(self):
+        # A real model can use facts and analysis together, unlike offline_model's default.
+        respond = self.model.generate_response.side_effect
+
+        def business_response(messages, **kwargs):
+            response = respond(messages, **kwargs)
+            message = response.choices[0].message
+            data = json.loads(message.content)
+            ref = data["analysis"][0]["citations"][0]["ref"]
+            data["facts"].append({"company": BYD, "period": "2025年", "scope": "未注明",
+                                  "label": "报告期内主要业务", "value": "新能源汽车", "unit": "",
+                                  "quote": "报告期内公司从事的主要业务为新能源汽车。", "ref": ref})
+            message.content = json.dumps(data, ensure_ascii=False)
+            return response
+
+        self.model.generate_response.side_effect = business_response
+        row = self.ask(BUSINESS)
+        self.assertEqual(row["status"], "answered", row["missing"])
+        self.assertEqual(row["missing"], [])
+        self.assertIn("新能源汽车", row["facts"][0]["value"])
+        self.assertEqual([o["topic"] for o in row["follow_up"]["options"]],
+                         ["registered_business_scope", "revenue_breakdown", "profitability"])
+        self.model.generate_response.side_effect = respond
+        second = self.ask("第一个")
+        self.assertIn("工商注册经营范围", second["query"])
+        self.assertEqual(second["status"], "answered")
+
     def test_3_partial_fact_and_outlook(self):
         row = self.ask("比亚迪2025年和2026年的营业收入分别是多少？")
         self.assertEqual(row["status"], "partial")
