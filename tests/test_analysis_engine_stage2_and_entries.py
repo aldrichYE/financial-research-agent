@@ -11,8 +11,8 @@ from unittest.mock import Mock, patch
 from fastapi.testclient import TestClient
 
 from financial_report_rag.analysis import AnalysisEngine, AnalysisRequest, render_markdown
-from financial_report_rag.analysis.evidence_collector import NOTE
-from financial_report_rag.analysis.narrator import _verify
+from financial_report_rag.analysis.evidence_collector import NOTE, _cashflow_notes
+from financial_report_rag.analysis.narrator import _dimension, _verify
 from financial_report_rag.analysis.router import route_analysis_query
 from financial_report_rag.analysis.templates.profitability_cashflow import TEMPLATE_ID
 from financial_report_rag.generation.citation_verifier import CitationVerifier
@@ -46,6 +46,42 @@ def response(messages, **kwargs):
               dict(valid, citations=[dict(ref=1, quote=quote)])]
     message = SimpleNamespace(content=json.dumps(dict(claims=claims, computed_metrics=[999])))
     return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=SimpleNamespace(total_tokens=12))
+
+
+class CashflowNoteTests(unittest.TestCase):
+    def test_cross_page_rows_stop_at_net_cash(self):
+        chunks = [dict(pages=[page], text=text) for page, text in (
+            (1, NOTE), (1, "固定资产折旧"), (2, "经营性应收项目的减少"),
+            (3, "经营性应付项目的增加\n经营活动产生的现金流量净额"), (3, "财务费用"))]
+        self.assertEqual(list(_cashflow_notes(chunks, 0)), chunks[:4])
+        # Stop at the endpoint even with room left in the window.
+        self.assertEqual(list(_cashflow_notes(chunks[:1] + chunks[2:], 0)), [chunks[0], *chunks[2:4]])
+
+    def test_closed_table_ignores_next_page(self):
+        anchor = dict(pages=[1], text=NOTE + "经营性应收项目的减少\n经营活动产生的现金流量净额")
+        self.assertEqual(list(_cashflow_notes([anchor, dict(pages=[2], text="财务费用")], 0)), [anchor])
+
+    def test_interrupted_table(self):
+        anchor = dict(pages=[1], text=NOTE)
+        for boundary in ("不涉及现金的重大投资和筹资活动", "82、财务费用", "本期财务费用增加。"):
+            with self.subTest(boundary=boundary):
+                chunks = [anchor, dict(pages=[2], text=boundary), dict(pages=[2], text="投资损失")]
+                self.assertEqual(list(_cashflow_notes(chunks, 0)), [anchor])
+
+    def test_merged_table_excludes_interleaved_page_prose(self):
+        anchor = dict(pages=[1], text=NOTE, table_context="现金流量表补充资料")
+        prose = dict(pages=[2], text="（2）取得子公司的现金净额", chunk_type="text")
+        detail = dict(anchor, pages=[1, 2], text="| 经营性应收项目的减少 | 1 |", chunk_type="table")
+        self.assertEqual(list(_cashflow_notes([anchor, prose, detail], 0)), [anchor, detail])
+
+    def test_three_year_prompt_retains_discussion_and_bounds_sources(self):
+        refs = {i: dict(period=2025 - i // 6, text="附注" if i % 6 < 4 else "MD&A")
+                for i in range(24)}
+        client = Mock()
+        client.generate_response.side_effect = response
+        _dimension("cashflow_wc", refs, {}, lambda: client)
+        prompt = json.loads(client.generate_response.call_args.args[0][-1]["content"])
+        self.assertEqual(prompt["evidence"], {str(i): refs[i]["text"] for i in range(18)})
 
 
 class StageTwoTests(unittest.TestCase):

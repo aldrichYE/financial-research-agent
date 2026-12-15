@@ -19,6 +19,61 @@ def _compact(chunk):
     return "".join(chunk["text"].split())
 
 
+_NET_CASH = "经营活动产生的现金流量净额"
+_WORKING_CAPITAL = re.compile("存货的减少|经营性应收|经营性应付")
+_ADJUSTMENT = re.compile(
+    rf"^[|]*(?:加[：:])?(?:{_WORKING_CAPITAL.pattern}"
+    r"|递延所得税|固定资产折旧|资产减值|信用减值|"
+    rf"无形资产摊销|财务费用|投资损失|使用权资产折旧|长期待摊费用摊销|{_NET_CASH})"
+)
+_NEXT_SECTION = re.compile(
+    r"不涉及现金(?:收支)?的重大投资|现金[及和]现金等价物净变动|"
+    r"^[|]*(?:附注)?(?:[（(][一二三四五六七八九十百\d]+[）)][.．]?|[一二三四五六七八九十百\d]+[、.．])"
+    r"(?!现金流量表补充资料|将净利润)[\u4e00-\u9fff]", re.M
+)
+
+
+def _note_lines(chunk):
+    return "\n".join("".join(line.split()) for line in chunk["text"].splitlines())
+
+
+def _cashflow_notes(chunks, start):
+    """Read one reconciliation in document order, including split text/table extraction."""
+    anchor = chunks[start]
+    yield anchor
+    page = anchor["pages"][0]
+    text = _compact(anchor).split(NOTE, 1)[1]
+    if _NET_CASH in text:
+        # A prose summary can precede the actual detail table on the same page.
+        if not _WORKING_CAPITAL.search(text) and start + 1 < len(chunks):
+            detail = chunks[start + 1]
+            if (detail.get("chunk_type") == "table" and detail["pages"] == anchor["pages"]
+                    and NOTE in _compact(detail) and _WORKING_CAPITAL.search(_compact(detail))):
+                yield detail
+        return
+    if _NEXT_SECTION.search(_note_lines(anchor).partition(NOTE)[2]):
+        return
+
+    context = anchor.get("table_context")
+    for i in range(start + 1, min(start + 4, len(chunks))):
+        chunk = chunks[i]
+        if not all(page <= p <= page + 2 for p in chunk["pages"]):
+            break
+        # Page prose may be emitted before a merged table spanning both pages.
+        if context and chunk.get("chunk_type") == "text" and i + 1 < len(chunks):
+            following = chunks[i + 1]
+            if (following.get("table_context") == context and page in following["pages"]
+                    and chunk["pages"][0] > page and chunk["pages"][0] in following["pages"]):
+                continue
+        lines = _note_lines(chunk)
+        body = _NEXT_SECTION.split(lines, 1)[0]
+        if not any(_ADJUSTMENT.match(line) and "。" not in line for line in body.splitlines()):
+            break
+        yield chunk
+        if _NET_CASH in body.replace("\n", "") or body != lines:
+            break
+
+
 def _discussion(chunks):
     """Locate actual section headings, skipping the table of contents."""
     starts, ends = [], []
@@ -134,13 +189,12 @@ def collect_evidence(result, identity, documents, retrieval_mode):
                 )
 
             hits = search("现金流量表补充资料 " + NOTE)
-            note = next((c for c in chunks if hits.intersection(c["pages"]) and NOTE in _compact(c)), None)
-            if note is None:
-                # Table-channel pruning can hide the exact title. Stay in the same registered PDF.
+            start = next((i for i, c in enumerate(chunks) if NOTE in _compact(c)), None)
+            if start is None or not hits.intersection(chunks[start]["pages"]):
                 fallbacks.append(key)
-                note = next((c for c in chunks if NOTE in _compact(c)), None)
-            if note:
-                add(note, "cashflow_wc", "现金流量表补充资料")
+            if start is not None:
+                for note in _cashflow_notes(chunks, start):
+                    add(note, "cashflow_wc", "现金流量表补充资料")
             for chunk, section in _profit_evidence(chunks, discussion, search):
                 if profit_counts.get(year, 0) >= 3:
                     break
