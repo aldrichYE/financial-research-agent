@@ -356,10 +356,14 @@ def render_query_guidance(result):
         suggestions = []
         for note in result.get("assumed_defaults", []):
             st.caption(note)
+    if follow := result.get("follow_up"):
+        st.caption(follow["prompt"])
+        suggestions = result["follow_up_suggestions"]
     if suggestions:
         st.caption("点击填入问题，再开始问答")
         for index, query in enumerate(suggestions):
-            st.button(query, key=f"query-suggestion-{result['run_id']}-{index}",
+            label = f"{index+1}. {follow['options'][index]['label']}" if follow else query
+            st.button(label, key=f"query-suggestion-{result['run_id']}-{index}",
                       on_click=_fill_question, args=(query,))
     return bool(clarification.get("needed"))
 
@@ -395,8 +399,12 @@ def render_result(result: dict) -> None:
     render_pipeline_trace(result.get("pipeline_trace"))
     render_agent_loop(result.get("pipeline_trace"))
     render_pre_generation_eval(result)
-    if render_query_guidance(result):
-        return
+    if not (result.get("clarification") or {}).get("needed"):
+        _render_local_answer(result)
+    render_query_guidance(result)
+
+
+def _render_local_answer(result: dict) -> None:
     if result.get("recap") is not None:
         render_recap(result["recap"])
         return
@@ -564,14 +572,54 @@ def _submit_kb_pdf(kb, upload, version, filing_date, previous, candidate_only=Fa
                 _kb_action(kb.correct, path, supersedes_doc_id=previous,
                            filing_date=filing_date, report_version=version, candidate_only=candidate_only)
             else:
-                _kb_action(kb.add, path, filing_date=filing_date, candidate_only=candidate_only)
+                _kb_action(kb.add_batch, [path], filing_date=filing_date, candidate_only=candidate_only,
+                           session_id=st.session_state.get("session_selector_local"))
     except OSError as exc:
         st.error(str(exc))
+
+
+def _batch_form(*, kb=None, api=None, suffix="local"):
+    with st.form("kb_batch"):
+        uploads = st.file_uploader("新增财报 PDF（可多选）", type=["pdf"], accept_multiple_files=True)
+        manifest = st.text_area("按文件名覆盖元数据（可选 JSON）", placeholder=(
+            '{"报告.pdf":{"company_override":"示例股份有限公司","report_period_override":"2025",'
+            '"aliases_override":["示例"],"filing_date":"2026-04-01"}}'))
+        skip = st.checkbox("跳过无效文件")
+        candidate = st.checkbox("仅准备候选快照", key="batch_candidate")
+        if st.form_submit_button("批量入库"):
+            try:
+                if not uploads:
+                    st.warning("请先上传 PDF。")
+                    return
+                options = {"manifest": json.loads(manifest or "{}"), "skip_invalid": skip,
+                           "candidate_only": candidate, "session_id": st.session_state.get(f"session_selector_{suffix}")}
+                if api:
+                    files = [("files", (upload.name, upload.getvalue(), "application/pdf")) for upload in uploads]
+                    data = {k: v for k, v in options.items() if v is not None}
+                    data["manifest"] = manifest or "{}"
+                    receipt = api("POST", "/v1/kb/documents/batch", files=files, data=data)
+                    st.session_state[f"batch_job_{suffix}"] = receipt["job_id"]
+                else:
+                    with TemporaryDirectory(prefix="financial-kb-batch-") as folder:
+                        paths = []
+                        for index, upload in enumerate(uploads):
+                            path = Path(folder) / str(index) / Path(upload.name).name
+                            path.parent.mkdir()
+                            path.write_bytes(upload.getbuffer())
+                            paths.append(path)
+                        _kb_action(kb.add_batch, paths, **options)
+            except (ValueError, OSError, httpx.HTTPError) as error:
+                st.error(str(error))
+    if api and (job := st.session_state.get(f"batch_job_{suffix}")):
+        st.button("刷新入库任务")
+        st.json(api("GET", f"/v1/kb/jobs/{job}"))
 
 
 def render_kb_management(kb):
     receipt = st.session_state.pop("kb_action_result", None)
     if receipt:
+        if receipt.get("results"):
+            st.dataframe(receipt["results"])
         status = receipt.get("status")
         if status == "failed":
             st.error(f"入库任务失败。{receipt.get('error')} · {receipt['job_id']}")
@@ -596,7 +644,8 @@ def render_kb_management(kb):
                                                 "filing_date", "status", "deprecation_reason")} for doc in documents],
                  hide_index=True)
     st.subheader("上传报告")
-    operation = st.radio("报告操作", ["新增", "更正 / 重述"], key="kb_upload_operation", horizontal=True)
+    _batch_form(kb=kb)
+    operation = st.radio("单份报告操作", ["新增", "更正 / 重述"], key="kb_upload_operation", horizontal=True)
     with st.form("kb_add_report"):
         upload = st.file_uploader("上传 PDF", type=["pdf"], key="kb_upload")
         date = st.text_input("披露日期（YYYY-MM-DD）", key="kb_filing_date").strip() or None
@@ -735,7 +784,7 @@ def _api_client(service_url, token, timeout):
     def request(method, path, **body):
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         with httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False) as client:
-            response = client.request(method, service_url.rstrip("/") + path, headers=headers, json=body or None)
+            response = client.request(method, service_url.rstrip("/") + path, headers=headers, **(body if "files" in body else {"json": body or None}))
             if not response.is_success:
                 if response.status_code == 503 and path == "/v1/qa":
                     try:
@@ -1229,16 +1278,18 @@ def render_api_result(result, api):
         st.caption(f"钉死版本：{result['kb_version_id']} · 向量后端：{result['vector_backend']}")
     if result.get("rollout_bucket") in {"stable", "canary", "pinned"}:
         st.caption(f"灰度分流 · {result['rollout_bucket']}")
-    clarification = render_query_guidance(result)
-    if result.get("error"):
+    if (result.get("clarification") or {}).get("needed"):
+        render_query_guidance(result)
+    elif result.get("error"):
         st.error(result["error"]["message"])
     elif result.get("recap") is not None:
         render_recap(result["recap"])
-    elif not clarification:
+    else:
         st.markdown(result["answer"])
         if result.get("fact_layer") is not None:
             render_financial_sources(result["fact_layer"])
         render_references(result["references"] or result.get("context_references", []))
+        render_query_guidance(result)
     with st.expander("十阶段 Trace 摘要"):
         render_memory_audit(result)
         render_graph_paths(result.get("graph_retrieval"))
@@ -1539,6 +1590,7 @@ def main() -> None:
                 state = remote_status or api("GET", "/v1/kb/status")
                 st.caption(f"生效版本 {state['current']['kb_version_id']}")
                 st.dataframe(state["documents"], hide_index=True)
+                _batch_form(api=api, suffix=suffix)
                 _render_kb_diff(api=api, versions=versions)
             else:
                 st.info("所选服务未提供受管知识库。")
@@ -1671,6 +1723,9 @@ def render_qa(identity, retrieval_mode, rerank_mode, actual_mode, as_of_date, re
     try:
         if session:
             state = SessionWorkingMemory(store).get(session_id)
+            if identity.get("kb_root"):
+                memory["upload_doc_id"] = KnowledgeBase(identity["kb_root"]).upload_focus(
+                    session_id, identity.get("kb_version_id"))
             memory.update(history=[turn for turn in session["turns"][-3:]
                                    if turn.get("kb_version_id") == identity.get("kb_version_id")],
                           constraints=state["session_constraints"], findings=state["pinned_findings"])

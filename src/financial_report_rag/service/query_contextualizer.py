@@ -5,7 +5,7 @@ import re
 from ..data.company_identity import CompanyDirectory, _verified_aliases, normalize_name
 from ..retrieval.bm25_store import _ACCOUNT_CAPTIONS
 from ..retrieval.evidence import _report_year_mentions
-from ..retrieval.query_rewrite import broad_slot_residue, extract_broad_slots
+from ..retrieval.query_rewrite import LATEST, broad_slot_residue, extract_broad_slots, implicit_subject
 
 _METRICS = tuple(sorted({*("净利润", "营业成本", "毛利率", "投资收益", "员工人数", "研发投入", "现金流量净额"),
                          *(term for group in _ACCOUNT_CAPTIONS for part in group for term in part)},
@@ -15,7 +15,7 @@ _TRACKED_METRIC_RE = re.compile("|".join(map(re.escape, sorted(
     {*_METRICS, "研发费用", "自由现金流", "现金流"}, key=lambda s: (-len(s), s)))))
 _QUARTER = re.compile(r"\s*(?:[Qq]\s*[1-4](?!\d)|第?[一二三四1-4]季度|[一二三四]季报|上半年|半年度)")
 _SCOPE = re.compile(r"归属于?母公司(?:普通股股东|所有者|股东)|(母公司(?:口径)?|单体(?:口径)?|合并(?:口径)?)")
-_POINTER = re.compile(r"这两家公司|这两家|前者|后者|该公司|该企业|这家公司|这家|它")
+_POINTER = re.compile(r"这两家公司|这两家|前者|后者|该公司|该企业|这家公司|这家|它|其(?!中|他|余|实)|本公司|这份(?:年报|财报|报告)")
 _FILLER = re.compile(
     r"(?:^|\s*)(?:那么?|请问|那么请问|那请问|再问|改回|切回|切换(?:为|到|成)?|换(?:成|为|回)|改(?:成|为)|再看|只看|还是|仍然|仍看|继续看|看下|看看|查下|查一下)\s*"
     r"|(?:又?是?多少|有什么区别|情况如何|呢|怎么样|是多少|是什么|的|口径|对比|比较|各自|分别|和|与|[？?，,。\s])+"
@@ -36,7 +36,7 @@ _CHANGE = re.compile(r"变化|变动|上升|提升|增长|下降|下滑|涨跌")
 _ANALYSIS = re.compile(r"怎么分析|如何分析|推断|影响|说明了什么|" + _CAUSE.pattern)
 _SUMMARY = re.compile(r"总结|汇总|概览|概况|纪要|综述|核心亮点")
 _QUALITATIVE_TOPIC = re.compile(
-    r"供应链风险|经营风险|市场风险|流动性风险|信用风险|汇率风险|合规风险|政策风险|财务风险|"
+    r"业务范围|業務範圍|主营业务|经营范围|收入结构|商业模式|核心竞争力|供应链风险|经营风险|市场风险|流动性风险|信用风险|汇率风险|合规风险|政策风险|财务风险|"
     r"竞争风险|战略规划|发展战略|经营战略|经营计划|应对措施|重大事项|管理层讨论|"
     r"员工构成|股权结构|公司治理|会计政策|分红政策|风险|战略|展望"
 )
@@ -181,7 +181,14 @@ def _complete_clarification(query, directory, result, turn):
     subject = "与".join(aliases.get(company, (0, company))[1] for company in combined["company"])
     scope = "与".join(combined["scope"])
     anchor = f"{subject}{'、'.join(combined['year'])}{scope}"
-    if combined["metric"]:
+    if previous.get("pending_query") and subject and not slots["metric"] and not slots["broad_topic"]:
+        pending = _POINTER.sub("", previous["pending_query"])
+        pending = re.sub(r"^(?:我想看|请问|那)", "", pending)
+        if slots["year"]:
+            pending = LATEST.sub("", re.sub(r"20\d\d年", "", pending))
+        standalone = f"{subject}{'、'.join(slots['year'])}{scope}{pending}"
+        combined.update(_extract(standalone, directory, track_topic=True)[0])
+    elif combined["metric"]:
         verb = "有何差异？" if len(combined["company"]) > 1 else "是多少？"
         standalone = f"{anchor}{'、'.join(combined['metric'])}{verb}"
     elif combined["broad_topic"] or combined["company"]:
@@ -209,6 +216,46 @@ def _referenced_point(number, finding, slots, directory):
     return text
 
 
+def _resolve_follow_up_reply(query, turn, directory):
+    card = turn.get("follow_up") or {}
+    options = card.get("options") or []
+    if not card.get("active") or not options:
+        return None
+    reply = re.sub(r"[\s，,。！!？?]", "", query)
+    selected = [option for option in options if option["query"] == query]
+    if not selected and re.fullmatch(r"(?:全部|都)(?:看看|看|要|查一下|展开)?(?:吧)?", reply):
+        selected = options
+    elif not selected and re.fullmatch(r"(?:好的?|可以)?(?:先看|选|展开|看)?第?[1-4一二三四]个?(?:选项)?"
+                                      r"(?:[和与、及]第?[1-4一二三四]个?(?:选项)?)*吧?", reply):
+        numbers = {_ord_value(token) for token in re.findall("[1-4一二三四]", reply)}
+        selected = [option for option in options if option["ordinal"] in numbers]
+        if len(selected) != len(numbers):
+            return None
+    elif not selected:
+        for option in options:
+            if any(re.fullmatch(r"(?:我想|想|再|先|就)?(?:看|查|了解|看看|说说)?" + re.escape(word) +
+                                r"(?:的|那个|这一项)?(?:吧|呢|好了)?", reply)
+                   for word in [option["label"], *option["keywords"]]):
+                selected.append(option)
+        if len(selected) != 1:
+            return None
+    snapshot = card["context_snapshot"]
+    for option in selected:
+        if list(directory.match_query(option["query"]).companies) != snapshot["companies"]:
+            return None
+    standalone = "；".join(option["query"] for option in selected)
+    slots, _ = _extract(standalone, directory, track_topic=True)
+    kind, topic = topic_metadata(standalone, slots["metric"])
+    slots.update(finding_type=kind, topic=topic, root_goal=topic, active_focus=topic)
+    result = {"standalone_query": standalone, "resolved_slots": slots,
+              "inherited_slots": {key: slots[key] for key in ("company", "year", "scope")}}
+    result.update(original_query=query, rewritten=query != standalone,
+                  history_turns_used=[turn["turn_id"]] if turn.get("turn_id") else [],
+                  selected_topics=[item["topic"] for item in selected],
+                  answered_topics=card.get("answered_topics", []))
+    return result
+
+
 def contextualize_query(question, history, max_turns=3, *, documents=None, track_topic=True):
     """Preserve the user's intent while inheriting only unambiguous report slots."""
     original = question.strip()
@@ -220,11 +267,13 @@ def contextualize_query(question, history, max_turns=3, *, documents=None, track
     if track_topic:
         kind, topic = topic_metadata(query, slots["metric"])
         slots.update(finding_type=kind, topic=topic, root_goal=topic, active_focus=topic)
-        if is_concept_question(query, slots):
+        if is_concept_question(query, slots) and not _QUALITATIVE_TOPIC.search(query):
             return result
     recent = deque(history, maxlen=max(0, max_turns))
     if not recent:
         return result
+    if track_topic and (selection := _resolve_follow_up_reply(query, recent[-1], directory)):
+        return selection
     if recent and (recent[-1].get("clarification") or {}).get("needed") is True:
         completed = _complete_clarification(query, directory, result, recent[-1])
         if completed and track_topic:
@@ -238,7 +287,9 @@ def contextualize_query(question, history, max_turns=3, *, documents=None, track
     ordinal = next(iter(ordinals), None)
     parameter = _PARAMETER.search(query) if track_topic else None
     subtopic = _SUBTOPIC.search(query) if track_topic else None
-    free = track_topic and bool(ordinal or parameter or subtopic or (
+    topical = track_topic and bool((_QUALITATIVE_TOPIC.search(query) or LATEST.search(query))
+                                   and implicit_subject(query))
+    free = track_topic and bool(topical or ordinal or parameter or subtopic or (
         pointer and (_ANALYSIS.search(query) or _QUALITATIVE_TOPIC.search(query) or slots["metric"])
         and not re.search(r"(?:为什么|为何)(?:会)?这样[？?。]*$", query)))
     company_switch_followup = bool(slots["company"] and not pointer and not slots["metric"])
@@ -281,12 +332,14 @@ def contextualize_query(question, history, max_turns=3, *, documents=None, track
                 return result
             inherited["company"] = owners
         for name in ("year", "scope", "metric"):
+            if (name == "year" and LATEST.search(query)) or (name == "metric" and topical):
+                continue
             if not slots[name] and len(previous[name]) == 1:
                 inherited[name] = previous[name]
         if not inherited:
             return result
         combined = {**slots, **inherited}
-        if not combined["year"] or (not free and not combined["metric"]):
+        if (not combined["year"] and not topical) or (not free and not combined["metric"]):
             return result
         subjects = "与".join(combined["company"])
         period = "、".join(combined["year"])
@@ -294,7 +347,7 @@ def contextualize_query(question, history, max_turns=3, *, documents=None, track
         prior_kind, prior_topic = topic_metadata(prior, previous["metric"])
         prior_topic = previous.get("active_focus") or verified.get("topic") or prior_topic
         prior_kind = previous.get("finding_type") or verified.get("finding_type") or prior_kind
-        if free and not simple:
+        if free and (not simple or topical):
             detail = _POINTER.sub("", query)
             topic_anchor = prior_topic if subtopic else ""
             if parameter:

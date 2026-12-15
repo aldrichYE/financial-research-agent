@@ -14,7 +14,7 @@ import unicodedata
 
 _QUERY_NAME_BOUNDARY = re.compile(
     r"的|在|于|与|和|及|相比|比较|对比|分别|各自|哪个|哪家|谁|vs(?=\s|[^a-z]|$)"
-    r"|最近|近(?=[一二三四五六七八九十0-9])|年报|季报|财报|母公司|单体|合并|营业(?:总)?收入|营收|净利润|研发人员|研发投入|经营活动|现金流"
+    r"|今年|去年|当年|上年|最新|本期|业务范围|業務範圍|主营业务|经营范围|商业模式|核心竞争力|风险|最近|近(?=[一二三四五六七八九十0-9])|年报|季报|财报|母公司|单体|合并|营业(?:总)?收入|营收|净利润|研发人员|研发投入|经营活动|现金流"
     r"|经营(?:情况|表现|状况|概况|概览)|财务(?:情况|表现|状况|概况|概览)|整体表现|怎么样|表现如何|概况|概览"
 )
 
@@ -84,6 +84,8 @@ class CompanyDirectory:
                 start, end = match.span()
                 left, tail = text[:start], text[end:]
                 if alias[0].isascii() and re.search(r"[a-z0-9]$", left):
+                    continue
+                if alias.isdigit() and re.fullmatch(r"(19|20)\d\d", alias) and tail.startswith("年"):
                     continue
                 if alias.isdigit() and re.match(r"\d", tail) and not re.match(r"(?:19|20)\d{2}\s*(?:年|q[1-4])", tail):
                     continue

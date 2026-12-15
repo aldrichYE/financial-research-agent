@@ -60,6 +60,21 @@ _ACCOUNT_CAPTIONS = (
     (("应收款", "应收账款"), ("应收账款",)),
     (("资本开支", "资本支出"), ("购建固定资产、无形资产和其他长期资产支付的现金",)),
 )
+_NARRATIVE_CAPTIONS = (
+    ("业务范围", "業務範圍", "主营业务", "主營業務", "主要业务", "主要業務", "报告期内公司从事的主要业务",
+     "主要从事", "principal activities", "principal business", "business scope", "business overview"),
+    ("经营范围", "經營範圍", "注册经营范围", "營業執照", "registered business scope", "scope of operations"),
+    ("商业模式", "商業模式", "经营模式", "經營模式", "business model"),
+    ("核心竞争力", "核心競爭力", "竞争优势", "競爭優勢", "core competencies", "competitive advantages"),
+    ("风险因素", "風險因素", "主要风险", "主要風險", "可能面对的风险", "risk factors", "principal risks"),
+)
+
+
+def narrative_terms(query):
+    text = query.casefold()
+    return [term for group in _NARRATIVE_CAPTIONS if any(word in text for word in group) for term in group]
+
+
 _POLICY_QUERY = re.compile(r"会计政策|会计估计|准则|核算方法|计量|确认(?:条件|标准|方法)|折旧(?:年限|方法|政策)|摊销")
 _POLICY_HEADING = re.compile(r"^(?:[（(]?[一二三四五六七八九十百0-9]+[)）.、． ]*)?"
                              r"(?:重要|主要)?会计(?:政策(?:及会计估计|和会计估计)?|估计)(?:[（(]续[）)])?$")
@@ -78,6 +93,7 @@ def expand_bm25_query(query: str) -> str:
     for aliases, captions in _ACCOUNT_CAPTIONS:
         if any(alias in query for alias in aliases):
             additions.extend(term for term in captions if term not in query and term not in additions)
+    additions.extend(term for term in narrative_terms(query) if term not in query.casefold())
     return " ".join([query, *additions])
 
 
@@ -344,6 +360,16 @@ class BM25Store:
                     scores[i] *= 2.0 if asks_cause and explanation else 1.5
         elif not _POLICY_QUERY.search(query):
             scores[self._policy_rows] *= 0.55
+            if "报告期内公司从事的主要业务" in query:
+                for i, row in enumerate(rows):
+                    if allowed_doc_ids is not None and row.get("doc_id") not in allowed_doc_ids:
+                        continue
+                    body = "".join(row.get("text", "").split()).casefold()
+                    if any(term in body for term in ("报告期内公司从事的主要业务", "主要從事", "主要从事",
+                                                      "principalactivities", "principallyengaged")):
+                        scores[i] += 12
+                    if "报告期内公司从事的主要业务" in body and "主要从事" in body:
+                        scores[i] += 12
         results, seen = [], set()
         for idx in np.argsort(scores)[::-1]:
             chunk = rows[idx]

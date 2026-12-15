@@ -26,7 +26,8 @@ SUITES = (
     ("benchmark", ROOT / "data/eval/auto_financial_benchmark_v1.jsonl", 24),
     ("holdout", ROOT / "data/eval/auto_financial_holdout_v1.jsonl", 8),
 )
-FORMAL_MODULES = ("test_answer_service", "test_daily_entry", "test_query_service", "test_query_trace",
+FORMAL_MODULES = ("test_conversational_research_flow", "test_multimarket_ingestion", "test_qdrant_batch_ingestion",
+                  "test_answer_service", "test_daily_entry", "test_query_service", "test_query_trace",
                   "test_original_statement_row", "test_v31_delivery_and_reliability", "test_v40_m1_fact_layer",
                   "test_v41_memory_context_modes", "test_v42_retrieval_concurrency",
                   "test_v42_filing_dates", "test_v42_exact_cache", "test_v42_job_subprocess",

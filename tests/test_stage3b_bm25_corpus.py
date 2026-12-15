@@ -177,6 +177,11 @@ class PureBm25CorpusTests(unittest.TestCase):
                     cover.insert_text((70, 90), heading, fontname="china-s")
                     document.save(path)
                 index = Path(temp) / "index"
+                if end is None:
+                    with self.assertRaisesRegex(ValueError, "报告期"):
+                        build_corpus([path], index, company="上汽", tokenizer="fallback")
+                    self.assertFalse(index.exists())
+                    continue
                 build_corpus([path], index, company="上汽", tokenizer="fallback")
                 manifest = json.loads((index / "index_manifest.json").read_text())
                 report = manifest["documents"][0]

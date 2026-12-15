@@ -8,6 +8,8 @@ from functools import lru_cache
 import json
 from pathlib import Path
 import re
+from datetime import date, datetime, timedelta
+from calendar import monthrange
 import warnings
 
 import pdfplumber
@@ -88,40 +90,110 @@ def _company_directory():
                              for entry in _verified_aliases().values()])
 
 
-def _identify_report(document, company_override):
-    directory = _company_directory()
-    pages = [document[n].get_text(sort=True) for n in range(min(5, len(document)))]
-    company = ""
-    report_period = {}
-    title = ""
-    for page in pages:
-        if not company:
-            for line in page.splitlines():
-                for label in LEGAL_NAME.findall(re.sub(r"(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff])", "", line)):
-                    match = directory.resolve(label)
-                    if match.status == "unique":
-                        company = match.companies[0]
-                        break
-                    if not company:
-                        company = label
-                if company:
+_EN_COMPANY = re.compile(
+    r"^[ \t]*([A-Z0-9][\w&.,'() -]{0,85}?\b(?:Inc\.?|Corp\.?|Corporation|Limited|Ltd\.?|PLC))(?=\s|$)", re.I | re.M)
+_ALIAS = re.compile(
+    r"(?:股[份票]|證券|证券|公司(?:的?中文)?)(?:簡稱|简称|代號|代码|代碼)|Stock\s+(?:Code|Short Name|Symbol)|Trading\s+Symbol(?:\(s\))?|Ticker",
+    re.I)
+
+
+def _aliases(text):
+    values = []
+    for label in _ALIAS.finditer(text):
+        if text[max(0, label.start()-3):label.start()].endswith(("变更前", "變更前", "原")):
+            continue
+        tail = text[label.end():].lstrip(" \t\n:：|")
+        code = re.search("代|Code|Symbol|Ticker", label[0], re.I)
+        token = r"(?:\d{4,6}(?!\d)|[A-Z]{1,6}(?:[.-][A-Z])?(?![A-Za-z]))" if code else r"[\w*.-]{2,30}"
+        hit = re.match(token, tail)
+        if hit and not _ALIAS.match(tail) and hit[0] not in {"公司", "公司名称", "公司名稱", "未识别", "A股", "B股", "H股", "证券代码", "股票代码"}:
+            values.append(hit[0])
+    # SEC tables often separate the symbol column from its heading.
+    if re.search(r"股票简称\s+股票代码", text):
+        for name, code in re.findall(r"证券交易所\s+([\w*.-]{2,16})\s+(\d{6})(?!\d)", text):
+            values.extend([name, code])
+    if re.search("Trading Symbol", text, re.I):
+        values.extend(re.findall(r"\b([A-Z]{1,6})\s+(?=(?:The )?(?:Nasdaq|NASDAQ|NYSE|New York Stock Exchange))", text))
+    return list(dict.fromkeys(values))
+
+
+def _period(value):
+    if re.fullmatch(r"(?:19|20)\d\d年?", str(value)):
+        value = {"start": f"{str(value)[:4]}-01-01", "end": f"{str(value)[:4]}-12-31"}
+    try:
+        start, end = (date.fromisoformat(value[k]) for k in ("start", "end"))
+        if start <= end:
+            return {"start": start.isoformat(), "end": end.isoformat()}
+    except (KeyError, TypeError, ValueError):
+        pass
+    raise ValueError("报告期需提供年份或有效的 start/end 日期")
+
+
+def _report_period(text):
+    normalized = text.translate(str.maketrans("〇零一二三四五六七八九報", "00123456789报"))
+    fiscal = re.search(r"(?:for the )?(?:fiscal year|quarter(?:ly period)?|year)\s+ended\s+"
+                       r"([A-Za-z]+ \d{1,2},? \d{4}|\d{1,2} [A-Za-z]+ \d{4}|\d{4}-\d\d-\d\d)", text, re.I)
+    hk = re.search(r"截至\s*(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日止年度", normalized)
+    if fiscal or hk:
+        if hk:
+            end = date(*map(int, hk.groups()))
+        else:
+            raw = fiscal[1].replace(",", "")
+            for fmt in ("%B %d %Y", "%d %B %Y", "%b %d %Y", "%d %b %Y", "%Y-%m-%d"):
+                try:
+                    end = datetime.strptime(raw, fmt).date()
                     break
-            if not company:
-                match = directory.match_query(page)
-                if match.status == "unique":
-                    company = match.companies[0]
-        match = PERIOD_TITLE.search(page)
-        if match and not report_period:
-            year, kind = match.groups()
-            kind = kind.removeprefix("第").replace("1", "一").replace("3", "三")
-            report_period = {"start": f"{year}-01-01", "end": f"{year}-{PERIOD_END[kind]}"}
-            title = re.sub(r"\s+", "", match[0])
-        if company and report_period:
-            break
-    if company_override:
-        match = directory.resolve(company_override)
-        company = match.companies[0] if match.status == "unique" else company_override
-    return company, report_period, " ".join(part for part in (company, title) if part) if title else ""
+                except ValueError:
+                    continue
+            else:
+                raise ValueError("无法识别财年截止日")
+        months = 3 if fiscal and "quarter" in fiscal[0].lower() else 12
+        year, month = divmod(end.year * 12 + end.month - 1 - months, 12)
+        last = monthrange(year, month+1)[1]
+        day = last if end.day == monthrange(end.year, end.month)[1] else min(last, end.day)
+        start = date(year, month+1, day) + timedelta(days=1)
+        return {"start": start.isoformat(), "end": end.isoformat()}, (hk or fiscal)[0]
+    hit = PERIOD_TITLE.search(text.replace("報", "报"))
+    if hit:
+        year, kind = hit.groups()
+        kind = kind.removeprefix("第").replace("1", "一").replace("3", "三")
+        return {"start": f"{year}-01-01", "end": f"{year}-{PERIOD_END[kind]}"}, re.sub(r"\s+", "", hit[0])
+    hit = re.search(r"((?:19|20)\d\d)\s*(?:年(?:年|度)?报(?:告)?|annual report)|annual report\s*((?:19|20)\d\d)", normalized, re.I)
+    return (_period(hit[1] or hit[2]), hit[0]) if hit else ({}, "")
+
+
+def _identify_report(document, company_override=None, report_period_override=None, aliases_override=None):
+    directory = _company_directory()
+    pages = [document[n].get_text(sort=True) for n in range(min(10, len(document)))]
+    text = "\n".join(pages)
+    if company_override is not None and not isinstance(company_override, str):
+        raise ValueError("公司名称应为字符串")
+    company = (company_override or "").strip()
+    if not company and company_override is None:
+        for page in pages:
+            compact = re.sub(r"(?<=[\u3400-\u9fff])[ \t]+(?=[\u3400-\u9fff])", "", page)
+            if hit := LEGAL_NAME.search(compact):
+                company = re.sub(r"^(?:公司的?中文名[称稱]|公司名[称稱]|公司全[称稱])", "", hit[0])
+                break
+            if hit := _EN_COMPANY.search(page):
+                company = hit[1].strip()
+                break
+            match = directory.match_query(page)
+            if match.status == "unique":
+                company = match.companies[0]
+                break
+    match = directory.resolve(company)
+    if match.status == "unique":
+        company = match.companies[0]
+    period, title = (_report_period(text) if report_period_override is None
+                     else (_period(report_period_override), ""))
+    aliases = _aliases(text) if aliases_override is None else aliases_override
+    if not isinstance(aliases, (list, tuple)) or any(
+            not isinstance(a, str) or not a.strip() or "未识别" in a or len(a) > 100 for a in aliases):
+        raise ValueError("aliases_override 须为有效别名列表")
+    if not company or "未识别" in company or len(company) > 150 or len(company.splitlines()) != 1:
+        raise ValueError("缺失公司或报告期，请指定 company_override / report_period_override")
+    return company, period, f"{company} {title or period.get('end', '')}", list(dict.fromkeys(a.strip() for a in aliases))
 
 
 def _plain_lines(page):
@@ -362,19 +434,20 @@ def _prose_fragments(lines, prefix, target):
         start = end - overlap
 
 
-def _report_chunks(path, selected_pages, company_override, prose_size, table_size):
+def _report_chunks(path, selected_pages, company_override, prose_size, table_size, *, report_period_override=None, aliases_override=None):
     source_hash = file_sha256(path)
     chunks = []
     with pymupdf.open(path) as document, pdfplumber.open(path) as plumber:
-        company, period, title = _identify_report(document, company_override)
+        company, period, title, aliases = _identify_report(
+            document, company_override, report_period_override, aliases_override)
         pages = selected_pages or list(range(1, len(document) + 1))
         if any(number < 1 or number > len(document) for number in pages):
             raise ValueError(f"{path.name} 的物理页须在 1–{len(document)} 内")
         doc_id = f"{path.stem}_{source_hash[:12]}"
         info = {"doc_id": doc_id, "source": str(path), "source_sha256": source_hash,
-                "company": company, "report_period": period, "document_title": title or path.stem}
+                "company": company, "aliases": aliases, "report_period": period, "document_title": title or path.stem}
         dates = " 至 ".join(period.values())
-        prefix = (f"来源公司：{company or '未识别'}\n来源报告期：{dates or '未识别'}\n"
+        prefix = (f"来源公司：{company}\n来源报告期：{dates}\n"
                   f"文档标题：{info['document_title']}\n")
         page_lines = {number: (document[number - 1].rect.height, _plain_lines(document[number - 1]))
                       for number in range(1, len(document) + 1)}
@@ -417,7 +490,8 @@ def _report_chunks(path, selected_pages, company_override, prose_size, table_siz
     return report, chunks
 
 
-def build_corpus(pdf_paths, output_dir, *, pages=None, company=None, prose_chunk_size=800,
+def build_corpus(pdf_paths, output_dir, *, pages=None, company=None, company_override=None,
+                 report_period_override=None, aliases_override=None, prose_chunk_size=800,
                  table_chunk_size=1200, tokenizer="jieba", on_document=None):
     """Parse reports, publish a fresh verified BM25 index and return its identity."""
     output_dir = Path(output_dir).expanduser().resolve()
@@ -432,7 +506,11 @@ def build_corpus(pdf_paths, output_dir, *, pages=None, company=None, prose_chunk
         raise ValueError(f"切块目标须在 1–{CONTEXT_LIMIT - 1} 字符内")
     documents, chunks = [], []
     for path in sources:
-        report, extracted = _report_chunks(path, pages, company, prose_chunk_size, table_chunk_size)
+        report, extracted = _report_chunks(
+            path, pages, company if company_override is None else company_override, prose_chunk_size,
+            table_chunk_size, report_period_override=report_period_override, aliases_override=aliases_override)
+        if not report["report_period"]:
+            raise ValueError("缺失报告期，请指定 report_period_override")
         if not extracted:
             raise ValueError(f"所选物理页没有可索引的 PDF 文本或表格：{path.name}")
         documents.append(report)

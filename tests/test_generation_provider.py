@@ -1,13 +1,14 @@
 """Offline provider routing checks. Client construction is replaced in every test."""
 import os
-from pathlib import Path
 import sys
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "generation"))
-import generate_answers as cli
-import evaluate_generation as judge
+from scripts.generation import generate_answers as cli
+from pathlib import Path
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "scripts/evaluation"), *sys.path]):
+    from scripts.evaluation import evaluate_generation as judge
+from financial_report_rag.generation.answer_service import FLASH_BASE_URL, FLASH_MODEL
 
 
 class GenerationProviderTests(unittest.TestCase):
@@ -35,7 +36,7 @@ class GenerationProviderTests(unittest.TestCase):
         os.environ.update(OPENAI_BASE_URL="https://gateway.example/v1", OPENAI_MODEL="gateway-model")
         config = self.config()
         self.assertEqual((config.api_key, config.base_url, config.model, config.max_retries),
-                         ("offline-deepseek", cli.FLASH_BASE_URL, cli.FLASH_MODEL, 0))
+                         ("offline-deepseek", FLASH_BASE_URL, "deepseek-chat", 0))
 
     def test_openai_arguments_honor_legacy_configuration_and_overrides(self):
         os.environ.update(OPENAI_BASE_URL="https://gateway.example/v1", OPENAI_MODEL="legacy-model")
@@ -73,7 +74,7 @@ class GenerationProviderTests(unittest.TestCase):
                 self.client.assert_not_called()
 
     def test_legacy_openai_environment_cannot_redirect_key_to_deepseek(self):
-        os.environ.update(OPENAI_BASE_URL=cli.FLASH_BASE_URL, OPENAI_MODEL=cli.FLASH_MODEL)
+        os.environ.update(OPENAI_BASE_URL=FLASH_BASE_URL, OPENAI_MODEL=FLASH_MODEL)
         with self.assertRaises(ValueError):
             self.config("--api-key-env", "OPENAI_API_KEY")
         self.client.assert_not_called()
@@ -86,7 +87,7 @@ class GenerationProviderTests(unittest.TestCase):
                                  ("offline-gateway", base, "gateway-model"))
 
     def test_cli_rejects_bad_route_before_retrieving_or_reading_credentials(self):
-        with patch.dict(os.environ, {"OPENAI_BASE_URL": cli.FLASH_BASE_URL}), \
+        with patch.dict(os.environ, {"OPENAI_BASE_URL": FLASH_BASE_URL}), \
              patch.object(sys, "argv", ["generate_answers.py", "--query", "示例", "--api-key-env", "OPENAI_API_KEY"]), \
              patch.object(cli, "write_jsonl") as write, patch.object(cli, "read_index_identity") as read_index:
             with self.assertRaises(SystemExit) as err:
@@ -131,8 +132,8 @@ class GenerationProviderTests(unittest.TestCase):
                                  ("offline-openai", "https://gateway.example/v1", "legacy-judge"))
 
     def test_judge_rejects_implicit_and_explicit_cross_provider_credentials(self):
-        os.environ.update(OPENAI_BASE_URL=cli.FLASH_BASE_URL, OPENAI_MODEL=cli.FLASH_MODEL)
-        for options in ((), ("--judge-base-url", cli.FLASH_BASE_URL),
+        os.environ.update(OPENAI_BASE_URL=FLASH_BASE_URL, OPENAI_MODEL=FLASH_MODEL)
+        for options in ((), ("--judge-base-url", FLASH_BASE_URL),
                         ("--judge-provider", "deepseek", "--judge-api-key-env", "OPENAI_API_KEY"),
                         ("--judge-provider", "openai", "--judge-api-key-env", "DEEPSEEK_API_KEY"),
                         ("--judge-provider", "deepseek", "--judge-api-key-env", "GATEWAY_KEY")):
@@ -151,7 +152,7 @@ class GenerationProviderTests(unittest.TestCase):
         for options in (("--judge-provider", "deepseek"), ("--judge-api-key-env", "DEEPSEEK_API_KEY")):
             config = self.judge_config(*options)
             self.assertEqual((config.api_key, config.base_url, config.model),
-                             ("offline-deepseek", cli.FLASH_BASE_URL, cli.FLASH_MODEL))
+                             ("offline-deepseek", FLASH_BASE_URL, FLASH_MODEL))
         custom = self.judge_config("--judge-provider", "custom", "--judge-api-key-env", "GATEWAY_KEY",
                                    "--judge-base-url", "https://GATEWAY.example:443/v1", "--judge-model", "judge-x")
         self.assertEqual((custom.api_key, custom.base_url, custom.model),
