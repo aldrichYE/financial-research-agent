@@ -20,7 +20,7 @@ _COLUMNS = (
     "filing_date", "source_role", "physical_page", "chunk_id", "table_title", "row_label",
     "col_index", "col_header", "raw_row_quote", "verification_status",
 )
-_STATUSES = ("verified", "blank_cell", "rejected_ambiguous")
+_STATUSES = ("verified", "blank_cell", "not_listed_on_statement", "rejected_ambiguous")
 _CREATE = """
 CREATE TABLE fact_observations (
     observation_id TEXT PRIMARY KEY NOT NULL,
@@ -49,10 +49,10 @@ CREATE TABLE fact_observations (
     col_index INTEGER NOT NULL CHECK (col_index >= 0),
     col_header TEXT NOT NULL,
     raw_row_quote TEXT NOT NULL,
-    verification_status TEXT NOT NULL CHECK (verification_status IN ('verified', 'blank_cell', 'rejected_ambiguous')),
+    verification_status TEXT NOT NULL CHECK (verification_status IN ('verified', 'blank_cell', 'not_listed_on_statement', 'rejected_ambiguous')),
     CHECK ((verification_status = 'verified') = (normalized_value_yuan IS NOT NULL)),
     CHECK (verification_status != 'verified' OR raw_value IS NOT NULL AND currency = 'CNY' AND scale_to_cny_yuan IS NOT NULL),
-    CHECK (verification_status != 'blank_cell' OR raw_value IS NULL)
+    CHECK (verification_status NOT IN ('blank_cell', 'not_listed_on_statement') OR raw_value IS NULL)
 ) STRICT;
 CREATE INDEX fact_lookup ON fact_observations
     (kb_version_id, statement_scope, company, metric_code, period_end);
@@ -62,7 +62,8 @@ CREATE INDEX fact_doc ON fact_observations (doc_id);
 
 def _stats(rows):
     counts = Counter(row["verification_status"] for row in rows)
-    return {"observations": len(rows), **{status: counts[status] for status in _STATUSES}}
+    return {"observations": len(rows), **{status: counts[status] for status in _STATUSES
+                                            if status != "not_listed_on_statement" or counts[status]}}
 
 
 def connect_fact_store(path):

@@ -187,9 +187,14 @@ class FactSnapshotTests(unittest.TestCase):
                 db.execute("DELETE FROM fact_observations")
         result = self._execute(LOOKUP)
         self.assertEqual(result["observations_used"][0]["normalized_value_yuan"], "90")
-        for metric, value in [("净利润", "30"), ("归母净利润", "22")]:
+        for metric, value, original in [("净利润", "24", "30"), ("归母净利润", "19", "22")]:
             result = self._execute(f"比亚迪2024年{metric}是多少？")
-            self.assertEqual(result["observations_used"][0]["normalized_value_yuan"], value)
+            item = result["observations_used"][0]
+            self.assertEqual(item["normalized_value_yuan"], value)
+            self.assertEqual(item["original_value_yuan"], original)
+            self.assertTrue(item["differs_from_original"])
+            before = self._execute(f"比亚迪2024年{metric}是多少？", as_of_date="2026-03-31")
+            self.assertEqual(before["observations_used"][0]["normalized_value_yuan"], original)
 
     def test_market_missing_blank_selection_and_growth_guards(self):
         market = self._execute("2025年全市场营业收入Top 5")
@@ -210,7 +215,9 @@ class FactSnapshotTests(unittest.TestCase):
         ratio = self._execute("比亚迪2024年资产负债率是多少？")
         operation = ratio["calculations"][0]
         self.assertEqual(ratio["plan"]["formula_spec"]["denominator"], "total_assets")
-        self.assertEqual(operation["computed_value"], "40.00")
+        self.assertEqual(operation["computed_value"], "39.58")  # later comparative 190 / 480
+        original = self._execute("比亚迪2024年资产负债率是多少？", as_of_date="2026-03-31")
+        self.assertEqual(original["calculations"][0]["computed_value"], "40.00")
         self.assertIsNone(build_query_plan("筛选库内2024年资产负债率大于30%的公司", documents=self.catalog))
 
     def test_unavailable_operand_preserves_valid_facts_through_answer_contract(self):

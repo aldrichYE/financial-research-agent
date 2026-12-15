@@ -115,12 +115,34 @@ def _pick_observation(by_cell, docs, governance, company, year, metric, scope, e
     def key(row):
         return _precedence(row, docs[row["doc_id"]], metric, exact_label)
 
+    # Only a newer, comparable, verified disclosure can supersede the original.
+    # Resolve ties before comparing values, so disagreement cannot hide a conflict.
+    originals = [r for r in matching_label if r["source_role"] == "primary_period"]
+    original = max(originals, key=key, default=None)
+    if original and original["verification_status"] == "verified":
+        comparisons = []
+        for item in matching_label:
+            identity = _identity(docs[item["doc_id"]])
+            if (item["source_role"] == "comparative_period" and identity
+                    and identity[1][1] > original["period_end"]
+                    and item["verification_status"] == "verified"
+                    and "调整前" not in item["col_header"]
+                    and not _incompatible_captions((original, item))):
+                comparisons.append((identity[1][1], item))
+        if comparisons:
+            latest = max(end for end, _ in comparisons)
+            candidates = [item for end, item in comparisons if end == latest]
+            if any(Decimal(r["normalized_value_yuan"]) != Decimal(original["normalized_value_yuan"])
+                   for r in candidates):
+                matching_label = candidates
     best_key = max(map(key, matching_label))
     best = [row for row in matching_label if key(row) == best_key]
     values = {(row["verification_status"], row["normalized_value_yuan"], row["currency"]) for row in best}
     if len(values) != 1:
         return None, _gap("observation_conflict", "同等权威的披露值冲突，无法唯一取数", **location)
     row = min(best, key=lambda item: (item["physical_page"], item["col_index"], item["observation_id"]))
+    if row["verification_status"] == "not_listed_on_statement":
+        return None, _gap("not_listed_on_statement", "已核对资产负债表，未列示该科目", **location)
     if row["verification_status"] == "blank_cell":
         return None, _gap("blank_cell", "已定位到空白单元格，原报表未给出数字", **location)
     if row["verification_status"] != "verified":
@@ -128,6 +150,10 @@ def _pick_observation(by_cell, docs, governance, company, year, metric, scope, e
     if row["currency"] not in {"CNY", "RMB"} or row["normalized_value_yuan"] is None:
         return None, _gap("currency_unsupported", "无法将原币种与人民币金额无损对齐", **location)
     source = _source(row, docs[row["doc_id"]])
+    if (original and original["verification_status"] == "verified" and row["source_role"] == "comparative_period"
+            and Decimal(row["normalized_value_yuan"]) != Decimal(original["normalized_value_yuan"])):
+        source.update(differs_from_original=True, original_observation_id=original["observation_id"],
+                      original_value_yuan=original["normalized_value_yuan"])
     if not source["source"]:
         return None, _gap("missing_source", "快照未登记该观测的 PDF 证据路径", **location)
     return source, None

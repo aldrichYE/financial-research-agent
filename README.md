@@ -311,7 +311,9 @@ python -B scripts/ci/check_runtime.py --index-dir "$NEW_KB"
 
 ## v4.0-M1 可追溯财务事实
 
-受管 KB 的新快照登记 `facts.sqlite`，支持营业收入、营业成本、净利润、归母净利润、资产总计、负债合计、经营现金流净额和研发费用。原科目、报表口径、年度列、币种单位、物理页和原文行随每个观测保存。空白格和列期不明确的金额不参与计算。比较列和重述保留供查询时仲裁，历史时点查询需要已登记的披露日。
+受管 KB 的新快照在 `facts.sqlite` 登记 28 项主表指标，包含应收账款、存货、应付账款、应收票据、应收款项融资、应付票据、合同负债。查询按披露日过滤有效报告。同口径的新年报比较列与原报不同时，采用新披露值，并在观测中返回 `differs_from_original`、`original_observation_id` 和 `original_value_yuan`。差异本身不说明原因。
+
+日常问答通过 `facts/dag_planner.py` 复用毛利率、期间费用率、净现比与 ROE 公式。批量调用可用 `facts.derived_formulas.build_derived_plan` 构造子图，交给 `execute_dag` 使用同一快照和截止日执行。净现比要求净利润为正。DSO、DIO、DPO 使用期初期末平均余额及默认 365 天，应付周转率按营业成本计算。营运资本现金影响为主表余额变动估算，不能替代现金流量表附注。仅当相邻两期的辅助项均为空白（`blank_cell`）或未列示（`not_listed_on_statement`），包括两种状态混合时，才从聚合中排除，并在 `basis_spec` 列明构成和排除原因。核心项无值、辅助项仅单期有数或观测缺失（`missing_observation`）时，依赖该项的公式拒算。所有空值均不补零。
 
 ```bash
 python scripts/retrieval/manage_kb.py --kb-root "$NEW_KB" init \

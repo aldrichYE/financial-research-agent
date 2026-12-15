@@ -12,8 +12,13 @@ SCHEMA = "financial.crag_precheck.v1"
 _EXPLANATION = re.compile(r"原因|为什么|为何|解释|变动|附注|明细")
 _EXPLANATORY_PROSE = re.compile(r"原因|由于|源于|所致|主要由|系因|说明|管理层讨论|主营业务|面对的风险")
 _NUMERIC_LINE = re.compile(r"\d[\d,.]*\s*(?:元|人|股|%|‰|倍)")
+_TIME_PREFIX = re.compile(
+    r"^\s*(?:假设|假如|如果|若|按|以)(?:今天|当前|目前|当时)?(?:是|为)?[\s\d年月日,，。/-]+"
+)
+_RECENT_YEARS = re.compile(r"(?:最近|近|过去)\s*[一二两三四五六七八九十0-9]+\s*年")
 _SUBJECT = re.compile(
-    r"^[\s“「]*(?:(?:请问|请说明|请给出|请查询|帮我查询|查询|根据|依据|按照)\s*)?"
+    r"^[\s“「]*(?:(?:请问|请说明|请给出|根据|依据|按照|"
+    r"(?:请)?(?:帮我)?(?:查询|检查|核查|分析|评估|对比|比较|看看|查看|梳理|诊断))\s*)?"
     r"(?P<name>[\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z0-9·]{1,29}?)(?:的|在)?[”」]?(?=\s|$)"
 )
 _GENERIC_SUBJECT = re.compile(
@@ -45,6 +50,7 @@ def _external_subject(slots, residue, coverage, documents, bodies, formatted):
             or coverage.get("company_match_status") != "unknown"
             or not (slots["metric"] or slots["broad_topic"])):
         return None
+    residue = _RECENT_YEARS.sub(" ", _TIME_PREFIX.sub("", residue))
     name = _SUBJECT.match(residue)
     if not name:
         return None
