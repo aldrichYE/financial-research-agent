@@ -6,19 +6,49 @@ from sqlite3 import Error as DatabaseError
 from ..data.company_identity import CompanyDirectory
 from ..facts.dag_executor import execute_dag
 from ..facts.fact_executor import _time_context
-from ..facts.query_plan import _date
+from ..facts.query_plan import ALL_COVERED, _date
 from ..retrieval.index_identity import read_index_identity, resolve_snapshot
 from ..retrieval.snapshot_leases import snapshot_lease
 from .evidence_collector import collect_evidence
 from .narrator import narrate
 from .router import route_analysis_query
-from .schema import AnalysisResult, AuditedClaim
-from .templates import profitability_cashflow
+from .schema import AnalysisResult, AuditedClaim, PeerComparisonResult
+from .templates import dupont_roe, peer_comparison, profitability_cashflow
 
 
 def _resolve(documents, request):
     docs, governance = _time_context(documents, request.as_of_date, None)
-    match = CompanyDirectory(docs.values()).resolve(request.companies[0])
+    directory = CompanyDirectory(docs.values())
+    if request.template_id != peer_comparison.TEMPLATE_ID:
+        return _resolve_company(docs, governance, directory, request.companies[0], request)
+    names = request.companies
+    if names == (ALL_COVERED,):
+        names = sorted({docs[k]["companies"][0] for k in governance["active_doc_ids"]})
+    companies = {}
+    for name in names:
+        info, gaps = _resolve_company(docs, governance, directory, name, request)
+        if not info:
+            return {}, gaps
+        companies[info["company"]] = info
+    if len(companies) < 2:
+        return {}, [dict(code="insufficient_companies", message="横向对比至少需要两家不同公司")]
+    requested = sorted({y for info in companies.values() for y in info["requested_periods"]})
+    available = {c: info["periods"] for c, info in companies.items()}
+    gaps = []
+    for company, info in companies.items():
+        excluded = {r["period"] for r in info["excluded_reports"]}
+        for year in requested:
+            if year not in available[company]:
+                gaps.append(dict(company=company, period=year,
+                                 code="excluded_report" if year in excluded else "missing_report",
+                                 message=f"{company} 年报不可用，排除出当年排名"))
+    return dict(companies=list(companies), company_periods=available, requested_periods=requested,
+                periods=sorted({y for years in available.values() for y in years}),
+                statement_scope=request.statement_scope), gaps
+
+
+def _resolve_company(docs, governance, directory, name, request):
+    match = directory.resolve(name)
     if match.status != "unique":
         return {}, [dict(code="outside_or_ambiguous_company", message="公司不在库内或名称不唯一")]
     company, = match.companies
@@ -48,7 +78,7 @@ def _resolve(documents, request):
 class AnalysisEngine:
     def __init__(self, index_dir, *, evidence_collector=None, narrator=None, client_factory=None):
         self.index_dir = index_dir
-        self.templates = {profitability_cashflow.TEMPLATE_ID: profitability_cashflow}
+        self.templates = {t.TEMPLATE_ID: t for t in (profitability_cashflow, dupont_roe, peer_comparison)}
         self.evidence_collector = evidence_collector or collect_evidence
         self.narrator = narrator or narrate
         self.client_factory = client_factory
@@ -80,8 +110,11 @@ class AnalysisEngine:
                 raise ValueError("离线取证只支持 bm25 或 auto")
             if request.statement_scope not in ("parent", "consolidated"):
                 raise ValueError("请指定单一合并或母公司口径")
-            if (not isinstance(request.companies, tuple) or len(request.companies) != 1
-                    or not isinstance(request.companies[0], str)):
+            template = self.templates[request.template_id]
+            if (not isinstance(request.companies, tuple) or not request.companies
+                    or any(not isinstance(c, str) for c in request.companies)):
+                raise ValueError("请指定公司" if template is peer_comparison else "该模板要求单家公司")
+            if template is not peer_comparison and len(request.companies) != 1:
                 raise ValueError("该模板要求单家公司")
             if request.periods is not None and (
                     not isinstance(request.periods, tuple) or not request.periods
@@ -89,8 +122,13 @@ class AnalysisEngine:
                 raise ValueError("年度须为非空整数序列")
             if request.as_of_date is not None:
                 _date(request.as_of_date)
-            template = self.templates[request.template_id]
-            thresholds = template.resolve_thresholds(request.rule_thresholds)
+            thresholds = {}
+            if template is profitability_cashflow:
+                thresholds = template.resolve_thresholds(request.rule_thresholds)
+            elif request.execution_mode != "calc_only" or request.rule_thresholds:
+                raise ValueError("该模板仅支持 calc_only 及固定规则")
+            elif request.statement_scope == "parent":
+                raise ValueError("母公司报表缺少归母口径，请使用合并报表")
         except ValueError as exc:
             return _stop(base, "refused", [dict(code="invalid_request", message=str(exc))])
         try:
@@ -110,8 +148,9 @@ class AnalysisEngine:
                     raise ValueError("快照未登记财务事实库")
                 binding = dict(kb_version_id=identity["kb_version_id"], documents=documents,
                                as_of_date=request.as_of_date)
-                plan, annual = template.build_plan(path, **binding, company=resolved["company"],
-                                                   periods=resolved["periods"], scope=request.statement_scope)
+                target = (dict(company_periods=resolved["company_periods"]) if template is peer_comparison
+                          else dict(company=resolved["company"], periods=resolved["periods"]))
+                plan, annual = template.build_plan(path, **binding, **target, scope=request.statement_scope)
                 receipt = execute_dag(path, plan, **binding)
                 if not receipt["dag_nodes"]:
                     return _stop(base, "error", receipt["coverage_gaps"], receipt)
@@ -130,18 +169,25 @@ class AnalysisEngine:
 
 
 def _stop(base, status, gaps, receipt=None):
-    return AnalysisResult(**base, status=status, coverage_gaps=gaps, unconfirmed_items=gaps,
-                          dag_execution_receipt=receipt or {})
+    result_type = PeerComparisonResult if base["template_id"] == peer_comparison.TEMPLATE_ID else AnalysisResult
+    return result_type(**base, status=status, coverage_gaps=gaps, unconfirmed_items=gaps,
+                       dag_execution_receipt=receipt or {})
 
 
 def _assemble(base, template, annual, receipt, gaps):
     resolved = base["request_resolved"]
-    company = resolved["company"]
+    company = resolved.get("company")
+    peer = template is peer_comparison
     nodes = {n["node_id"]: n for n in receipt["dag_nodes"]}
-    metrics = [{**nodes[i], "metric_code": name, "period": year}
-               for year, row in annual.items() for name, i in row.items()
+    metrics = [{**nodes[i], "metric_code": name, "period": int(nodes[i]["financial_type"]["period_end"][:4]),
+                **({"company": nodes[i]["financial_type"]["company_id"]} if peer else {})}
+               for row in annual.values() for name, i in row.items()
                if nodes[i]["op"] != "FACT_LOOKUP" and nodes[i]["status"] == "verified"]
-    signals, skipped = template.evaluate_signals(company, annual, nodes, resolved["rule_thresholds"])
+    extra, skipped = {}, []
+    if peer:
+        signals, extra = template.compare(annual, nodes, resolved)
+    else:
+        signals, skipped = template.evaluate_signals(company, annual, nodes, resolved["rule_thresholds"])
     gaps.extend(receipt["coverage_gaps"])
     status = "partial" if gaps else "completed"
     facts, references, claims = [], {}, []
@@ -161,9 +207,15 @@ def _assemble(base, template, annual, receipt, gaps):
                                      f"比较列 {obs['normalized_value_yuan']} 元，原值 {obs['original_value_yuan']} 元"
                                      f"（{obs['original_observation_id']}），原因未确认。"))
 
-    def claim(kind, text, periods, ids, basis=None):
+            if peer:
+                gap = gaps[-1]
+                gap["company"] = obs["company"]
+                gap["message"] = gap["company"] + " " + gap["message"]
+                extra["comparability_notices"].append(gap)
+
+    def claim(kind, text, periods, ids, basis=None, owner=company):
         oids = tuple(dict.fromkeys(oid for i in ids for oid in nodes[i]["source_observation_ids"]))
-        claims.append(AuditedClaim(f"C{len(claims) + 1}", kind, text, company, periods, ids, oids,
+        claims.append(AuditedClaim(f"C{len(claims) + 1}", kind, text, owner, periods, ids, oids,
                                    tuple(references[o] for o in oids), basis,
                                    "unconfirmed" if kind == "unconfirmed" else "verified"))
 
@@ -172,18 +224,25 @@ def _assemble(base, template, annual, receipt, gaps):
         kind = "disclosed_fact" if node["op"] == "FACT_LOOKUP" else "computed_metric"
         year = int(node["financial_type"]["period_end"][:4])
         years = (year - 1, year) if node["op"] in ("YOY", "PERCENTAGE_POINT", "STOCK_CHANGE") or (
-            kind == "computed_metric" and item["metric_code"].endswith("_diff")) else (year,)
-        claim(kind, f"{node['label']} {node['computed_value']}{node['unit']}", years,
-              (node["node_id"],), node["basis_spec"])
+            kind == "computed_metric" and item["metric_code"].endswith(("_diff", "_effect_pp", "_effect_sum_pp"))) else (year,)
+        owner = node["financial_type"]["company_id"]
+        prefix = owner + " " if peer else ""
+        claim(kind, f"{prefix}{node['label']} {node['computed_value']}{node['unit']}", years,
+              (node["node_id"],), node["basis_spec"], owner)
     for signal in signals:
         claim("deterministic_signal", signal.title + "。" + signal.caveat, signal.periods,
-              signal.evidence_node_ids, signal.rule_expression)
-    unconfirmed = [*gaps, *skipped, *template.boundaries(metrics)]
+              signal.evidence_node_ids, signal.rule_expression, signal.company)
+    if template is profitability_cashflow:
+        skipped.extend(template.boundaries(metrics))
+    if peer:
+        skipped.extend(n for n in extra["comparability_notices"] if n["code"] != "restatement_notice")
+    unconfirmed = [*gaps, *skipped]
     for item in unconfirmed:
         ids = (item["node_id"],) if item.get("node_id") else item.get("node_ids", ())
         years = (item["period"],) if item.get("period") else item.get("periods", ())
-        claim("unconfirmed", item["message"], years, ids)
-    return AnalysisResult(**base, status=status, disclosed_facts=facts, computed_metrics=metrics,
+        claim("unconfirmed", item["message"], years, ids, owner=item.get("company") if peer else company)
+    result_type = PeerComparisonResult if peer else AnalysisResult
+    return result_type(**base, **extra, status=status, disclosed_facts=facts, computed_metrics=metrics,
                           diagnostic_signals=signals, audited_claims=claims, unconfirmed_items=unconfirmed,
                           coverage_gaps=gaps, references=tuple(references.values()), dag_execution_receipt=receipt)
 
@@ -192,9 +251,17 @@ def render_markdown(result):
     if isinstance(result, AnalysisResult):
         result = result.to_dict()
     resolved = result['request_resolved']
-    lines = [f"# {resolved.get('company', '')} 盈利能力与利润现金流质量分析", "",
+    title = f"{resolved.get('company', '')} 盈利能力与利润现金流质量分析"
+    if result["template_id"] == dupont_roe.TEMPLATE_ID:
+        title = f"{resolved.get('company', '')} 杜邦三因素 ROE 拆解"
+    peer = result["template_id"] == peer_comparison.TEMPLATE_ID
+    lines = ["# " + ("多公司横向对比矩阵" if peer else title), "",
              f"{result['status']} · {resolved.get('statement_scope', '')} · {result['kb_version_id'] or '无快照'}"
              f" · 截止日 {result['as_of_date'] or '未指定'}"]
+    if peer:
+        lines.extend(peer_comparison.markdown(result))
+    if result["template_id"] == dupont_roe.TEMPLATE_ID and result["computed_metrics"]:
+        lines.extend(dupont_roe.markdown(result))
     if not result['audited_claims']:
         lines.extend(g["message"] for g in result['coverage_gaps'])
     for kind, heading in (("disclosed_fact", "披露事实"), ("computed_metric", "计算指标"),
