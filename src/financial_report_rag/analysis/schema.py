@@ -99,3 +99,10 @@ class AnalysisResult(_Contract):
         if self.status not in get_args(Status):
             raise ValueError("invalid analysis status")
         super().__post_init__()
+
+
+@dataclass(frozen=True)
+class PeerComparisonResult(AnalysisResult):
+    comparison_matrix: tuple[Mapping, ...] = ()
+    rankings: tuple[Mapping, ...] = ()
+    comparability_notices: tuple[Mapping, ...] = ()

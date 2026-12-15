@@ -45,7 +45,8 @@ class FormulaBuilder:
                                 tuple(self.outputs), cutoff, rank, explanation, market, single)
 
 
-def add_formula(b, company, year, scope, name, metrics=(), exact=None, *, unlisted=(), exclusions=None, days=365):
+def add_formula(b, company, year, scope, name, metrics=(), exact=None, *, unlisted=(), exclusions=None,
+                days=365, exact_ratio=False):
     """Only exclude optional items confirmed blank or unlisted at both endpoints."""
     exact = exact or {}
     name = NAMES.get(name, name)
@@ -60,6 +61,27 @@ def add_formula(b, company, year, scope, name, metrics=(), exact=None, *, unlist
     def fact(metric, period=year):
         return b.fact(company, period, metric, scope, exact.get(metric, METRIC_LABELS[metric] if metric in EXACT_METRIC_LABELS else None))
 
+    if name == "dupont_roe_product":
+        return add_dupont_year(b, company, year, scope, exact=exact)[name]
+    if name in DUPONT_CHANGES:
+        previous = add_dupont_year(b, company, year - 1, scope, exact=exact)
+        return add_dupont_year(b, company, year, scope, previous, exact=exact)[name]
+    if name == "attributable_net_margin":
+        return b.add("RATIO", fact("net_profit_attributable"), fact("revenue"),
+                     label="归母净利率", exact_ratio=True)
+    if name in ("total_asset_turnover", "equity_multiplier"):
+        def average(code):
+            return b.add("AVG_BALANCE", fact(code, year - 1), fact(code),
+                         basis_spec=f"avg_balance_arithmetic[{code}]")
+
+        assets = average("total_assets")
+        if name == "total_asset_turnover":
+            return b.add("DIVIDE", fact("revenue"), assets, label="总资产周转率",
+                         basis_spec="avg_balance_arithmetic[total_assets]",
+                         positive_denominator_only=True, exact_ratio=True, unit="次")
+        return b.add("DIVIDE", assets, average("equity_attributable"), label="归母权益乘数",
+                     basis_spec="avg_balance_arithmetic[total_assets/equity_attributable]",
+                     positive_denominator_only=True, exact_ratio=True, unit="倍")
     if name == "wc_cash_impact":
         assets = [m for m in (*RECEIVABLES, "inventory") if m not in omitted]
         debts = [m for m in (*PAYABLES, "contract_liabilities") if m not in omitted]
@@ -109,10 +131,45 @@ def add_formula(b, company, year, scope, name, metrics=(), exact=None, *, unlist
         basis = "avg_equity_arithmetic"
         average = b.add("AVG_BALANCE", fact("equity_attributable", year - 1), fact("equity_attributable"),
                         label="期初期末归母净资产算术平均值", basis_spec=basis)
-        return b.add("RATIO", fact("net_profit_attributable"), average, label=name, basis_spec=basis)
+        return b.add("RATIO", fact("net_profit_attributable"), average, label=name, basis_spec=basis,
+                     **({"exact_ratio": True} if exact_ratio else {}))
     else:
         numerator, denominator = map(fact, KNOWN_RATIOS[name])
     return b.add("RATIO", numerator, denominator, label=name)
+
+
+DUPONT_BASIS = "三因素连环替代法（归母净利率→总资产周转率→归母权益乘数），拆解结果存在顺序敏感性"
+DUPONT_FACTORS = ("attributable_net_margin", "total_asset_turnover", "equity_multiplier")
+EFFECTS = ("dupont_margin_effect_pp", "dupont_turnover_effect_pp", "dupont_leverage_effect_pp")
+DUPONT_CHANGES = (*EFFECTS, "dupont_effect_sum_pp", "roe_pp", "attributable_net_margin_pp",
+                  "total_asset_turnover_diff", "equity_multiplier_diff")
+
+
+def add_dupont_year(b, company, year, scope, previous=None, *, exact=None):
+    row = {code: add_formula(b, company, year, scope, code, exact=exact, exact_ratio=True)
+           for code in (*DUPONT_FACTORS, "roe")}
+    margin, turnover, leverage = DUPONT_FACTORS
+
+    def product(m, t, leverage_id, label, *, prior_t=False, prior_l=False):
+        first = b.add("MULTIPLY", m, t, prior_factor=prior_t, preserve_percent=True,
+                      basis_spec=DUPONT_BASIS, label="杜邦中间乘积")
+        return b.add("MULTIPLY", first, leverage_id, prior_factor=prior_l, preserve_percent=True,
+                     basis_spec=DUPONT_BASIS, label=label)
+
+    row["dupont_roe_product"] = product(row[margin], row[turnover], row[leverage], "三因素乘积")
+    if previous:
+        for code, label in zip(("roe", *DUPONT_FACTORS), ("ROE", "归母净利率", "总资产周转率", "归母权益乘数"), strict=True):
+            percent = code in ("roe", margin)
+            row[code + ("_pp" if percent else "_diff")] = b.add(
+                "PERCENTAGE_POINT" if percent else "SUBTRACT", row[code], previous[code], label=label + "变化")
+        row[EFFECTS[0]] = product(row[margin + "_pp"], previous[turnover], previous[leverage],
+                                  "归母净利率贡献", prior_t=True, prior_l=True)
+        row[EFFECTS[1]] = product(row[margin], row[turnover + "_diff"], previous[leverage],
+                                  "总资产周转率贡献", prior_l=True)
+        row[EFFECTS[2]] = product(row[margin], row[turnover], row[leverage + "_diff"], "权益乘数贡献")
+        row["dupont_effect_sum_pp"] = b.add("ADD", *(row[k] for k in EFFECTS),
+                                            label="三因素贡献合计", basis_spec=DUPONT_BASIS)
+    return row
 
 
 def working_capital_exclusions(path, *, kb_version_id, documents, company, year, scope,
@@ -146,6 +203,11 @@ def build_derived_plan(path, *, kb_version_id, documents, company, year, formula
             path, kb_version_id=kb_version_id, documents=documents, company=company, year=year,
             scope=scope, as_of_date=as_of_date, version_registry=version_registry)
     builder = FormulaBuilder()
+    dupont = {}
+    if set(DUPONT_CHANGES).intersection(names):
+        previous = add_dupont_year(builder, company, year - 1, scope)
+        dupont = add_dupont_year(builder, company, year, scope, previous)
     for name in names:
-        builder.outputs.append(add_formula(builder, company, year, scope, name, exclusions=exclusions))
+        builder.outputs.append(dupont.get(name) or add_formula(builder, company, year, scope, name,
+                                                              exclusions=exclusions))
     return builder.finish("trend_calc", as_of_date)

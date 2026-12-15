@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import replace
 from decimal import Decimal, ROUND_HALF_UP, localcontext
+from fractions import Fraction
 
 from ..generation.calculator import _decimal_text, parse_decimal, ratio_percent, relative_percent
 from . import fact_executor as facts
@@ -66,12 +67,14 @@ def _arithmetic(node, args, types):
     if op == "SUBTRACT":
         return abs(a - b) if node.params.get("absolute") else a - b
     if op == "MULTIPLY":
+        if node.params.get("preserve_percent") is True:
+            return a * b
         x, y = (v / 100 if t.dimension == "percent" else v for v, t in zip(args, types, strict=True))
         return x * y
     if op == "DIVIDE":
         return a / b
     if op == "RATIO":
-        return ratio_percent(a, b)
+        return a / b * 100 if isinstance(a, Fraction) else ratio_percent(a, b)
     if op == "AVG_BALANCE":
         return (a + b) / 2
     if op == "YOY":
@@ -167,6 +170,7 @@ class _Run:
         self.plan, self.report = plan, report
         self.groups, self.docs, self.governance = groups, docs, governance
         self.values, self.nodes, self.sources, self.observations = {}, {}, {}, {}
+        self.exact = {}
         self.calculations, self.gaps = [], []
 
     def single_calculation(self, node, parents):
@@ -190,6 +194,8 @@ class _Run:
         sources = [self.sources[i] for i in ids]
         label = node.params.get("label", op)
         unit = _UNITS[t.dimension]
+        if t.dimension == "ratio" and node.params.get("unit") in ("次", "倍"):
+            unit = node.params["unit"]
         error, value, calc = None, None, None
         if op == "FACT_LOOKUP":
             item, gap = facts._pick_observation(self.groups, self.docs, self.governance, owner, year, t.metric_code,
@@ -226,7 +232,18 @@ class _Run:
                     args = [self.values[i] for i in node.inputs]
                     _check_values(node, *args)
                     if not self.plan.single_plan:
+                        # Keep recurring quotients exact through substitution. Project each
+                        # node independently into the receipt's 220-digit Decimal context.
+                        exact = (op in ("RATIO", "DIVIDE") and node.params.get("exact_ratio") is True
+                                 or op in ("MULTIPLY", "SUBTRACT", "ADD", "PERCENTAGE_POINT")
+                                 and any(i in self.exact for i in node.inputs))
+                        if exact:
+                            args = [self.exact[i] if i in self.exact else Fraction(self.values[i])
+                                    for i in node.inputs]
                         value = _arithmetic(node, args, [self.report.types[i] for i in node.inputs])
+                        if exact:
+                            self.exact[key] = value
+                            value = Decimal(value.numerator) / value.denominator
                 except ValueError as exc:
                     error = str(exc)
             if self.plan.single_plan:
@@ -263,6 +280,9 @@ class _Run:
                                unit=unit, financial_type=t.to_dict(), status=status, error_code=error,
                                missing_inputs=missing, basis_spec=t.basis_spec, input_node_ids=list(node.inputs),
                                source_observation_ids=ids, is_output=key in self.plan.output_node_ids)
+
+        if key in self.exact:
+            self.nodes[key]["exact_value"] = str(self.exact[key])
 
     def finish(self, kb_version_id, slots, companies, covered):
         plan, gaps = self.plan, self.gaps

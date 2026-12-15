@@ -56,7 +56,7 @@ def _lookup(p, cutoff):
                          knowledge_as_of=cutoff, basis_spec=p.get("basis_spec"))
 
 
-def _infer(node, args, cutoff):
+def _infer(node, args, cutoff, nodes):
     op, p = node.op, node.params
     if op == "FACT_LOOKUP":
         return _lookup(p, cutoff)
@@ -104,6 +104,15 @@ def _infer(node, args, cutoff):
         _require(basis != "ending_balance", "basis_mismatch")
         return replace(b, period_start=b.period_end[:4] + "-01-01", basis_spec=basis or default)
     if op == "MULTIPLY":
+        if p.get("preserve_percent") is True:
+            _require(a.dimension in ("percent", "percentage_point") and b.dimension == "ratio",
+                     "dimension_mismatch")
+            prior = p.get("prior_factor", False)
+            _require(type(prior) is bool and (not prior or a.dimension == "percentage_point")
+                     and int(a.period_end[:4]) == int(b.period_end[:4]) + prior, "period_mismatch")
+            # A percent times a ratio change contributes percentage points.
+            dim = "percentage_point" if nodes[node.inputs[1]].op == "SUBTRACT" else a.dimension
+            return replace(base, dimension=dim, temporal_kind="derived", currency=None)
         _require(len(years) == 1, "period_mismatch")
         _require(dims & {"ratio", "percent", "scalar"}, "dimension_mismatch")
         if "money" in dims:
@@ -160,7 +169,7 @@ def validate_dag_plan(plan: FinancialDAGPlan) -> ValidationReport:
         signatures, shapes = {}, {}
         for current in order:
             node = nodes[current]
-            t = types[current] = _infer(node, [types[i] for i in node.inputs], plan.as_of_date)
+            t = types[current] = _infer(node, [types[i] for i in node.inputs], plan.as_of_date, nodes)
             if node.op == "DAYS_FROM_TURNOVER":
                 from .derived_formulas import TURNOVER
                 rate = nodes[node.inputs[0]]
