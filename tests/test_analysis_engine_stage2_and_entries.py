@@ -12,8 +12,10 @@ from fastapi.testclient import TestClient
 
 from financial_report_rag.analysis import AnalysisEngine, AnalysisRequest, render_markdown
 from financial_report_rag.analysis.evidence_collector import NOTE
+from financial_report_rag.analysis.narrator import _verify
 from financial_report_rag.analysis.router import route_analysis_query
 from financial_report_rag.analysis.templates.profitability_cashflow import TEMPLATE_ID
+from financial_report_rag.generation.citation_verifier import CitationVerifier
 from financial_report_rag.generation.llm_client import OpenAIChatConfig
 from financial_report_rag.request_context import request_id_headers, request_scope
 from financial_report_rag.service.api import create_app, validate_route_auth_policy
@@ -76,7 +78,7 @@ class StageTwoTests(unittest.TestCase):
         engine = AnalysisEngine(self.kb, client_factory=factory)
         r = engine.run(replace(self.request, execution_mode="calc_plus_evidence", as_of_date="2025-04-01"))
         self.assertEqual(r.request_resolved["periods"], (2024,))
-        self.assertEqual(r.trace_summary["retrieval_calls"], 3)
+        self.assertEqual(r.trace_summary["retrieval_calls"], 4)
         self.assertTrue(all(c["doc_id"] in r.request_resolved["allowed_doc_ids"] for c in r.references))
         self.assertEqual(r.trace_summary["llm_calls"], 0)
         empty = AnalysisEngine(self.kb, evidence_collector=lambda *args: ([], {}), client_factory=factory)
@@ -84,6 +86,31 @@ class StageTwoTests(unittest.TestCase):
         self.assertEqual(r.narrative_attribution["status"], "not_disclosed")
         self.assertEqual(sum(g["code"] == "not_disclosed" for g in r.unconfirmed_items), 2)
         factory.assert_not_called()
+
+    def test_profitability_requires_local_explanations(self):
+        request = replace(self.request, execution_mode="calc_plus_evidence", as_of_date="2025-04-01")
+        key = next(k for k, d in self.documents.items()
+                   if d["company"] == BYD and d["report_period"]["end"] == "2024-12-31")
+        texts = [
+            "主要会计数据和财务指标的说明√适用□不适用归母净利润下降主要系原料涨价。",
+            "第三节 管理层讨论与分析",
+            "研发人员构成发生重大变化的原因□适用√不适用研发投入占营业收入比例变动原因□适用√不适用",
+            "营业收入、营业成本和毛利率同比增长。经营活动现金流量净额下降主要系应收增加。",
+            "净利润变动原因说明：□适用 √不适用",
+            "营业收入同比增长，主要由于订单增加。",
+            "|毛利率|下降|主要原因是原材料价格上涨|",
+            "凭借规模优势，主营业务盈利能力提升。",
+            "第四节 公司治理",
+            "净利润增长主要系销量增加。",
+        ]
+        with patch("financial_report_rag.analysis.evidence_collector.RoutedRetriever") as reader:
+            handle = reader.return_value
+            handle.metadata = [dict(doc_id=key, text=text, pages=[i], chunk_id=str(i))
+                               for i, text in enumerate(texts, 1)]
+            handle.retrieve.return_value.results = [SimpleNamespace(chunk=c) for c in handle.metadata]
+            result = AnalysisEngine(self.kb).run(request)
+        selected = [r["text"] for r in result.references if "profitability" in r.get("dimensions", ())]
+        self.assertCountEqual(selected, [texts[0], texts[5], texts[6]])
 
     def test_scoped_title_fallback_and_shared_chunk(self):
         request = replace(self.request, execution_mode="calc_plus_evidence", as_of_date="2025-04-01")
@@ -106,6 +133,28 @@ class StageTwoTests(unittest.TestCase):
         self.assertEqual(note["text"], NOTE)
         self.assertEqual(shared["dimensions"], ("profitability", "cashflow_wc"))
         self.assertEqual({note["doc_id"], shared["doc_id"]}, {key})
+
+    def test_numbered_causes_require_same_anchored_source(self):
+        refs = {i: dict(ref_id=f"资料{i}", doc_id=f"doc{i}", source=f"{i}.pdf", pages=[1], period=2024)
+                for i in (1, 2)}
+        first = "（1）销量增加。"
+        second = "2）产品结构改善。"
+        direct = "订单增长拉动营业收入提升。"
+        sources = {1: "净利润增长主要系：\n" + first + second + direct,
+                   2: second + "原因说明：" + first + "甲" * 201 + "（3）成本下降。"}
+        verifier = CitationVerifier(sources, list(refs.values()))
+
+        def verify(number, quote):
+            return _verify(dict(cause_status="disclosed", explanation=quote,
+                                citations=[dict(ref=number, quote=quote)]), verifier, refs)
+
+        for quote in (first, second, direct):
+            self.assertEqual(verify(1, quote)["explanation"], quote)
+        for number, quote in [(1, "销量增加。"), (2, second), (2, "（3）成本下降。")]:
+            with self.subTest(quote=quote), self.assertRaisesRegex(ValueError, "no_explicit_cause"):
+                verify(number, quote)
+        with self.assertRaisesRegex(ValueError, "未逐字"):
+            verify(1, "（1）销量翻倍。")
 
     def test_parallel_verification_and_immutable_ledger(self):
         barrier = Barrier(2, timeout=5)
