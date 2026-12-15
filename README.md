@@ -315,6 +315,17 @@ python -B scripts/ci/check_runtime.py --index-dir "$NEW_KB"
 
 日常问答通过 `facts/dag_planner.py` 复用毛利率、期间费用率、净现比与 ROE 公式。批量调用可用 `facts.derived_formulas.build_derived_plan` 构造子图，交给 `execute_dag` 使用同一快照和截止日执行。净现比要求净利润为正。DSO、DIO、DPO 使用期初期末平均余额及默认 365 天，应付周转率按营业成本计算。营运资本现金影响为主表余额变动估算，不能替代现金流量表附注。仅当相邻两期的辅助项均为空白（`blank_cell`）或未列示（`not_listed_on_statement`），包括两种状态混合时，才从聚合中排除，并在 `basis_spec` 列明构成和排除原因。核心项无值、辅助项仅单期有数或观测缺失（`missing_observation`）时，依赖该项的公式拒算。所有空值均不补零。
 
+单公司盈利能力与利润现金流质量分析使用独立离线 CLI。省略 `--periods` 时检查库内全部年报，可用 `--kb-version` 固定快照、`--as-of-date YYYY-MM-DD` 限制披露日期。仅支持 `calc_only`。母公司口径不计算归母净利润。同比只比较所选相邻年度，净利润非正时跳过净现比。结果中的 `partial` 保留已核实部分，`restatement_notice` 仅提示原报与比较列差异。
+
+```bash
+python scripts/analysis/run_analysis.py --index-dir "$NEW_KB" \
+  --template profitability_cashflow_quality --company "$COMPANY" \
+  --periods 2023 2024 2025 --scope consolidated --execution-mode calc_only \
+  --output-json work/analysis.json --output-md work/analysis.md
+```
+
+Python 入口为 `AnalysisEngine(index_dir).run(AnalysisRequest(...))`，用 `result.to_dict()` 导出 JSON。请求的 `rule_thresholds` 支持十进制字符串。默认净现比低于 `cash_conversion=0.80`、利润率变化不高于 `margin_compression_pp=-1.0` 个百分点、应收账款或存货增加且增速领先营收至少 `outpace_pp=10` 个百分点时分别提示。主表估算营运资本现金影响与净现差额均为负且两者之比至少为 `wc_drain_ratio=0.30` 时提示现金拖累。信号只提供研究线索。
+
 ```bash
 python scripts/retrieval/manage_kb.py --kb-root "$NEW_KB" init \
   --from-index "$HYBRID_INDEX" --vector-backend qdrant --json
