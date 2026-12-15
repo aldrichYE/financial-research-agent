@@ -3,3 +3,13 @@ fileWatcherType = "none"
 
 [client]
 showErrorDetails = true
+
+[theme]
+base = "light"
+primaryColor = "#087564"
+backgroundColor = "#F4F7F6"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#142E2B"
+borderColor = "#D8E2DF"
+showWidgetBorder = true
+baseRadius = "0.5rem"
