@@ -1,6 +1,6 @@
-"""Snapshot-pinned offline analysis and claim rendering."""
+"""Snapshot-pinned analysis and claim rendering."""
+from dataclasses import replace
 import json
-from pathlib import Path
 from sqlite3 import Error as DatabaseError
 
 from ..data.company_identity import CompanyDirectory
@@ -9,6 +9,9 @@ from ..facts.fact_executor import _time_context
 from ..facts.query_plan import _date
 from ..retrieval.index_identity import read_index_identity, resolve_snapshot
 from ..retrieval.snapshot_leases import snapshot_lease
+from .evidence_collector import collect_evidence
+from .narrator import narrate
+from .router import route_analysis_query
 from .schema import AnalysisResult, AuditedClaim
 from .templates import profitability_cashflow
 
@@ -43,20 +46,38 @@ def _resolve(documents, request):
 
 
 class AnalysisEngine:
-    def __init__(self, index_dir, *, evidence_collector=None, narrator=None):
+    def __init__(self, index_dir, *, evidence_collector=None, narrator=None, client_factory=None):
         self.index_dir = index_dir
         self.templates = {profitability_cashflow.TEMPLATE_ID: profitability_cashflow}
-        self.evidence_collector = evidence_collector
-        self.narrator = narrator
+        self.evidence_collector = evidence_collector or collect_evidence
+        self.narrator = narrator or narrate
+        self.client_factory = client_factory
+
+    def run_query(self, query, *, kb_version=None, **options):
+        snapshot = resolve_snapshot(self.index_dir, kb_version)
+        with snapshot_lease(*snapshot):
+            catalog = snapshot[0] / "catalog.json"
+            if not catalog.is_file():
+                return None
+            documents = json.loads(catalog.read_text(encoding="utf-8"))
+            request = route_analysis_query(query, documents, kb_version=kb_version, **options)
+            return self._run(request, snapshot, documents) if request else None
 
     def run(self, request):
+        return self._run(request, None, None)
+
+    def _run(self, request, snapshot, documents):
         base = dict(template_id=request.template_id, execution_mode=request.execution_mode,
                     as_of_date=request.as_of_date, kb_version_id=None, request_resolved={})
         try:
             if request.template_id not in self.templates:
                 raise ValueError("未知分析模板")
-            if request.execution_mode != "calc_only":
-                raise ValueError("Stage 1 仅支持 calc_only")
+            if request.execution_mode not in ("calc_only", "calc_plus_evidence", "full_generation"):
+                raise ValueError("未知分析模式")
+            if request.retrieval_mode not in ("bm25", "auto", "dense", "hybrid"):
+                raise ValueError("未知检索模式")
+            if request.execution_mode == "calc_plus_evidence" and request.retrieval_mode in ("dense", "hybrid"):
+                raise ValueError("离线取证只支持 bm25 或 auto")
             if request.statement_scope not in ("parent", "consolidated"):
                 raise ValueError("请指定单一合并或母公司口径")
             if (not isinstance(request.companies, tuple) or len(request.companies) != 1
@@ -73,11 +94,12 @@ class AnalysisEngine:
         except ValueError as exc:
             return _stop(base, "refused", [dict(code="invalid_request", message=str(exc))])
         try:
-            snapshot = resolve_snapshot(self.index_dir, request.kb_version)
+            snapshot = snapshot or resolve_snapshot(self.index_dir, request.kb_version)
             with snapshot_lease(*snapshot):
                 identity = read_index_identity(self.index_dir, _resolved=snapshot)
                 base["kb_version_id"] = identity["kb_version_id"]
-                documents = json.loads((Path(identity["snapshot_dir"]) / "catalog.json").read_text(encoding="utf-8"))
+                if documents is None:
+                    documents = json.loads((snapshot[0] / "catalog.json").read_text(encoding="utf-8"))
                 resolved, gaps = _resolve(documents, request)
                 base["request_resolved"] = resolved
                 if not resolved.get("periods"):
@@ -93,7 +115,16 @@ class AnalysisEngine:
                 receipt = execute_dag(path, plan, **binding)
                 if not receipt["dag_nodes"]:
                     return _stop(base, "error", receipt["coverage_gaps"], receipt)
-                return _assemble(base, template, annual, receipt, gaps)
+                result = _assemble(base, template, annual, receipt, gaps)
+                if request.execution_mode == "calc_only":
+                    return result
+                mode = "bm25" if request.retrieval_mode == "auto" else request.retrieval_mode
+                refs, trace = self.evidence_collector(result, identity, documents, mode)
+                result = replace(result, references=[*result.references, *refs],
+                                 trace_summary={**result.trace_summary, **trace})
+                if request.execution_mode == "calc_plus_evidence":
+                    return result
+                return self.narrator(result, refs, self.client_factory)
         except (OSError, DatabaseError, ValueError, KeyError) as exc:
             return _stop(base, "error", [dict(code="analysis_error", message=str(exc))])
 
@@ -158,23 +189,30 @@ def _assemble(base, template, annual, receipt, gaps):
 
 
 def render_markdown(result):
-    resolved = result.request_resolved
+    if isinstance(result, AnalysisResult):
+        result = result.to_dict()
+    resolved = result['request_resolved']
     lines = [f"# {resolved.get('company', '')} 盈利能力与利润现金流质量分析", "",
-             f"{result.status} · {resolved.get('statement_scope', '')} · {result.kb_version_id or '无快照'}"
-             f" · 截止日 {result.as_of_date or '未指定'}"]
-    if not result.audited_claims:
-        lines.extend(g["message"] for g in result.coverage_gaps)
+             f"{result['status']} · {resolved.get('statement_scope', '')} · {result['kb_version_id'] or '无快照'}"
+             f" · 截止日 {result['as_of_date'] or '未指定'}"]
+    if not result['audited_claims']:
+        lines.extend(g["message"] for g in result['coverage_gaps'])
     for kind, heading in (("disclosed_fact", "披露事实"), ("computed_metric", "计算指标"),
-                          ("deterministic_signal", "诊断线索"), ("unconfirmed", "未确认事项与口径提示")):
+                          ("deterministic_signal", "诊断线索"), ("llm_inference", "模型归因（逐字引文）"),
+                          ("unconfirmed", "未确认事项与口径提示")):
         lines.extend(["", "## " + heading, ""])
-        for claim in result.audited_claims:
-            if claim.kind == kind:
-                years = "–".join(map(str, claim.periods))
-                refs = "".join(f"[{ref['ref_id']}]" for ref in claim.citations)
-                basis = f"（{claim.basis_spec}）" if claim.basis_spec else ""
-                lines.append(f"- {years} {claim.statement}{basis} {refs}")
+        for claim in result['audited_claims']:
+            if claim['kind'] == kind:
+                years = "–".join(map(str, claim['periods']))
+                refs = "".join(f"[{ref['ref_id']}]" for ref in claim['citations'])
+                basis = f"（{claim['basis_spec']}）" if claim['basis_spec'] else ""
+                lines.append(f"- {years} {claim['statement']}{basis} {refs}")
     lines.extend(["", "## 资料", ""])
-    for ref in result.references:
+    for ref in result['references']:
+        if "dimensions" in ref:
+            lines.append(f"- [{ref['ref_id']}] {ref['doc_id']} 物理页 {ref['pages']} "
+                         f"{' / '.join(ref['dimensions'])} · {ref['section']}\n\n{ref['text']}")
+            continue
         lines.append(f"- [{ref['ref_id']}] {ref['doc_id']} 物理页 {ref['physical_page']}，"
                      f"{ref['table_title']} {ref['row_label']} {ref['col_header']}")
     return "\n".join(lines) + "\n"

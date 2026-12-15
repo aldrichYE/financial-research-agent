@@ -28,6 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.datastructures import UploadFile as FormFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from ..analysis import AnalysisEngine
 from ..evaluation.feedback_loop import FeedbackStore, _clean_feedback
 from ..facts.answer_path import render_fact_answer
 from ..facts.version_diff import diff_kb_snapshots, scan_snapshot_restatements
@@ -38,12 +39,13 @@ from ..ingestion.kb_lifecycle import KnowledgeBase, _read, _write
 from ..ingestion.kb_maintenance import gc_snapshots
 from ..governance.runtime import OpsRuntime
 from ..governance.rollout import RolloutConflict
-from ..pipeline_trace import _safe_snapshot, current_trace_stages
+from ..pipeline_trace import _safe_snapshot, current_trace_stages, public_payload
 from ..retrieval.evidence_evaluator import pre_generation_summary
 from ..request_context import REQUEST_ID_PATTERN, RequestDisconnected, check_request_connected, request_scope
 from ..retrieval.index_identity import default_index_dir, resolve_snapshot
 from ..retrieval.routed_retriever import GraphUnavailableError, graph_receipt
 from ..retrieval.snapshot_leases import snapshot_lease
+from .analysis_inputs import AnalysisInput, AnalysisQueryInput
 from .audit import AuditWriter
 from .context_mode import ContextModeError, recap_session_findings, select_context_mode
 from .idempotency import IdempotencyConflict, IdempotencyStore, Replay, fingerprint
@@ -59,6 +61,8 @@ from .session_store import SessionConflict, SessionStore, persist_session_turn
 _LOGGER = logging.getLogger(__name__)
 _ProfileID = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]{1,80}$")]
 _MESSAGES = {
+    "analysis_not_matched": "未命中单公司年度分析模板。",
+    "analysis_unavailable": "分析快照或财务事实不可用。",
     "unauthorized": "需要有效的 Bearer Token。", "rate_limited": "请求频率超过限制。",
     "invalid_request": "请求参数无效。", "not_found": "指定资源不存在。",
     "invalid_idempotency_key": "请提供一个 1 至 128 位的安全幂等键，仅允许英文字母、数字及 _ . : -。",
@@ -80,6 +84,8 @@ _MESSAGES = {
 ROUTE_AUTH_POLICY: dict[tuple[str, str], str] = {
     ("GET", "/healthz"): "public",
     ("GET", "/readyz"): "public",
+    ("POST", "/v1/analysis/run"): "api_token",
+    ("POST", "/v1/analysis/query"): "api_token",
     ("POST", "/v1/qa"): "api_token",
     ("POST", "/v1/qa/stream"): "api_token",
     ("POST", "/v1/sessions"): "api_token",
@@ -203,6 +209,7 @@ class GCInput(_Input):
 
 
 class QAInput(_Input):
+    analysis_mode: Literal["off", "auto"] = "off"
     question: str = Field(min_length=1, max_length=4000)
     session_id: UUID | None = None
     kb_version: str | None = Field(default=None, max_length=80)
@@ -931,9 +938,43 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
         except Exception as exc:
             _LOGGER.warning("Telemetry write failed: %s", type(exc).__name__)
 
+    analysis = AnalysisEngine(index_dir, client_factory=client_factory)
+
+    def analysis_response(request, result):
+        status = result.status if result else "unmatched"
+        actor = "bearer" if allowed else (request.client.host if request.client else "anonymous")
+        code = 422 if result is None else 503 if status == "error" else 200
+        _record_security_async(code, request.state.request_id, actor,
+                               request.method, request.url.path, "analysis_access", status)
+        if result is None:
+            _reject(422, "analysis_not_matched")
+        if result.status == "error":
+            _reject(503, "analysis_unavailable")
+        return public_payload(result.to_dict())
+
+    def query_analysis(**options):
+        try:
+            return analysis.run_query(**options)
+        except (OSError, ValueError, KeyError):
+            _reject(503, "index_unavailable")
+
+    @app.post("/v1/analysis/run")
+    def analysis_run(payload: AnalysisInput, request: Request):
+        return analysis_response(request, analysis.run(payload.request()))
+
+    @app.post("/v1/analysis/query")
+    def analysis_query(payload: AnalysisQueryInput, request: Request):
+        return analysis_response(request, query_analysis(**payload.model_dump()))
+
     @app.post("/v1/qa")
     def qa(payload: QAInput, request: Request):
-        result = ask(payload, request.state.request_id, mode=qa_mode(payload))
+        mode = qa_mode(payload)
+        if payload.analysis_mode == "auto":
+            result = query_analysis(query=payload.question, kb_version=payload.kb_version,
+                                    as_of_date=payload.as_of_date.isoformat() if payload.as_of_date else None)
+            if result is not None:
+                return analysis_response(request, result)
+        result = ask(payload, request.state.request_id, mode=mode)
         if (result["error"] or {}).get("code") == "graph_unavailable":
             return JSONResponse(result["error"], status_code=503)
         return result

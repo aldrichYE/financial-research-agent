@@ -7,6 +7,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import os
 import re
+from pathlib import PureWindowsPath
 import time
 from uuid import uuid4
 
@@ -59,6 +60,19 @@ def _safe_snapshot(value):
         return item
 
     return scrub(value)
+
+
+def public_payload(value):
+    """Reduce sources to filenames while keeping citation IDs and verbatim evidence."""
+    def filenames(item):
+        if isinstance(item, dict):
+            return {key: (PureWindowsPath(child).name if key == "source" and isinstance(child, str)
+                          else filenames(child)) for key, child in item.items()}
+        if isinstance(item, list):
+            return [filenames(child) for child in item]
+        return item
+
+    return filenames(_safe_snapshot(value))
 
 
 def candidate_delta(before=(), after=()):
