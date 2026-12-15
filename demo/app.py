@@ -27,6 +27,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from financial_report_rag.analysis import AnalysisEngine, render_markdown  # noqa: E402
 from financial_report_rag.evaluation.feedback_loop import TRIAGE_CATEGORIES, FeedbackStore  # noqa: E402
 from financial_report_rag.facts.query_plan import METRIC_LABELS  # noqa: E402
 from financial_report_rag.facts.version_diff import diff_kb_snapshots, scan_snapshot_restatements  # noqa: E402
@@ -1439,6 +1440,50 @@ def render_ops(ops, api=None, kb=None):
                 st.rerun()
 
 
+def render_analysis(api, index_dir, version, cutoff):
+    st.subheader("盈利能力与利润现金流质量")
+    query = st.text_input("分析问题", key="analysis_query", placeholder="输入公司、年度及盈利与回款质量问题")
+    mode = st.selectbox("分析方式", ["calc_plus_evidence", "calc_only", "full_generation"],
+                        format_func={"calc_only": "仅计算", "calc_plus_evidence": "计算与取证（离线）",
+                                     "full_generation": "计算、取证与模型归因（可能付费）"}.get)
+    if not st.button("运行深度分析", key="run_analysis", disabled=not query.strip() or (not api and not index_dir)):
+        return
+    options = dict(query=query, kb_version=version, as_of_date=cutoff, execution_mode=mode)
+    try:
+        if api:
+            data = api("POST", "/v1/analysis/query", **options)
+        else:
+            result = AnalysisEngine(index_dir).run_query(**options)
+            data = result.to_dict() if result else None
+    except (ValueError, OSError, httpx.HTTPError):
+        st.warning("请核对单家公司、分析问题、截止日及知识库版本。")
+        return
+    if not data:
+        st.warning("未命中单公司年度分析模板。")
+        return
+    st.caption(f"{data['status']} · {data['kb_version_id']} · 截止日 {data['as_of_date'] or '未指定'}")
+    if not data["audited_claims"]:
+        st.write(data["coverage_gaps"])
+    for kind, title in (("disclosed_fact", "披露事实"), ("computed_metric", "DAG 计算"),
+                        ("deterministic_signal", "诊断信号"), ("llm_inference", "模型归因与逐字引文"),
+                        ("unconfirmed", "未确认事项")):
+        with st.expander(title):
+            rows = [c for c in data["audited_claims"] if c["kind"] == kind]
+            if not rows:
+                st.caption("暂无记录")
+            for row in rows:
+                st.text("–".join(map(str, row["periods"])) + " " + row["statement"])
+                st.caption(" ".join(c["ref_id"] for c in row["citations"]))
+    for ref in data["references"]:
+        if "dimensions" in ref:
+            with st.expander(f"{ref['ref_id']} · {ref['period']} · {ref['section']} · {' / '.join(ref['dimensions'])}"):
+                st.caption(f"{ref['source']} · 物理页 {ref['pages']}")
+                st.text(ref["text"])
+    st.download_button("导出 JSON", json.dumps(data, ensure_ascii=False, indent=2),
+                       "analysis.json", "application/json", on_click="ignore")
+    st.download_button("导出 Markdown", render_markdown(data), "analysis.md", "text/markdown", on_click="ignore")
+
+
 def main() -> None:
     """启动 Streamlit 页面。"""
     st.set_page_config(page_title="金融研报 RAG Demo", layout="wide")
@@ -1542,7 +1587,9 @@ def main() -> None:
             ops = OpsRuntime(kb.root)
         except (OSError, ValueError, sqlite3.Error):
             pass
-    qa, management, governance = st.tabs(["财报问答", "知识库管理", "运行治理"])
+    qa, analysis, management, governance = st.tabs(["财报问答", "深度分析", "知识库管理", "运行治理"])
+    with analysis:
+        render_analysis(api, selected_path if not api_requested else None, pinned_version, as_of_date)
     with governance:
         try:
             render_ops(ops, api, kb)

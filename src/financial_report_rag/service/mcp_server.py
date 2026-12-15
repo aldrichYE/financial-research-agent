@@ -4,20 +4,21 @@ from contextlib import ExitStack, contextmanager, redirect_stdout
 from datetime import date
 import json
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import sqlite3
 import sys
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
 
+from ..analysis import AnalysisEngine
 from ..facts.answer_path import compose_fact_answer, run_fact_query
 from ..facts.query_plan import document_rows
 from ..facts.version_diff import diff_kb_snapshots, scan_snapshot_restatements
 from ..generation.answer_service import FLASH_BASE_URL, answer_question, default_deepseek_model
 from ..generation.llm_client import OpenAIChatClient, OpenAIChatConfig
 from ..ingestion.kb_lifecycle import KnowledgeBase
-from ..pipeline_trace import _safe_snapshot, current_trace_stages
+from ..pipeline_trace import _safe_snapshot, current_trace_stages, public_payload
 from ..retrieval.evidence_evaluator import pre_generation_summary
 from ..retrieval.evidence import registered_documents
 from ..retrieval.index_identity import KB_VERSION_RE, default_index_dir, read_index_identity, resolve_snapshot
@@ -25,6 +26,7 @@ from ..retrieval.report_governance import index_version_metadata, resolve_docume
 from ..retrieval.routed_retriever import graph_receipt, load_index_manifest
 from ..retrieval.snapshot_leases import snapshot_lease
 from ..retrieval.vector_store import load_chunk_metadata
+from .analysis_inputs import AnalysisInput
 from .retriever_pool import RetrieverPool
 
 
@@ -111,21 +113,8 @@ class _RPCError(Exception):
         self.code, self.message = code, message
 
 
-def _public_payload(value):
-    """Reduce sources to filenames while keeping citation IDs and verbatim evidence."""
-    def filenames(item):
-        if isinstance(item, dict):
-            return {key: (PureWindowsPath(child).name if key == "source" and isinstance(child, str)
-                          else filenames(child)) for key, child in item.items()}
-        if isinstance(item, list):
-            return [filenames(child) for child in item]
-        return item
-
-    return filenames(_safe_snapshot(value))
-
-
 def _tool_result(payload, *, is_error=False):
-    payload = _public_payload(payload)
+    payload = public_payload(payload)
     return {
         "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, allow_nan=False)}],
         "structuredContent": payload,
@@ -170,7 +159,9 @@ class FinancialRagMCPServer:
         self.pool = pool if pool is not None else RetrieverPool()
         self._client = None
         self._client_factory = client_factory if client_factory is not None else self._open_client
+        self._analysis = AnalysisEngine(self.index_dir, client_factory=client_factory)
         self._tools = {
+            "run_financial_analysis": (AnalysisInput, self._run_analysis, "单公司年度盈利与现金流质量分析，默认离线取证。"),
             "list_kb_coverage": (_CoverageInput, self._coverage, "查看固定索引的财报覆盖范围与知识库版本。"),
             "get_report_evidence": (_EvidenceInput, self._evidence, "离线检索财报原文、来源文件名与物理页。"),
             "lookup_audited_facts": (_FactInput, self._facts, "查询已审计财务事实与确定性计算。"),
@@ -342,6 +333,15 @@ class FinancialRagMCPServer:
             payload["offline_only_enforced"] = True
         return payload
 
+    def _run_analysis(self, args):
+        if self.offline_only and args.execution_mode == "full_generation":
+            raise _ToolError("invalid_arguments")
+        self._resolve(args.kb_version)
+        result = self._analysis.run(args.request())
+        if result.status == "error":
+            raise _ToolError("index_unavailable")
+        return result.to_dict()
+
     def _diff(self, args):
         compare = args.from_version is not None and args.to_version is not None
         target = self._resolve(args.to_version if compare else args.kb_version)
@@ -361,7 +361,7 @@ class FinancialRagMCPServer:
     def self_check(self):
         """Return a secret-free readiness summary for the CLI."""
         try:
-            coverage = _public_payload(self._coverage(_CoverageInput()))
+            coverage = public_payload(self._coverage(_CoverageInput()))
             return {"ready": True, "offline_only": self.offline_only, "coverage": coverage}
         except (Exception, SystemExit):
             return {"ready": False, "error": {"code": "index_unavailable",
@@ -423,7 +423,7 @@ class FinancialRagMCPServer:
         if params["uri"] != _COVERAGE_RESOURCE["uri"]:
             raise _RPCError(-32002, "Resource not found")
         try:
-            coverage = _public_payload(self._coverage(_CoverageInput()))
+            coverage = public_payload(self._coverage(_CoverageInput()))
             text = json.dumps(coverage, ensure_ascii=False, allow_nan=False)
         except (Exception, SystemExit):
             raise _RPCError(-32002, "Resource unavailable") from None

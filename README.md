@@ -194,6 +194,7 @@ python scripts/service/run_mcp.py --index-dir /absolute/path/to/index-or-kb --of
 | `get_report_evidence` | 用离线 BM25 获取经范围检查的原文、来源文件名和物理页。 |
 | `lookup_audited_facts` | 从受管快照读取已审计事实并执行 Decimal 计算。 |
 | `query_financial_report` | 使用正式问答链路，返回核验后的事实、计算、引用和流水线摘要。 |
+| `run_financial_analysis` | 执行盈利与现金流质量分析，按维度返回附注和管理层讨论证据。 |
 | `diff_report_versions` | 同时指定 `from_version` 与 `to_version` 比较两个快照，或用 `kb_version` 扫描快照中的重述。 |
 
 MCP 客户端的 stdio 配置示例。将路径换成本机 Python 环境、脚本以及索引或 KB 的绝对路径。
@@ -315,7 +316,7 @@ python -B scripts/ci/check_runtime.py --index-dir "$NEW_KB"
 
 日常问答通过 `facts/dag_planner.py` 复用毛利率、期间费用率、净现比与 ROE 公式。批量调用可用 `facts.derived_formulas.build_derived_plan` 构造子图，交给 `execute_dag` 使用同一快照和截止日执行。净现比要求净利润为正。DSO、DIO、DPO 使用期初期末平均余额及默认 365 天，应付周转率按营业成本计算。营运资本现金影响为主表余额变动估算，不能替代现金流量表附注。仅当相邻两期的辅助项均为空白（`blank_cell`）或未列示（`not_listed_on_statement`），包括两种状态混合时，才从聚合中排除，并在 `basis_spec` 列明构成和排除原因。核心项无值、辅助项仅单期有数或观测缺失（`missing_observation`）时，依赖该项的公式拒算。所有空值均不补零。
 
-单公司盈利能力与利润现金流质量分析使用独立离线 CLI。省略 `--periods` 时检查库内全部年报，可用 `--kb-version` 固定快照、`--as-of-date YYYY-MM-DD` 限制披露日期。仅支持 `calc_only`。母公司口径不计算归母净利润。同比只比较所选相邻年度，净利润非正时跳过净现比。结果中的 `partial` 保留已核实部分，`restatement_notice` 仅提示原报与比较列差异。
+单公司盈利能力与利润现金流质量分析支持结构化请求和自然语言。省略 `--periods` 时检查库内全部年报，可用 `--kb-version` 固定快照、`--as-of-date YYYY-MM-DD` 限制披露日期。CLI 默认 `calc_only`。母公司口径不计算归母净利润。同比只比较所选相邻年度，净利润非正时跳过净现比。结果中的 `partial` 保留已核实部分，`restatement_notice` 仅提示原报与比较列差异。
 
 ```bash
 python scripts/analysis/run_analysis.py --index-dir "$NEW_KB" \
@@ -323,6 +324,20 @@ python scripts/analysis/run_analysis.py --index-dir "$NEW_KB" \
   --periods 2023 2024 2025 --scope consolidated --execution-mode calc_only \
   --output-json work/analysis.json --output-md work/analysis.md
 ```
+
+也可运行自然语言分析。近三年以截止日可见的最新年报为终点。
+
+```bash
+python scripts/analysis/run_analysis.py --index-dir "$NEW_KB" \
+  --query "帮我看看比亚迪近三年赚钱和回款质量咋样" \
+  --execution-mode calc_plus_evidence --retrieval-mode bm25
+```
+
+Streamlit「深度分析」、FastAPI 和只读 MCP 工具 `run_financial_analysis` 默认使用 `calc_plus_evidence`，离线检索附注和管理层讨论。离线模式的 `auto` 也固定走 BM25。显式选择 `full_generation` 才会进行可能付费的模型归因，每个维度至多一次。母公司口径不使用集团材料推断原因。MCP 离线模式拒绝生成。
+
+- `POST /v1/analysis/run` 与 MCP 共用结构化参数，例如 `{"companies":["比亚迪"],"periods":[2024,2025]}`。
+- `POST /v1/analysis/query` 接收 `{"query":"分析比亚迪盈利和经营现金流质量"}`。两个端点沿用问答的 Bearer Token、限流和请求 ID。
+- `POST /v1/qa` 仅在显式设置 `analysis_mode="auto"` 且匹配时返回离线分析结果。其余问句仍走原问答流程。
 
 Python 入口为 `AnalysisEngine(index_dir).run(AnalysisRequest(...))`，用 `result.to_dict()` 导出 JSON。请求的 `rule_thresholds` 支持十进制字符串。默认净现比低于 `cash_conversion=0.80`、利润率变化不高于 `margin_compression_pp=-1.0` 个百分点、应收账款或存货增加且增速领先营收至少 `outpace_pp=10` 个百分点时分别提示。主表估算营运资本现金影响与净现差额均为负且两者之比至少为 `wc_drain_ratio=0.30` 时提示现金拖累。信号只提供研究线索。
 

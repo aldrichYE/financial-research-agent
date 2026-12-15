@@ -115,7 +115,8 @@ class AnalysisTests(unittest.TestCase):
 
     def test_restatement(self):
         def restate(rows):
-            revenue = {r["period_end"]: r for r in rows if r["metric_code"] == "revenue"}
+            revenue = {r["period_end"]: r for r in rows
+                       if r["metric_code"] == "revenue" and r["statement_scope"] == "consolidated"}
             if revenue:
                 rows.append(dict(revenue["2024-12-31"], doc_id=revenue["2025-12-31"]["doc_id"],
                                  observation_id="comparison", source_role="comparative_period",
@@ -146,7 +147,7 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual({f["statement_scope"] for f in r.disclosed_facts}, {"parent"})
         for args in (dict(companies=("库外公司",)), dict(companies=(BYD, SAIC)), dict(statement_scope="both"),
                      dict(periods=(2099,)), dict(template_id="missing"), dict(as_of_date="2025-02-30"),
-                     dict(execution_mode="full_generation"), dict(execution_mode="calc_plus_evidence")):
+                     dict(execution_mode="invalid")):
             self.assertEqual(self.analyze(**args).status, "refused")
         hook = Mock(side_effect=AssertionError("unexpected call"))
         result = AnalysisEngine(self.identity["kb_root"], evidence_collector=hook, narrator=hook).run(self.request)

@@ -397,7 +397,7 @@ class ManagedTests(unittest.TestCase):
                                      "FINANCIAL_RAG_QUERY_LOG_DIR": str(self.path / "receipts")}):
             app = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=20).run()
             self.assertFalse(app.exception)
-            self.assertEqual([tab.label for tab in app.tabs], ["财报问答", "知识库管理", "运行治理"])
+            self.assertEqual([tab.label for tab in app.tabs], ["财报问答", "深度分析", "知识库管理", "运行治理"])
             app = app.selectbox(key="kb_version").select(original_version).run()
             self.assertTrue(any(f"钉死版本：{original_version} · 向量后端：qdrant" in row.value for row in app.caption))
             app.selectbox(key="kb_rollback_version").select(original_version)

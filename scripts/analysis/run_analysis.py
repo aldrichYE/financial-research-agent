@@ -1,4 +1,4 @@
-"""Run offline financial analysis against a local, versioned fact store."""
+"""Run snapshot-bound financial analysis against a local, versioned fact store."""
 import argparse
 import json
 from pathlib import Path
@@ -15,11 +15,15 @@ def main(argv=None):
     parser.add_argument("--index-dir", required=True, type=Path)
     parser.add_argument("--kb-version")
     parser.add_argument("--template", default=TEMPLATE_ID)
-    parser.add_argument("--company", required=True)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--company")
+    target.add_argument("--query")
+    parser.add_argument("--retrieval-mode", choices=("bm25", "auto", "dense", "hybrid"), default="bm25")
     parser.add_argument("--periods", nargs="+", help="年度以空格或逗号分隔")
     parser.add_argument("--scope", default="consolidated")
     parser.add_argument("--as-of-date")
-    parser.add_argument("--execution-mode", default="calc_only")
+    parser.add_argument("--execution-mode", choices=("calc_only", "calc_plus_evidence", "full_generation"),
+                        default="calc_only")
     parser.add_argument("--output-json", type=Path)
     parser.add_argument("--output-md", type=Path)
     args = parser.parse_args(argv)
@@ -27,9 +31,17 @@ def main(argv=None):
         periods = tuple(int(y) for part in args.periods for y in part.split(",")) if args.periods else None
     except ValueError:
         parser.error("年度须为整数")
-    request = AnalysisRequest(args.template, (args.company,), periods, args.scope, args.as_of_date,
-                              args.kb_version, args.execution_mode)
-    result = AnalysisEngine(args.index_dir).run(request)
+    engine = AnalysisEngine(args.index_dir)
+    options = dict(as_of_date=args.as_of_date, kb_version=args.kb_version, execution_mode=args.execution_mode,
+                   retrieval_mode=args.retrieval_mode)
+    if args.query:
+        if periods or args.scope != "consolidated" or args.template != TEMPLATE_ID:
+            parser.error("--query 请在问句中指定年份和口径")
+        result = engine.run_query(args.query, **options)
+        if result is None:
+            parser.error("未命中单公司盈利与现金流质量分析模板")
+    else:
+        result = engine.run(AnalysisRequest(args.template, (args.company,), periods, args.scope, **options))
     if args.output_md:
         args.output_md.write_text(render_markdown(result), encoding="utf-8")
     if args.output_json or not args.output_md:

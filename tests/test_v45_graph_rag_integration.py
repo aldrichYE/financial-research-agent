@@ -437,8 +437,8 @@ class GraphAPITests(OfflineFixture, unittest.TestCase):
         with self.client(self.kb.root) as client:
             self.assertEqual(ROUTE_AUTH_POLICY[("GET", path)], "api_token")
             gate = validate_route_auth_policy(client.app)
-            self.assertEqual(gate["checked_routes"], 54)
-            self.assertEqual(len(ROUTE_AUTH_POLICY), 54)
+            self.assertEqual(gate["checked_routes"], len(ROUTE_AUTH_POLICY))
+            self.assertEqual(len(ROUTE_AUTH_POLICY), 56)
             self.assertEqual(client.get(path, headers={"Authorization": "Bearer wrong"}).status_code, 401)
             summary = client.get(path, params={"kb_version": self.first["kb_version_id"]})
             self.assertEqual(summary.status_code, 200, summary.text)

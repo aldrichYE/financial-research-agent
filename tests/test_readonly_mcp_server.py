@@ -23,7 +23,7 @@ from tests.test_v40_m1_fact_layer import LOOKUP, report_pdf
 ROOT = Path(__file__).resolve().parents[1]
 URI = "financial-rag://kb/coverage"
 TOOLS = {"list_kb_coverage", "get_report_evidence", "lookup_audited_facts",
-         "query_financial_report", "diff_report_versions"}
+         "query_financial_report", "diff_report_versions", "run_financial_analysis"}
 
 
 def request(method, params=None, request_id=1):
@@ -140,7 +140,7 @@ class ReadonlyMCPTests(unittest.TestCase):
     def test_schema_and_strict_inputs(self):
         server = self.server()
         definitions = self.rpc(server, "tools/list")["result"]["tools"]
-        self.assertEqual(len(definitions), 5)
+        self.assertEqual(len(definitions), len(TOOLS))
         self.assertEqual({row["name"] for row in definitions}, TOOLS)
         for row in definitions:
             self.assertEqual(row["annotations"], {"readOnlyHint": True, "destructiveHint": False,
