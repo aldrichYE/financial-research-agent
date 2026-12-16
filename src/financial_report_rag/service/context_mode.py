@@ -373,6 +373,10 @@ def resolve_context(query, mode, *, memory=None, identity=None, as_of_date=None,
             rewrite = ({**completed, "standalone_query": query_for_rewrite} if follow_up else
                        contextualize_query(query_for_rewrite, history, max_turns=4, documents=rows, track_topic=active))
 
+    if rewrite.get("needs_scope"):
+        message = "无法唯一确定追问范围，请在问题中写明公司、年份和指标。"
+        shortcut = {"code": "clarification_required", "status": "not_found", "answer": message,
+                    "missing": [message], "references": []}
     if calendar:
         rewrite["calendar_years"] = calendar
     if rewrite.get("clarification_completed") and history:

@@ -4,6 +4,8 @@
 
 ## 主线文档
 
+- [Vue 财报问答 V1.0](vue-qa-v1.md) 介绍前后端启动、会话、证据回读和联调。
+
 - [project_guide_project2.md](project_guide_project2.md)：原始项目指导。
 - [step_by_step_guide.md](step_by_step_guide.md)：阶段实践指南。
 - [todo.md](todo.md)：任务拆分和阶段规划。

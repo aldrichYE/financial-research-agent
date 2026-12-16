@@ -92,6 +92,8 @@ ROUTE_AUTH_POLICY: dict[tuple[str, str], str] = {
     ("POST", "/v1/sessions"): "api_token",
     ("GET", "/v1/sessions"): "api_token",
     ("GET", "/v1/sessions/{session_id}"): "api_token",
+    ("PUT", "/v1/sessions/{session_id}/title"): "api_token",
+    ("GET", "/v1/sessions/{session_id}/turns/{turn_id}/evidence"): "api_token",
     ("DELETE", "/v1/sessions/{session_id}"): "api_token",
     ("GET", "/v1/memory/profiles/{profile_id}"): "strict_bearer_required",
     ("PUT", "/v1/memory/profiles/{profile_id}"): "strict_bearer_required",
@@ -214,6 +216,7 @@ class QAInput(_Input):
     analysis_mode: Literal["off", "auto"] = "off"
     question: str = Field(min_length=1, max_length=4000)
     session_id: UUID | None = None
+    expected_latest_turn_id: UUID | None = None
     kb_version: str | None = Field(default=None, max_length=80)
     as_of_date: date | None = None
     question_type: Literal["auto", "fact", "compare", "summary"] = "auto"
@@ -235,6 +238,17 @@ class QAInput(_Input):
 
 class SessionInput(_Input):
     title: str = Field(default="新会话", max_length=160)
+
+
+class TitleInput(_Input):
+    title: str | None = Field(default=None, min_length=1, max_length=160)
+    auto: bool = False
+
+    @model_validator(mode="after")
+    def one_mode(self):
+        if self.auto == (self.title is not None):
+            raise ValueError("请指定标题或请求自动命名")
+        return self
 
 
 class ProfileInput(_Input):
@@ -860,6 +874,14 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
         session = sessions.get_session(session_id, recent=3) if use_session else None
         if use_session and session is None:
             _reject(404, "not_found")
+        # Older clients omit the precondition. Explicit null means an empty chat.
+        if "expected_latest_turn_id" in payload.model_fields_set:
+            if not use_session:
+                _reject(422, "invalid_request")
+            latest = session["turns"][-1]["turn_id"] if session["turns"] else None
+            expected = str(payload.expected_latest_turn_id) if payload.expected_latest_turn_id else None
+            if latest != expected:
+                _reject(409, "session_conflict")
         if progress:
             progress("prepare", "started")
         try:
@@ -917,6 +939,7 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
                 turn = persist_session_turn(sessions, session, public["session_rewrite"], public,
                                             as_of_date=result.get("effective_as_of_date", as_of), trace_path=trace_path,
                                             verified_result=result, record_memory=True)
+                public["turn_id"] = turn["turn_id"]
         except (SessionConflict, KeyError):
             _reject(409, "session_conflict")
         if mode == "profile_memory":
@@ -1055,6 +1078,42 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
         for turn in session["turns"]:
             turn.pop("trace_path", None)
         return session
+
+    @app.put("/v1/sessions/{session_id}/title")
+    def set_title(session_id: UUID, payload: TitleInput, request: Request):
+        title = payload.title
+        if title and token and token in title:
+            _reject(422, "invalid_request")
+        try:
+            result = sessions.update_title(str(session_id), title)
+        except KeyError:
+            _reject(404, "not_found")
+        _audit_mutation(request, "session.title", resource_id=str(session_id), after={"auto": payload.auto})
+        return result
+
+    @app.get("/v1/sessions/{session_id}/turns/{turn_id}/evidence")
+    def get_evidence(session_id: UUID, turn_id: UUID, chunk_id: str = Query(min_length=1, max_length=1024),
+                     ref_id: str = Query(pattern=r"^资料[1-9][0-9]*$", max_length=40)):
+        # Never trust a browser-supplied path, version, or unselected retrieval candidate.
+        turn = sessions.get_turn(str(session_id), str(turn_id))
+        if not turn or turn.get("status") not in ("answered", "partial") or not turn.get("kb_version_id"):
+            _reject(404, "not_found")
+        refs = [r for r in turn.get("references") or [] if r.get("ref_id") == ref_id]
+        if len(refs) != 1 or refs[0].get("chunk_id") != chunk_id or not refs[0].get("doc_id"):
+            _reject(404, "not_found")
+        version = turn["kb_version_id"]
+        try:
+            # A directly configured snapshot is already pinned. Never traverse
+            # from it to a sibling version or fall back to the current index.
+            pinned = index_dir.parent.name == "snapshots" and index_dir.name == version
+            with retrievers.acquire(index_dir, None if pinned else version) as (retriever, identity):
+                chunk = retriever.evidence_chunk(chunk_id, refs[0]["doc_id"])
+                if (not chunk or identity.get("kb_version_id") != version or
+                        not set(refs[0].get("pages") or []).intersection(chunk.get("pages") or [])):
+                    _reject(404, "not_found")
+                return _clean_feedback({**chunk, "kb_version_id": version, "ref_id": ref_id})
+        except (OSError, ValueError, RuntimeError, KeyError):
+            _reject(404, "not_found")
 
     @app.delete("/v1/sessions/{session_id}", status_code=204)
     def delete_session(session_id: UUID, request: Request):
