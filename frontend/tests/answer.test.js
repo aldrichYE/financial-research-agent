@@ -1,0 +1,177 @@
+import { describe, expect, it, vi, afterEach } from 'vitest'
+import { createApp, nextTick } from 'vue'
+import { catalog, readAnswer, authenticate, needToken } from '../src/api'
+import { formatted, pivot, uniqueRefs, excerpts, highlight, renderAnswer, unit } from '../src/answer'
+import Answer from '../src/Answer.vue'
+import Evidence from '../src/Evidence.vue'
+
+const reference = { ref_id: '资料8', doc_id: 'issuer', chunk_id: 'block', pages: [40] }
+const fact = {
+  company: '甲',
+  period: '2025',
+  label: '收入',
+  unit: '元',
+  scope: '合并',
+  currency: 'CNY',
+  ref: 8,
+  value: '1234.50',
+  quote: '收入为1234.50元。',
+}
+const turn = { status: 'answered', turn_id: 't', kb_version_id: 'v1', references: [reference], facts: [fact] }
+
+let app
+function mount(component, props) {
+  const container = document.createElement('div')
+  app = createApp(component, props)
+  app.mount(container)
+  return container
+}
+afterEach(() => {
+  app?.unmount()
+  app = null
+  vi.unstubAllGlobals()
+  authenticate('')
+})
+
+describe('presentation', () => {
+  it('never rounds financial strings', () => {
+    expect(formatted('-123456789012345678901.60')).toBe('-123,456,789,012,345,678,901.60')
+    expect(formatted('0.00')).toBe('0.00')
+    expect(formatted('25%')).toBe('25%')
+  })
+  it('keeps conflicting values, missing years and scope, currency and unit boundaries', () => {
+    const grid = pivot([
+      fact,
+      { ...fact, value: '0' },
+      { ...fact, period: '2024', company: '乙' },
+      { ...fact, scope: '母公司' },
+      { ...fact, unit: '千元' },
+      { ...fact, currency: 'HKD' },
+    ])
+    expect(grid.periods).toEqual(['2024', '2025'])
+    expect(grid.rows).toHaveLength(5)
+    expect(grid.rows[0].cells[0]).toEqual([])
+    expect(grid.rows[0].cells[1].map((f) => f.value)).toEqual(['1234.50', '0'])
+  })
+  it('allows only unambiguous answer references, never retrieval candidates', () => {
+    expect(uniqueRefs({ ...turn, references: [reference, reference] })).toEqual([])
+    expect(uniqueRefs({ ...turn, status: 'not_found' })).toEqual([])
+    expect(uniqueRefs({ ...turn, references: [], context_references: [reference] })).toEqual([])
+    const result = renderAnswer(
+      { ...turn, answer: '### 原文事实\n- 旧列表\n\n口径说明 [资料8][资料1]\n<img src=x> ![a](https://x)' },
+      '资料8',
+      true,
+    )
+    expect(result).toContain('data-id="资料8"')
+    expect(result).toContain('口径说明')
+    expect(result).not.toMatch(/旧列表|<img|<a |data-id="资料1"/)
+  })
+  it('pairs multiple exact quotations with their own source', () => {
+    const row = { ...turn, analysis: [{ refs: [8, 1, 8], quotes: ['句一', '其他', '句三'] }] }
+    expect(excerpts(row, '资料8').quotes).toEqual([fact.quote, '句一', '句三'])
+    expect(highlight('开始句一结束', '句一')).toEqual(['开始', '句一', '结束'])
+    expect(highlight('句一句一', '句一')).toBeNull()
+    expect(highlight('段落', '错引')).toBeNull()
+  })
+  it('does not duplicate percentages or append placeholder labels', () => {
+    expect(unit({ value: '4.6%', unit: '%' })).toBe('')
+    expect(unit({ value: '交付增加', unit: '无' })).toBe('')
+    expect(unit({ value: '123', unit: '人民币千元', currency: 'CNY' })).toBe('人民币千元')
+  })
+  it('selects the clicked quotation even if a fact cites the same document', () => {
+    const onChoose = vi.fn()
+    const analysis = [{ kind: 'source_fact', point: '原因', refs: [8], quotes: ['交付增加'] }]
+    const root = mount(Answer, { turn: { ...turn, analysis }, onChoose })
+    root.querySelector('.point .ref').click()
+    expect(onChoose).toHaveBeenCalledWith('资料8', '交付增加')
+    root.querySelector('.amount').click()
+    expect(onChoose).toHaveBeenCalledWith('资料8', fact.quote)
+  })
+  it('shows gaps once, with an independent partial status', () => {
+    const root = mount(Answer, {
+      turn: { ...turn, status: 'partial', missing: ['未覆盖'], answer: '部分结论\n\n未覆盖' },
+    })
+    expect(root.querySelector('.status').textContent).toBe('部分回答')
+    expect(root.textContent.match(/未覆盖/g)).toHaveLength(1)
+    expect(root.textContent).toContain('1,234.50')
+  })
+  it('does not invent a trace or a quote on legacy history', () => {
+    const root = mount(Answer, {
+      turn: { status: 'answered', references: [reference], answer: '历史 [资料8]' },
+    })
+    expect(root.querySelector('.switch').disabled).toBe(true)
+    expect(root.textContent).not.toContain('已核验')
+    expect(root.querySelector('.prose button').textContent).toBe('[资料8]')
+  })
+  it('keeps a sentence when a different version returns', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ ...reference, text: '错版本', kb_version_id: 'v2' })),
+    )
+    const root = mount(Evidence, { turn, session: 's', id: reference.ref_id })
+    await vi.waitFor(() => expect(root.textContent).toContain('暂不可用'))
+    expect(root.textContent).toContain(fact.quote)
+    expect(root.querySelector('details')).toBeNull()
+  })
+  it('shows only known source fields when the quote and page are absent', async () => {
+    const root = mount(Evidence, {
+      turn: { ...turn, facts: [], references: [{ ref_id: '资料8', doc_id: 'known' }] },
+      session: 's',
+      id: '资料8',
+    })
+    await nextTick()
+    expect(root.textContent).toContain('known')
+    expect(root.querySelector('.page, .excerpt, mark')).toBeNull()
+  })
+})
+
+describe('service contract', () => {
+  it('pins the catalog and sends credentials in headers only', async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ current: { kb_version_id: 'a/b' } }))
+      .mockResolvedValueOnce(Response.json({ annual_catalog: { 甲: [2025, 2023] } }))
+    vi.stubGlobal('fetch', fetcher)
+    authenticate('local')
+    expect(await catalog()).toEqual([{ company: '甲', years: [2023, 2025] }])
+    expect(fetcher.mock.calls[1][0]).toBe('/v1/kb/status?catalog_version=a%2Fb')
+    expect(fetcher.mock.calls[0][1].headers.Authorization).toBe('Bearer local')
+  })
+  it('requests credentials on 401', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('', { status: 401 })),
+    )
+    await expect(catalog()).rejects.toMatchObject({ status: 401 })
+    expect(needToken.value).toBe(true)
+  })
+  function stream(text) {
+    return new ReadableStream({
+      start(controller) {
+        for (const byte of new TextEncoder().encode(text)) controller.enqueue(Uint8Array.of(byte))
+        controller.close()
+      },
+    })
+  }
+  it('parses split Chinese text, CRLF, keepalives and replaces the preview on final', async () => {
+    const progress = vi.fn()
+    const data =
+      ': keepalive\r\n\r\nevent: stage\r\ndata: {"stage":"prepare"}\r\n\r\n' +
+      'event: delta\ndata: {"text":"预览"}\n\nevent: final\ndata: {"answer":"完成","status":"answered"}\n\n'
+    expect((await readAnswer(stream(data), progress)).answer).toEqual('完成')
+    expect(progress.mock.calls).toEqual([
+      ['stage', { stage: 'prepare' }],
+      ['delta', { text: '预览' }],
+    ])
+  })
+  it('refuses EOF or done without final, and accepts error followed by final', async () => {
+    const data = 'event: error\ndata: {"error_code":"session_conflict"}\n\n'
+    await expect(readAnswer(stream(''), vi.fn())).rejects.toThrow('interrupted')
+    await expect(readAnswer(stream(data + 'event: done\ndata: {}\n\n'), vi.fn())).rejects.toThrow(
+      'session_conflict',
+    )
+    expect(await readAnswer(stream(data + 'event: final\ndata: {"status":"error"}\n\n'), vi.fn())).toEqual({
+      status: 'error',
+    })
+  })
+})

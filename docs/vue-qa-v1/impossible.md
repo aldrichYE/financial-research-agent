@@ -1,0 +1,34 @@
+# Vue V1.0 复测记录
+
+本记录仅覆盖 Vue V1.0 的问题和复测，独立于项目根目录的任务登记。
+
+## 追问错误已修复
+
+在 kb_v0001_cb0ebdb5ef3c 上，先问“比亚迪2024年营业收入是多少？”，再问“那上一年呢？”。原本未继承公司和指标，修复后命中 2023 年比较列。另一个反例是在比亚迪两年营收对比后问“为什么经营现金流下降了？”，旧路径混入长安汽车。现要求写明年度，指定比亚迪 2025 年后可核对第 40 页原文。复跑 tests/test_vue_qa.py 和 frontend/tests/live.mjs，命令见 docs/vue-qa-v1.md。
+
+## 合并前复测
+
+- 先问“比亚迪2024年合并营业收入同比增长多少？”，再问“那上一年呢？”。旧逻辑误查 2023 年的收入金额。现要求补全问题。对半年报、分部和原因分析也执行同类保护。多年份后使用“它”“同比”追问原因仍需明确期间。
+- 让真实服务完成“那上一年呢？”并保存，但在浏览器收到 final 前截断流。旧逻辑直接重试会多退一年。现在先回读保存结果，发送时校验上一轮 ID，过期请求不写入会话。服务端测试覆盖冲突，浏览器测试覆盖落库前后两类断流。
+- 同一资料中的分析句与数值行须各自高亮。文本类型标记不得追加为单位，带百分号的值不得重复显示百分号。由 frontend/tests/answer.test.js 覆盖。
+
+## Python 单进程环境
+
+主环境单独运行 PYTHONPATH=src ../../.venv/bin/python -m unittest discover -s tests 时，5 个表格模块缺 docling_core。把两个虚拟环境的 site-packages 直接叠加，会在 test_index_integration 的实际嵌入输入测试加载第二个 OpenMP 运行库。未禁用冲突检查。按 docs/vue-qa-v1.md 的两组命令分别执行通过，剩余跳过项未验收。
+
+## 历史双路评测仍不可直接复跑
+
+原命令见 docs/REAL_QUERY_EVIDENCE_FIX_20261116.md 第 109 行。使用当前检出的 scripts/evaluation/evaluate_table_integration.py，输出指向新的工作文件，勿覆盖历史评测。原 --baseline-source 对应 2026-11-16，parent_document.py 已变化。另以 git archive 49c4a37b src/financial_report_rag 生成新基线并校验 SHA256 后，脚本仍要求 Dense 与 BM25 各返回 50 条候选，当前默认 BM25 未满足。未改动脚本的校验和历史数据。未来需要单独复核双路检索配置、冻结查询向量与基线兼容性。
+
+本次按实际默认 BM25 分别执行两版正式检索与上下文组装。仅用于本次本机复核的脚本和结果位于忽略目录 work/vue-v1-check。可依次运行以下命令。仅衡量离线检索覆盖，不能代表真实生成质量。
+
+```bash
+PYTHONPATH=src:scripts/evaluation:work/vue-v1-check/tables ../../.venv/bin/python work/vue-v1-check/coverage.py baseline
+PYTHONPATH=src:scripts/evaluation:work/vue-v1-check/tables ../../.venv/bin/python work/vue-v1-check/coverage.py mainline
+```
+
+## 生成状态有波动
+
+使用独立会话重复提问“比亚迪2025年经营现金流为什么下降？”。合并前第一次真实模型运行返回 partial，要求完整核验的浏览器断言失败，退出码 1。保留原断言复跑，同一构建返回 answered，退出码 0。两轮都引用了比亚迪 2025 年报 PDF 第 40 页披露和第 130、140 页现金流数据。单独打开首轮历史，已确认其仍显示“部分回答”和证据缺口，并能定位第 40 页命中原句。
+
+复跑入口为 frontend 下的 QA_WEB_URL=http://127.0.0.1:14179 QA_GENERATE=1 npm run test:live。该检查使用真实模型，需独立会话库。正式发布前仍需重复生成评测，区分模型返回的部分覆盖与核验器拒绝的事实。不得为通过界面测试将 partial 标成已核验。

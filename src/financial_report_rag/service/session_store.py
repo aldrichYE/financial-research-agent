@@ -11,8 +11,17 @@ from ..evaluation.feedback_loop import _clean_feedback
 from .memory_store import _WORKING_SCHEMA, _require_session, _save_finding, _update_constraints, make_verified_finding
 
 
+_ANSWER_FIELDS = ("facts", "calculations", "analysis", "missing", "pipeline_trace_summary",
+                  "follow_up_suggestions", "display_amounts", "question_type")
 _TURN_FIELDS = ("original_query", "standalone_query", "session_rewrite", "resolved_slots", "as_of_date",
-                "kb_version_id", "run_id", "status", "answer", "references", "trace_path", "clarification", "follow_up")
+                "kb_version_id", "run_id", "status", "answer", "references", "trace_path",
+                "clarification", "follow_up") + _ANSWER_FIELDS
+
+
+def _initial_title(query):
+    # Redact before truncating, so a partial key cannot leak into the title.
+    text = " ".join(_clean_feedback(query or "").split()).rstrip("？?。")
+    return (text[:32] + ("…" if len(text) > 32 else "")) or "新会话"
 
 
 class SessionConflict(ValueError):
@@ -35,6 +44,9 @@ class SessionStore:
                     created_at TEXT NOT NULL, record TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS session_turns ON turns(session_id, sequence);
+                CREATE TABLE IF NOT EXISTS session_title_pins (
+                    session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE
+                );
             """ + _WORKING_SCHEMA)
 
     @contextmanager
@@ -49,16 +61,46 @@ class SessionStore:
         return datetime.now(timezone.utc).isoformat()
 
     def create_session(self, title="新会话"):
-        row = {"session_id": str(uuid4()), "title": _clean_feedback(title.strip()[:160]) or "新会话",
+        row = {"session_id": str(uuid4()), "title": _clean_feedback(title.strip())[:160] or "新会话",
                "created_at": self._now()}
         with self._db() as db:
-            db.execute("INSERT INTO sessions VALUES (:session_id, :title, :created_at)", row)
+            db.execute("""INSERT INTO sessions(session_id, title, created_at)
+                          VALUES (:session_id, :title, :created_at)""", row)
         return {**row, "turns": []}
+
+    def update_title(self, session_id, title=None):
+        """Generate from the first persisted question unless the title was set manually."""
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            _require_session(db, session_id)
+            if title is not None:
+                db.execute("UPDATE sessions SET title=? WHERE session_id=?",
+                           (_clean_feedback(title.strip()), session_id))
+                db.execute("INSERT OR IGNORE INTO session_title_pins(session_id) VALUES (?)", (session_id,))
+            else:
+                first = db.execute("SELECT record FROM turns WHERE session_id=? ORDER BY sequence LIMIT 1",
+                                   (session_id,)).fetchone()
+                if first:
+                    self._autotitle(db, session_id, json.loads(first["record"]).get("original_query"))
+            return dict(db.execute("SELECT session_id, title FROM sessions WHERE session_id=?",
+                                   (session_id,)).fetchone())
+
+    @staticmethod
+    def _autotitle(db, session_id, query):
+        db.execute("""UPDATE sessions SET title=? WHERE session_id=? AND title='新会话'
+                      AND NOT EXISTS (SELECT 1 FROM session_title_pins p WHERE p.session_id=sessions.session_id)""",
+                   (_initial_title(query), session_id))
+
+    def get_turn(self, session_id, turn_id):
+        with self._db() as db:
+            row = db.execute("SELECT record FROM turns WHERE session_id=? AND turn_id=?",
+                             (session_id, turn_id)).fetchone()
+        return json.loads(row["record"]) if row else None
 
     def list_sessions(self):
         with self._db() as db:
             return [dict(row) for row in db.execute("""
-                SELECT s.*, count(t.turn_id) AS turn_count FROM sessions s
+                SELECT s.session_id, s.title, s.created_at, count(t.turn_id) AS turn_count FROM sessions s
                 LEFT JOIN turns t USING (session_id) GROUP BY s.session_id
                 ORDER BY max(coalesce(t.created_at,s.created_at)) DESC, s.session_id
             """)]
@@ -66,7 +108,8 @@ class SessionStore:
     def get_session(self, session_id, *, recent=None):
         with self._db() as db:
             db.execute("BEGIN")
-            session = db.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+            session = db.execute("SELECT session_id, title, created_at FROM sessions WHERE session_id=?",
+                                 (session_id,)).fetchone()
             if session is None:
                 return None
             turn_cols = "SELECT turn_id, created_at, record FROM turns WHERE session_id=?"
@@ -87,6 +130,8 @@ class SessionStore:
                                 (session_id,)).fetchone()
             if expected_latest is not ... and expected_latest != (latest["turn_id"] if latest else None):
                 raise SessionConflict("session changed while answering")
+            if latest is None:
+                self._autotitle(db, session_id, serialized["original_query"])
             db.execute("INSERT INTO turns(turn_id,session_id,created_at,record) VALUES (?,?,?,?)",
                        (turn["turn_id"], session_id, turn["created_at"], json.dumps(serialized, ensure_ascii=False)))
             if _constraint_updates:
@@ -118,4 +163,5 @@ def persist_session_turn(store, session, rewrite, result, *, as_of_date, trace_p
                              session_rewrite=rewrite, resolved_slots=rewrite["resolved_slots"], as_of_date=as_of_date,
                              kb_version_id=result.get("kb_version_id"), run_id=result["run_id"], status=result["status"],
                              answer=result["answer"], references=result["references"], trace_path=str(trace_path),
-                             clarification=result.get("clarification"), follow_up=result.get("follow_up"))
+                             clarification=result.get("clarification"), follow_up=result.get("follow_up"),
+                             **{key: result.get(key) for key in _ANSWER_FIELDS})

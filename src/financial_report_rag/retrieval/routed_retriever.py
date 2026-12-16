@@ -501,6 +501,19 @@ class RoutedRetriever:
         self._graph_parent_lock = Lock()
         self._reranker: CrossEncoderReranker | None = None
 
+    def evidence_chunk(self, chunk_id, doc_id):
+        """Project only the referenced document's indexed text under the caller's lease."""
+        chunk = self._chunks_by_id.get(chunk_id)
+        if not doc_id or not chunk or chunk.get("doc_id") != doc_id:
+            return None
+        text = chunk.get("evidence_text") or chunk.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return None
+        return {**{key: chunk.get(key) for key in ("chunk_id", "doc_id", "company", "document_title",
+                                                    "report_period", "pages", "chunk_type", "statement_scope",
+                                                    "table_context", "section_title")},
+                "text": text, "is_table": is_table_chunk(chunk)}
+
     @property
     def config(self):
         owner, config = _REQUEST_CONFIG.get()

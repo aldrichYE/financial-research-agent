@@ -31,6 +31,9 @@ _CONCEPT = re.compile(r"^(?:请问|那(?:么)?[，,\s]*)?(?:什么(?:是|叫)|�
 _REPORT_ANCHOR = re.compile(r"(?:财报|年报|季报|报告)(?:里|中|所称|显示)|(?:这份|该份)(?:财报|年报|季报|报告)|披露")
 _SHORT_YEAR = re.compile(r"(?<!\d)(?:[12]\d|3[0-5])(?=\s*年(?!期|以[上下]|前|后|来|间))")
 _RELATIVE_YEAR = re.compile(r"明年|下一(?:个)?(?:财年|年度)|下个财年")
+_PREVIOUS_YEAR = re.compile(r"(?:那(?:么)?[，, ]*)?上一(?:个财年|年度|年)(?:呢|是多少)?[？?。]*")
+_CHANGE_REASON = re.compile(r"(?:那么?)?的?(?:为什么|为何)?的?(?:会)?(?:同比)?"
+                            r"(?:下降|增长|下滑|减少|上升|变动)(?:了|的原因是什么|的原因)?[？?。]*")
 _CAUSE = re.compile(r"为什么|为何|原因|主要靠|驱动")
 _CHANGE = re.compile(r"变化|变动|上升|提升|增长|下降|下滑|涨跌")
 _ANALYSIS = re.compile(r"怎么分析|如何分析|推断|影响|说明了什么|" + _CAUSE.pattern)
@@ -264,14 +267,17 @@ def contextualize_query(question, history, max_turns=3, *, documents=None, track
     slots, residue = _extract(query, directory, track_topic=track_topic)
     result = {"rewritten": query != original, "original_query": original, "standalone_query": query,
               "inherited_slots": {}, "history_turns_used": [], "resolved_slots": slots}
+    last_year = track_topic and bool(_PREVIOUS_YEAR.fullmatch(_SCOPE.sub("", query).strip().replace(" ", "")))
+    reason = bool(track_topic and len(slots["metric"]) == 1 and not slots["company"] and
+                  _CAUSE.search(query) and _CHANGE_REASON.fullmatch(re.sub(r"\s+", "", residue)))
     if track_topic:
         kind, topic = topic_metadata(query, slots["metric"])
         slots.update(finding_type=kind, topic=topic, root_goal=topic, active_focus=topic)
-        if is_concept_question(query, slots) and not _QUALITATIVE_TOPIC.search(query):
+        if not reason and is_concept_question(query, slots) and not _QUALITATIVE_TOPIC.search(query):
             return result
     recent = deque(history, maxlen=max(0, max_turns))
     if not recent:
-        return result
+        return {**result, "needs_scope": True} if last_year or reason else result
     if track_topic and (selection := _resolve_follow_up_reply(query, recent[-1], directory)):
         return selection
     if recent and (recent[-1].get("clarification") or {}).get("needed") is True:
@@ -279,7 +285,7 @@ def contextualize_query(question, history, max_turns=3, *, documents=None, track
         if completed and track_topic:
             kind, topic = topic_metadata(completed["standalone_query"], completed["resolved_slots"]["metric"])
             completed["resolved_slots"].update(finding_type=kind, topic=topic, root_goal=topic, active_focus=topic)
-        return completed or result
+        return completed or ({**result, "needs_scope": True} if last_year or reason else result)
     pointer = _POINTER.search(query)
     ordinals = list(_ORDINAL.finditer(query)) if track_topic else []
     if len(ordinals) > 1:
@@ -289,11 +295,11 @@ def contextualize_query(question, history, max_turns=3, *, documents=None, track
     subtopic = _SUBTOPIC.search(query) if track_topic else None
     topical = track_topic and bool((_QUALITATIVE_TOPIC.search(query) or LATEST.search(query))
                                    and implicit_subject(query))
-    free = track_topic and bool(topical or ordinal or parameter or subtopic or (
+    free = track_topic and bool(reason or topical or ordinal or parameter or subtopic or (
         pointer and (_ANALYSIS.search(query) or _QUALITATIVE_TOPIC.search(query) or slots["metric"])
         and not re.search(r"(?:为什么|为何)(?:会)?这样[？?。]*$", query)))
     company_switch_followup = bool(slots["company"] and not pointer and not slots["metric"])
-    simple = (len(slots["metric"]) <= 1
+    simple = last_year or (len(slots["metric"]) <= 1
               and bool(pointer or slots["company"] or slots["year"] or slots["scope"] or slots["metric"])
               and not _FILLER.sub("", residue).strip())
     if ((slots["company"] and not company_switch_followup) or not (simple or free)
@@ -310,11 +316,31 @@ def contextualize_query(question, history, max_turns=3, *, documents=None, track
             previous, _ = _extract(_expand_years(prior) if track_topic else prior, directory,
                                    track_topic=track_topic)
         if track_topic and is_concept_question(prior, previous):
+            if last_year or reason:
+                return {**result, "needs_scope": True}
             break
         verified = turn.get("finding") or {}
         verified_slots = turn.get("verified_slots") or {}
         if verified_slots and (not previous["company"] or set(previous["company"]) == set(verified_slots["company"])):
             previous = {**previous, **{key: verified_slots[key] for key in ("company", "year") if not previous[key]}}
+        if last_year or reason:
+            years = previous["year"]
+            explicit_pair = pointer and pointer[0] in {"前者", "后者", "这两家", "这两家公司"}
+            if (turn.get("status") not in ("answered", "partial")
+                    or len(previous["company"]) != (2 if explicit_pair else 1)
+                    or (not slots["year"] and len(years) != 1)
+                    or (last_year and (len(previous["metric"]) != 1 or len(previous["scope"]) > 1
+                                       or not re.fullmatch(r"20\d\d年(?:度)?", years[0])))):
+                return {**result, "needs_scope": True}
+            if last_year:
+                # Reconstructing a scalar question must not discard a ratio,
+                # business segment, interim period, or explanation request.
+                _, remainder = _extract(_expand_years(prior), directory, track_topic=True)
+                simple_tail = _FILLER.sub("", remainder).strip()
+                continuation = turn.get("continuation_slots") and _PREVIOUS_YEAR.fullmatch(prior)
+                if not continuation and simple_tail not in ("", "元", "万元", "亿元", "千元"):
+                    return {**result, "needs_scope": True}
+                previous = {**previous, "year": [f"{int(years[0][:4]) - 1}年"]}
         if not previous["company"]:
             continue
         if turn.get("status") in {"error", "not_found"}:

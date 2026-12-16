@@ -2,6 +2,8 @@
 
 面向比亚迪、上汽集团和长安汽车年报的查数、比较、原文解释与确定性计算。当前正式流程使用 **BM25 结构化表格／正文双通道 + DeepSeek API**，也可选用百炼云端 Embedding 和本机 FAISS。两条路径均无需运行本地 Embedding、重排模型或 Ollama。生成结果经 N1a 原文逐字锚定和物理页引用核验，计算由 Python `Decimal` 执行。
 
+浏览器端可用 [Vue 财报问答 V1.0](docs/vue-qa-v1.md)，通过 FastAPI 查询、追问并核对本轮原文。原有 Streamlit 入口仍为 `demo/app.py`。
+
 ## MacBook Air 本地启动
 
 **1. 安装依赖，配置生成凭据。** 在项目根目录运行。只检索时可跳过 `.env`。
