@@ -345,6 +345,8 @@ python -B scripts/ci/check_runtime.py --index-dir "$NEW_KB"
 
 受管 KB 的新快照在 `facts.sqlite` 登记 28 项主表指标，包含应收账款、存货、应付账款、应收票据、应收款项融资、应付票据、合同负债。查询按披露日过滤有效报告。同口径的新年报比较列与原报不同时，采用新披露值，并在观测中返回 `differs_from_original`、`original_observation_id` 和 `original_value_yuan`。差异本身不说明原因。
 
+新解析的 PDF 按 0.5 pt 纵向容差归并同行文本，再从左到右排序。资产负债表、利润表和现金流量表出现空表头列夹带金额时，解析器用 PDF 年份列坐标和原生词块核对归属。对齐有冲突的行、资产与负债加权益不相等的同口径同期间余额标为 `rejected_ambiguous`，空值不补零。复杂附注沿用现有 Markdown 解析。已有快照保持原样，需从原件重新解析建库才能应用修复。若封面未识别出文字简称，可从公司中文全称匹配且简称唯一的公司信息页补录。
+
 日常问答通过 `facts/dag_planner.py` 复用毛利率、期间费用率、净现比与 ROE 公式。批量调用可用 `facts.derived_formulas.build_derived_plan` 构造子图，交给 `execute_dag` 使用同一快照和截止日执行。净现比要求净利润为正。DSO、DIO、DPO 使用期初期末平均余额及默认 365 天，应付周转率按营业成本计算。营运资本现金影响为主表余额变动估算，不能替代现金流量表附注。仅当相邻两期的辅助项均为空白（`blank_cell`）或未列示（`not_listed_on_statement`），包括两种状态混合时，才从聚合中排除，并在 `basis_spec` 列明构成和排除原因。核心项无值、辅助项仅单期有数或观测缺失（`missing_observation`）时，依赖该项的公式拒算。所有空值均不补零。
 
 单公司盈利能力与利润现金流质量分析支持结构化请求和自然语言。省略 `--periods` 时检查库内全部年报，可用 `--kb-version` 固定快照、`--as-of-date YYYY-MM-DD` 限制披露日期。CLI 默认 `calc_only`。母公司口径不计算归母净利润。同比只比较所选相邻年度，净利润非正时跳过净现比。结果中的 `partial` 保留已核实部分，`restatement_notice` 仅提示原报与比较列差异。

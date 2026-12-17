@@ -16,6 +16,7 @@ import pdfplumber
 import pymupdf
 
 from financial_report_rag.data.company_identity import CompanyDirectory, _verified_aliases
+from financial_report_rag.facts.fact_extractor import align_statement_rows, statement_continuation_cells
 from financial_report_rag.generation.context_formatter import ContextFormatConfig
 from financial_report_rag.parsing.mineru_source import file_sha256
 from financial_report_rag.retrieval.bm25_store import BM25Store, classify_table_rows
@@ -234,12 +235,36 @@ def _identify_report(document, company_override=None, report_period_override=Non
     period, title = (_report_period(period_text) if report_period_override is None
                      else (_period(report_period_override), ""))
     aliases = _aliases(text) if aliases_override is None else aliases_override
+    # A disclosure wrapper can push the issuer profile past the cover scan.
+    # Extend only alias lookup, never the evidence used to select issuer or year.
+    if aliases_override is None and company and all(a.isdigit() for a in aliases):
+        profile_names = set()
+        for n in range(len(pages), min(30, len(document))):
+            lines = [line.strip() for line in document[n].get_text(sort=True).splitlines() if line.strip()]
+            for label, following in zip(lines, lines[1:]):
+                if not re.fullmatch(r"公司的?中文名[称稱][:：]?" + re.escape(company), re.sub(r"\s+", "", label)):
+                    continue
+                if re.fullmatch(r"公司的?中文(?:简称|簡稱)[\s:：]+[\w*.-]{2,30}", following):
+                    profile_names.update(_aliases(following))
+        if len(profile_names) == 1:
+            aliases.extend(profile_names)
     if not isinstance(aliases, (list, tuple)) or any(
             not isinstance(a, str) or not a.strip() or "未识别" in a or len(a) > 100 for a in aliases):
         raise ValueError("aliases_override 须为有效别名列表")
     if not company or "未识别" in company or len(company) > 150 or len(company.splitlines()) != 1:
         raise ValueError("缺失公司或报告期，请指定 company_override / report_period_override")
     return company, period, f"{company} {title or period.get('end', '')}", list(dict.fromkeys(a.strip() for a in aliases))
+
+
+def _reading_order(lines, tolerance=0.5):
+    """Sort sub-point baseline jitter as one row without chaining adjacent rows."""
+    row = []
+    for line in sorted(lines, key=lambda item: item.box[1]):
+        if row and line.box[1] - row[0].box[1] > tolerance:
+            yield from sorted(row, key=lambda item: item.box[0])
+            row = []
+        row.append(line)
+    yield from sorted(row, key=lambda item: item.box[0])
 
 
 def _plain_lines(page):
@@ -393,10 +418,11 @@ def _statement_unit_by_page(page_lines):
     return units
 
 
-def _header_for_continuation(previous, table):
+def _header_for_continuation(previous, table, columns=None):
     """Project a prior printed header onto the current grid by horizontal overlap."""
     header = previous.rows[0]
-    columns = max(zip(table.rows, table.cells, strict=True), key=lambda pair: sum(bool(c) for c in pair[0]))[1]
+    if columns is None:
+        columns = max(zip(table.rows, table.cells, strict=True), key=lambda pair: sum(bool(c) for c in pair[0]))[1]
     values = [""] * len(columns)
     for name, bounds in zip(header, previous.cells[0], strict=True):
         if not name or bounds is None:
@@ -411,7 +437,7 @@ def _header_for_continuation(previous, table):
     return values, columns
 
 
-def _continue_table(previous, table, previous_height, height):
+def _continue_table(previous, table, previous_height, height, period=None):
     if (previous is None or previous.number != table.number - 1 or previous.box[3] < previous_height * 0.78
             or table.box[1] > height * 0.18
             or max(abs(table.box[i] - previous.box[i]) for i in (0, 2)) > 8):
@@ -420,9 +446,14 @@ def _continue_table(previous, table, previous_height, height):
         return table if table.context else replace(
             table, context=previous.context, context_page=previous.context_page, unit_page=previous.unit_page)
     body_near_top = any(sum(bool(NUMERIC_CELL.fullmatch(cell)) for cell in row) >= 2 for row in table.rows[:3])
-    if table.context or not body_near_top:
+    if table.context:
         return table
-    projected = _header_for_continuation(previous, table)
+    columns = None
+    if not body_near_top:
+        columns = statement_continuation_cells(previous, table, period)
+        if columns is None:
+            return table
+    projected = _header_for_continuation(previous, table, columns)
     if projected is None:
         return table
     header, bounds = projected
@@ -507,7 +538,7 @@ def _report_chunks(path, selected_pages, company_override, prose_size, table_siz
             plaintext = [line for line in lines if not _covered_by_table(line, tables)
                          and not (_margin_line(line, height)
                                   and (line.text in repeated or PAGE_NUMBER.fullmatch(line.text)))]
-            plaintext.sort(key=lambda line: (line.box[1], line.box[0]))
+            plaintext = list(_reading_order(plaintext))
             for text in _prose_fragments(plaintext, prefix, prose_size):
                 chunks.append({**info, "pages": [number], "chunk_type": "text", "has_table": False, "text": text})
             for position, table in enumerate(tables):
@@ -515,17 +546,21 @@ def _report_chunks(path, selected_pages, company_override, prose_size, table_siz
                 if context:
                     table = replace(table, context=context, context_page=number)
                 if position == 0:
-                    table = _continue_table(previous, table, previous_height, height)
+                    table = _continue_table(previous, table, previous_height, height, period)
                 scope = _printed_statement_scope(table.context)
                 if (number in statement_units and scope != "unspecified"
                         and any(re.search(STATEMENT_NAME, line) for line in table.context)
                         and not any(LOCAL_UNIT.search(line) or REPORT_UNIT.search(line) for line in table.context)):
                     unit_page, unit = statement_units[number]
                     table = replace(table, context=(*table.context, unit), unit_page=unit_page)
-                table_kind = classify_table_rows(table.rows)
-                for text in _table_fragments(table, prefix, table_size, doc_id):
+                aligned, rejected = align_statement_rows(table, page, period)
+                rejected_lines = {_markdown_row(table.rows[i]) for i in rejected}
+                table_kind = classify_table_rows(aligned.rows)
+                for text in _table_fragments(aligned, prefix, table_size, doc_id):
+                    unverified = sorted(rejected_lines.intersection(text.splitlines()))
                     chunks.append({**info, "pages": table.pages, "chunk_type": "table", "has_table": True,
                                    "table_kind": table_kind,
+                                   **({"unverified_statement_rows": unverified} if unverified else {}),
                                    "table_context": "\n".join(table.context), "statement_scope": scope, "text": text})
             previous, previous_height = (table if tables else None), height
         report = {**info, "page_count": len(document), "indexed_pages": pages, "chunk_count": len(chunks),

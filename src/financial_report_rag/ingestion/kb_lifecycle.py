@@ -36,7 +36,7 @@ class KBValidationError(ValueError):
 
 _PHASES = ("pending", "validating", "parsing", "embedding", "indexing", "verifying")
 _FINAL = {"published", "noop_duplicate", "prepared"}
-_PARSE_SIGNATURE = "bm25-corpus-v2-prose800-table1200"
+_PARSE_SIGNATURE = "bm25-corpus-v3-prose800-table1200"
 _GOVERNANCE_FIELDS = ("report_version", "version_rank", "filing_date", "status", "supersedes_doc_id",
                       "deprecated_at", "deprecation_reason", "restatement_note")
 
