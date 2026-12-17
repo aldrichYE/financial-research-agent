@@ -6,6 +6,7 @@ import unittest
 import pymupdf
 
 from financial_report_rag.data.company_identity import CompanyDirectory
+from financial_report_rag.ingestion.bm25_corpus import _identify_report
 from financial_report_rag.ingestion.kb_lifecycle import KnowledgeBase
 from financial_report_rag.retrieval.evidence import registered_documents
 
@@ -26,6 +27,34 @@ class MarketReports(unittest.TestCase):
         self.root = Path(temp.name)
         self.kb = KnowledgeBase(self.root / "kb")
         self.kb.init(vector_backend="bm25")
+
+    def test_disclosure_wrapper_and_report_period(self):
+        with pymupdf.open() as pdf:
+            for page in ("公告服务有限公司\n對本公告內容概不負責\n2021年年度报告\n另一机构有限公司",
+                         "云岭制造股份有限公司\n2025年年度报告", "云岭制造股份有限公司2025年年度报告全文"):
+                pdf.new_page().insert_text((40, 80), page, fontname="china-s")
+            company, period, _, _ = _identify_report(pdf)
+            self.assertEqual(company, "云岭制造股份有限公司")
+            self.assertEqual(period["end"], "2025-12-31")
+
+    def test_disclaimer_alone_and_conflicting_titles_need_confirmation(self):
+        for pages in (["服务平台有限公司对本公告不承担责任\n2024年年度报告"],
+                      ["River Limited takes no responsibility for the contents\nAnnual Report 2025"],
+                      ["山海有限公司2025年年度报告", "原野有限公司2025年年度报告"]):
+            with self.subTest(pages=pages), pymupdf.open() as pdf:
+                for page in pages:
+                    pdf.new_page().insert_text((40, 80), page, fontname="china-s" if not page.isascii() else "helv")
+                with self.assertRaisesRegex(ValueError, "company_override"):
+                    _identify_report(pdf)
+                self.assertEqual(_identify_report(pdf, company_override="星云有限公司")[0], "星云有限公司")
+
+    def test_named_issuer_and_repeated_title_beat_incidental_names(self):
+        for pages in (["托管服务有限公司\n2024年报资料说明", "公司中文名称：高山有限公司"],
+                      ["南方有限公司2024年年度报告", "高山有限公司2025年年度报告", "高山有限公司2025年年度报告全文"]):
+            with self.subTest(pages=pages), pymupdf.open() as pdf:
+                for page in pages:
+                    pdf.new_page().insert_text((40, 80), page, fontname="china-s")
+                self.assertEqual(_identify_report(pdf)[0], "高山有限公司")
 
     def test_market_aliases_and_collision(self):
         paths = [

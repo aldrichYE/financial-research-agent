@@ -162,6 +162,59 @@ def _report_period(text):
     return (_period(hit[1] or hit[2]), hit[0]) if hit else ({}, "")
 
 
+_NAME_FIELD = re.compile(r"^公司(?:的?中文名|名|全)[称稱][:：|]?")
+_TITLE_START = re.compile(
+    r"^(?:[〇零一二三四五六七八九\d]{4}|截至|annual report|(?:for the )?(?:fiscal year|quarter|year))", re.I)
+_DISCLAIMER = re.compile(
+    r"概不|不[负負][责責]|不承担|不承擔|免[责責][声聲]明|"
+    r"(?:take|accept|assume)s? no responsibility|disclaim.{0,25}liability", re.I)
+
+
+def _issuer_from_front_matter(pages, directory):
+    """Prefer explicit name fields and report headings over incidental mentions."""
+    evidence = {}
+    seen = {}
+    for number, page in enumerate(pages):
+        lines = [s.strip() for s in page.splitlines() if s.strip()]
+        for i, raw in enumerate(lines):
+            following = lines[i+1] if i+1 < len(lines) else ""
+            if _DISCLAIMER.search(raw) or _DISCLAIMER.search(following):
+                continue
+            line = re.sub(r"(?<=[\u3400-\u9fff])[ \t]+(?=[\u3400-\u9fff])", "", raw)
+            line, labelled = _NAME_FIELD.subn("", line)
+            line = line.strip()
+            hit = LEGAL_NAME.match(line) or _EN_COMPANY.match(line)
+            if hit:
+                name = hit[0].strip()
+                tail = line[hit.end():].strip()
+            else:
+                # A registered short name is useful on a cover, not in prose.
+                short = PERIOD_TITLE.split(line, maxsplit=1)[0].strip()
+                if not short or len(short) > 40:
+                    continue
+                resolved = directory.resolve(short)
+                if resolved.status != "unique":
+                    continue
+                name, tail = resolved.companies[0], line[len(short):].strip()
+            heading = tail or following
+            if not _TITLE_START.match(heading) or not _report_period(heading)[0]:
+                if tail and not labelled:
+                    continue
+                heading = ""
+            seen.setdefault(name, set()).add(number)
+            title, field, legal = evidence.get(name, ("", False, False))
+            evidence[name] = (title or heading, field or bool(labelled), legal or bool(hit))
+    if not evidence:
+        return "", ""
+    # Count independent pages, not repeated mentions on the same page.
+    scores = {name: (field, bool(title), legal, len(seen[name]))
+              for name, (title, field, legal) in evidence.items()}
+    winner = max(scores, key=scores.get)
+    if list(scores.values()).count(scores[winner]) > 1:
+        return "", ""
+    return winner, evidence[winner][0]
+
+
 def _identify_report(document, company_override=None, report_period_override=None, aliases_override=None):
     directory = _company_directory()
     pages = [document[n].get_text(sort=True) for n in range(min(10, len(document)))]
@@ -169,23 +222,16 @@ def _identify_report(document, company_override=None, report_period_override=Non
     if company_override is not None and not isinstance(company_override, str):
         raise ValueError("公司名称应为字符串")
     company = (company_override or "").strip()
+    period_text = text
     if not company and company_override is None:
-        for page in pages:
-            compact = re.sub(r"(?<=[\u3400-\u9fff])[ \t]+(?=[\u3400-\u9fff])", "", page)
-            if hit := LEGAL_NAME.search(compact):
-                company = re.sub(r"^(?:公司的?中文名[称稱]|公司名[称稱]|公司全[称稱])", "", hit[0])
-                break
-            if hit := _EN_COMPANY.search(page):
-                company = hit[1].strip()
-                break
-            match = directory.match_query(page)
-            if match.status == "unique":
-                company = match.companies[0]
-                break
+        company, heading = _issuer_from_front_matter(pages, directory)
+        if heading and report_period_override is None:
+            # A covering announcement may also mention an earlier reporting year.
+            period_text = heading
     match = directory.resolve(company)
     if match.status == "unique":
         company = match.companies[0]
-    period, title = (_report_period(text) if report_period_override is None
+    period, title = (_report_period(period_text) if report_period_override is None
                      else (_period(report_period_override), ""))
     aliases = _aliases(text) if aliases_override is None else aliases_override
     if not isinstance(aliases, (list, tuple)) or any(
