@@ -3,23 +3,28 @@ import { computed, ref } from 'vue'
 import { ChevronDown, CircleCheck, CornerDownRight, LoaderCircle } from '@lucide/vue'
 import { analysisQuotes, formatted, pivot, refId, renderAnswer, shortName, stages, uniqueRefs, unit } from './answer'
 
-const props = defineProps({ turn: Object, selected: String })
-const emit = defineEmits(['choose', 'fill', 'retry'])
+const props = defineProps({ turn: Object, selected: String, inactive: Boolean })
+const emit = defineEmits(['choose', 'fill', 'retry', 'confirm'])
 const opened = ref(false)
+const expanded = ref(false)
+const card = computed(() => props.turn.clarification?.clarification_type && props.turn.clarification)
+const valid = computed(() => ['answered', 'partial'].includes(props.turn.status))
+const verified = computed(() => valid.value && props.turn.verified_table)
+const rows = computed(() => expanded.value ? verified.value.rows : verified.value.summary)
 const refs = computed(() => uniqueRefs(props.turn))
 const cited = (id) => refs.value.some((r) => r.ref_id === refId(id))
-const valid = computed(() => ['answered', 'partial'].includes(props.turn.status))
 const facts = computed(() => (valid.value ? props.turn.facts || [] : []))
 const numbers = computed(() => facts.value.filter((f) => /^[+-]?[\d,.]+%?$/.test(String(f.value))))
 const table = computed(() => pivot(numbers.value))
 const analysis = computed(() => (valid.value ? props.turn.analysis || [] : []))
 const prose = computed(() =>
-  renderAnswer(props.turn, props.selected, facts.value.length, analysis.value.length),
+  renderAnswer(verified.value ? { ...props.turn, answer: props.turn.narrative } : props.turn,
+    props.selected, facts.value.length, analysis.value.length),
 )
 const trace = computed(() => Object.entries(props.turn.pipeline_trace_summary?.stages || {}))
 const badge = computed(
   () =>
-    ({
+    card.value ? '等待确认' : verified.value ? (props.turn.status === 'partial' ? '部分回答 · 表格已核验' : '表格已核验') : ({
       partial: '部分回答',
       not_found: '资料不足',
       error: '回答失败',
@@ -27,6 +32,9 @@ const badge = computed(
       answered: props.turn.pipeline_trace_summary?.stages?.judge === 'executed' ? '已核验' : '无核验记录',
     })[props.turn.status] || '未核验',
 )
+function rowSources(row) {
+  return [...new Map(row.sources.map((src) => [src.ref_id, src])).values()]
+}
 function choose(id, quote) {
   if (cited(id)) emit('choose', refId(id), quote)
 }
@@ -47,7 +55,7 @@ function choose(id, quote) {
         <span v-if="state !== 'executed'">{{ state === 'skipped' ? '已跳过' : state }}</span>
       </div>
     </div>
-    <p v-if="turn.session_rewrite?.rewritten" class="mut">
+    <p v-if="turn.session_rewrite?.rewritten && !turn.session_rewrite?.clarification_completed" class="mut">
       按「{{ turn.session_rewrite.standalone_query }}」理解
     </p>
     <div v-for="(item, i) in analysis" :key="i" class="point">
@@ -132,9 +140,44 @@ function choose(id, quote) {
         </tbody>
       </table>
     </div>
-    <div v-if="prose" class="prose" @click="choose($event.target.dataset.id)" v-html="prose"></div>
+    <section v-if="card" class="confirmation">
+      <strong>{{ card.prompt || card.question }}</strong>
+      <ol v-if="card.plan_preview?.length">
+        <li v-for="module in card.plan_preview" :key="module">{{ module }}</li>
+      </ol>
+      <button v-for="option in card.options" :key="option" :disabled="inactive"
+              @click="emit('confirm', option)">{{ option }}</button>
+    </section>
+    <div v-else-if="prose" class="prose" @click="choose($event.target.dataset.id)" v-html="prose"></div>
+    <section v-if="verified" class="verified">
+      <div class="fl">
+        <strong>{{ expanded ? '全部核验数据' : '已核验数据' }}</strong>
+        <button v-if="verified.rows.length > verified.summary.length" class="ref" :aria-expanded="expanded"
+                @click="expanded = !expanded">
+          {{ expanded ? '收起明细' : '查看全部 ' + verified.rows.length + ' 项' }}
+        </button>
+      </div>
+      <div class="grid">
+        <table>
+          <thead><tr><th>公司与指标</th><th>年度</th><th>原值</th><th>约合亿元</th><th>来源 · 物理页</th></tr></thead>
+          <tbody>
+            <tr v-for="(row, index) in rows" :key="index">
+              <th><span class="mut">{{ shortName(row.company) }} · {{ row.scope === 'parent' ? '母公司' : '合并' }}</span>
+                <br />{{ row.label }}</th>
+              <td>{{ row.period }}</td>
+              <td>{{ formatted(row.value) }}{{ row.unit }}</td>
+              <td>{{ row.amount_yi == null ? '—' : formatted(row.amount_yi) }}</td>
+              <td><button v-for="src in rowSources(row)" :key="src.ref_id" class="ref" :disabled="!cited(src.ref_id)"
+                :aria-pressed="selected === src.ref_id" @click="choose(src.ref_id)">
+                {{ src.source_report_year }} 年报 · {{ src.physical_page }} 页
+              </button></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
     <div v-for="gap in turn.missing" :key="gap" class="gap">{{ gap }}</div>
-    <div v-if="refs.length" class="sources fl">
+    <div v-if="refs.length && !verified" class="sources fl">
       参考资料<button
         v-for="r in refs"
         :key="r.ref_id"

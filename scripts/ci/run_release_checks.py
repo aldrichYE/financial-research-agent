@@ -34,7 +34,7 @@ FORMAL_MODULES = ("test_conversational_research_flow", "test_multimarket_ingesti
                   "test_fact_version_diff", "test_ops_audit_and_gateway", "test_v44_memory_propose_confirm",
                   "test_v44_cross_session_bookmarks", "test_v45_financial_graph_store", "test_v45_graph_rag_integration",
                   "test_universal_memory_skeleton", "test_api_idempotency", "test_analysis_engine_stage1",
-                  "test_analysis_engine_stage2_and_entries", "test_readonly_mcp_server", "test_vue_qa")
+                  "test_analysis_engine_stage2_and_entries", "test_readonly_mcp_server", "test_vue_qa", "test_native_qa")
 HISTORICAL_EXCLUSIONS = (
     "test_generation_provider.GenerationProviderTests.test_cli_rejects_bad_route_before_retrieving_or_reading_credentials",
     "test_generation_provider.GenerationProviderTests.test_deepseek_default_uses_only_its_own_key_and_endpoint",

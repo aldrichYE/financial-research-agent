@@ -175,3 +175,42 @@ describe('service contract', () => {
     })
   })
 })
+
+describe('native research answers', () => {
+  it('shows the plan and sends only the chosen option from the active card', async () => {
+    const confirm = vi.fn()
+    const card = { clarification_type: 'approach_choice', prompt: '确认范围', options: ['完整', '现金流'], plan_preview: ['盈利', '偿债'] }
+    const props = { turn: { status: 'not_found', clarification: card, answer: card.prompt }, onConfirm: confirm }
+    const view = mount(Answer, props)
+    expect(view.querySelectorAll('.confirmation li')).toHaveLength(2)
+    expect(view.textContent.match(/确认范围/g)).toHaveLength(1)
+    view.querySelectorAll('.confirmation button')[1].click()
+    expect(confirm).toHaveBeenCalledWith('现金流')
+    app.unmount()
+    mount(Answer, { ...props, inactive: true }).querySelector('.confirmation button').click()
+    expect(confirm).toHaveBeenCalledTimes(1)
+  })
+
+  it('renders the summary once, expands detail rows and opens their exact sources', async () => {
+    const choose = vi.fn()
+    const row = { company: '甲', scope: 'consolidated', label: '营业收入', period: '2023',
+      value: '123456789.01', amount_yi: '1.23', unit: '元',
+      sources: [{ ref_id: reference.ref_id, source_report_year: 2024, physical_page: 40 }] }
+    const view = mount(Answer, { turn: { ...turn, facts: [], narrative: '收入增加', answer: '重复表格',
+      verified_table: { summary: [row], rows: [row, { ...row, label: '存货周转天数' }] } }, onChoose: choose })
+    expect(view.textContent).toContain('123,456,789.01元')
+    expect(view.textContent).toContain('1.23')
+    expect(view.textContent).not.toMatch(/重复表格|存货周转天数/)
+    const toggle = view.querySelector('.verified [aria-expanded]')
+    toggle.click()
+    await nextTick()
+    expect(view.textContent).toContain('存货周转天数')
+    const source = view.querySelector('.verified td button')
+    expect(source.textContent).toContain('2024 年报 · 40 页')
+    source.click()
+    expect(choose).toHaveBeenCalledWith('资料8', undefined)
+    toggle.click()
+    await nextTick()
+    expect(view.querySelectorAll('tbody tr')).toHaveLength(1)
+  })
+})

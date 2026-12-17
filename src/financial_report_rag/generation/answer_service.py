@@ -805,7 +805,7 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
                     as_of_date=None, version_registry=None, agent_mode="off", max_agent_steps=2,
                     session_id=None, session_rewrite=None, progress=None, answer_engine=None, rollout_bucket=None,
                     context_mode="stateless", memory_context=None, request_id=None, graph_mode_requested="off",
-                    use_fact_layer=True, planner_mode: PlannerMode = "rules"):
+                    use_fact_layer=True, planner_mode: PlannerMode = "rules", qa_mode="legacy"):
     """Run a scoped query. Evidence consumers may bypass the audited fact shortcut."""
     from ..agent.bounded_agent import correct_pre_generation_evidence, run_bounded_agent, validate_agent_options
     from ..facts.answer_path import compose_fact_answer, explanation_coverage, run_fact_query
@@ -824,6 +824,22 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
         index_identity = read_index_identity(index_dir, kb_version=kb_version)
     elif kb_version is not None:
         raise ValueError("kb_version 需要 KB 根目录")
+
+    def make_retriever():
+        if index_dir is None:
+            return retriever_factory()
+        kwargs = RoutedRetrieverConfig(index_dir=index_identity["index_dir"])
+        return retriever_factory(kwargs) if retriever_factory else RoutedRetriever(kwargs)
+
+    if qa_mode not in ("legacy", "llm_native"):
+        raise ValueError("unknown qa_mode")
+    if qa_mode == "llm_native":
+        from ..agent.native_qa import answer_native
+        return answer_native(_base_result(query, question_type, index_identity), identity=index_identity,
+                             retriever_factory=make_retriever, client_factory=client_factory, query=query,
+                             memory=memory_context or {}, context_mode=context_mode, session_id=session_id,
+                             as_of_date=as_of_date, progress=progress, question_id=question_id, request_id=request_id,
+                             rollout_bucket=rollout_bucket, dry_run=dry_run)
     observation = {"progress": progress} if progress else {}
     pre_generation_traces = []
     query, typo_corrections = correct_financial_typos(query)
@@ -985,12 +1001,6 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
         if typo_corrections:
             result["typo_corrections"] = typo_corrections
         return result, execution
-
-    def make_retriever():
-        if index_dir is None:
-            return retriever_factory()
-        kwargs = RoutedRetrieverConfig(index_dir=index_identity["index_dir"])
-        return retriever_factory(kwargs) if retriever_factory else RoutedRetriever(kwargs)
 
     def apply_scope(initial):
         nonlocal query, scope_coverage, scope_notes, bound_ids

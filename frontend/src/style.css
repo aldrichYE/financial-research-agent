@@ -859,3 +859,49 @@ mark {
     animation: none;
   }
 }
+
+.qa-mode,
+.confirmation button {
+  font: inherit;
+  color: var(--ac);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 7px 12px;
+  background: var(--paper);
+}
+.qa-mode {
+  margin-left: auto;
+  font-size: 13px;
+}
+.confirmation,
+.verified {
+  margin: 16px 0;
+}
+.confirmation li {
+  margin: 6px 0;
+}
+.confirmation button {
+  display: block;
+  margin-top: 9px;
+}
+.confirmation button:enabled:hover {
+  background: var(--pale);
+  border-color: var(--ac);
+}
+.confirmation button:disabled {
+  color: var(--sub);
+}
+.verified .fl {
+  justify-content: space-between;
+}
+.verified td .ref {
+  display: block;
+  white-space: nowrap;
+}
+.verified .grid {
+  max-height: 56vh;
+  margin: 10px 0;
+}
+.verified th {
+  min-width: 128px;
+}

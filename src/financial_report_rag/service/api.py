@@ -213,6 +213,7 @@ class GCInput(_Input):
 
 
 class QAInput(_Input):
+    qa_mode: Literal["legacy", "llm_native"] = "legacy"
     analysis_mode: Literal["off", "auto"] = "off"
     question: str = Field(min_length=1, max_length=4000)
     session_id: UUID | None = None
@@ -531,13 +532,16 @@ def _projection(result, execution, request_id, rewrite, session_id, payload):
     if (result.get("error") or {}).get("code") == "graph_unavailable":
         error = _error_body(request_id, "graph_unavailable", detail=result["error"]["detail"])
     signed = ""
-    if status in {"answered", "partial"}:
+    native = result.get("qa_mode") == "llm_native"
+    if native:
+        signed = result["verified_answer"]
+    elif status in {"answered", "partial"}:
         signed = (result["answer"] if recap is not None else
                   render_fact_answer(result, include_gaps=False) if fact_layer is not None
                   else _render_grounded({**result, "missing": []}))
     if unavailable:
         display, gaps = _MESSAGES["answer_failed"], []
-    elif fact_layer is not None or recap is not None or clarification:
+    elif native or fact_layer is not None or recap is not None or clarification:
         display, gaps = result["answer"], result["missing"]
     elif status == "partial":
         gaps = ["已核验资料只覆盖问题的一部分。"]
@@ -568,9 +572,10 @@ def _projection(result, execution, request_id, rewrite, session_id, payload):
         **({"pre_generation_eval": pre_generation_summary(pre_eval)} if pre_eval else {}),
         **{key: result[key] for key in ("context_mode", "profile_id", "memory_applied", "effective_as_of_date",
                                        "display_amounts", "recap", "clarification", "broad_query",
-                                       "follow_up", "follow_up_suggestions", "assumed_defaults") if key in result},
+                                       "follow_up", "follow_up_suggestions", "assumed_defaults",
+                                       "qa_mode", "verified_table", "narrative") if key in result},
         "missing": gaps,
-        "retrieval_mode_actual": receipt.get("retrieval_mode_actual"),
+        "retrieval_mode_actual": result.get("retrieval_mode_actual") if native else receipt.get("retrieval_mode_actual"),
         "graph_mode_requested": result.get("graph_mode_requested", "off"),
         "graph_retrieval": receipt.get("graph_retrieval") or graph_receipt(payload.graph_mode, "off"),
         "pipeline_trace_summary": {
@@ -912,7 +917,7 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
                         agent_mode=payload.agent_mode, max_agent_steps=payload.max_agent_steps,
                         session_id=session_id if use_session else None, progress=progress, answer_engine="grounded",
                         rollout_bucket=bucket, context_mode=mode, memory_context=context, request_id=request_id,
-                        graph_mode_requested=payload.graph_mode)
+                        graph_mode_requested=payload.graph_mode, qa_mode=payload.qa_mode)
         except ContextModeError:
             _reject(422, "invalid_request")
         except GraphUnavailableError:
@@ -997,7 +1002,7 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
     @app.post("/v1/qa")
     def qa(payload: QAInput, request: Request):
         mode = qa_mode(payload)
-        if payload.analysis_mode == "auto":
+        if payload.analysis_mode == "auto" and payload.qa_mode == "legacy":
             result = query_analysis(query=payload.question, kb_version=payload.kb_version,
                                     as_of_date=payload.as_of_date.isoformat() if payload.as_of_date else None)
             if result is not None:

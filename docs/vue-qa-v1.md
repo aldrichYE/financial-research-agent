@@ -13,6 +13,8 @@ Vue 复用 FastAPI 的正式会话、知识库目录和流式问答。Streamlit 
 
 ## 本地使用
 
+默认使用「标准问答」。顶部选择「研究助手」可启用可选路由、方案确认和折叠核验表，详见[接口契约与实测记录](experiments/generation/llm_native_qa_integration.md)。
+
 在检出本分支的目录启动两个进程。Python 3.12 依赖及后端生成配置沿用根目录 README。下面的示例使用当前工作区已有的受管年报库，不修改索引或服务默认值。换机器时把 --index-dir 换成实际的受管知识库根目录。需要生成原因分析时，仅向后端进程提供项目的 DeepSeek 配置。
 
 ```bash
