@@ -41,3 +41,7 @@ PYTHONPATH=src:scripts/evaluation:work/vue-v1-check/tables ../../.venv/bin/pytho
 ## 正文数值与确认卡复测（2026-12-17）
 
 原 Q05 的 19 处、Q18 续答的 29 处标记未保留原始数字。使用新一批真实输出作同文对照，分别由 12 降至 6、24 降至 7。两题仍有工具缺口。待复核跨单位现金流表述、归母权益乘数简称、无回执的比较阈值，继续拒绝单位不明表格中的裸数。按[集成记录](../experiments/generation/llm_native_qa_integration.md)中的 paired_check.py 复跑，不以清空标记为目标。大纲双重编号已修复，原有 12 行核心摘要顺序经真实浏览器复验。
+
+## 研究助手原文证据复测（2026-12-17）
+
+冻结题 A04 的原因摘句位于正确的物理页 23，但没有同行指标名，独立引用内容检查未命中。另一条第 146 页表格引文缺少追加投资列的实值，不能独立支撑两个变动项目同时发生。A02 的减值引文不能证明非经常性损益分类。复测时用[集成记录](../experiments/generation/llm_native_qa_integration.md)中的原题、同一快照及 paired/frozen.py、paired/audit.py，同时核对引文完整性和推断是否由证据支持。不得仅凭逐字匹配认定论点为真。

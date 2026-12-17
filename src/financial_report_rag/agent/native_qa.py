@@ -43,8 +43,15 @@ def _compose(result, record):
                       clarification=dict(**card, needed=True, prompt=prompt, code="clarification_required",
                                          reason="请确认后继续", suggested_queries=card["options"]))
         return 0
-    table, references = verified_table(record["steps"])
-    signed = render_summary(table)
+    table, references = verified_table(record["steps"], result)
+    sections = [render_summary(table)]
+    for entry in result["calculations"]:
+        sections.append(f"{entry['label']}计算式：{entry['formula']}")
+    for point in result["analysis"]:
+        kind = "原文事实" if point["kind"] == "source_fact" else "分析推断"
+        links = "".join(f"[资料{n}]" for n in dict.fromkeys(point["refs"]))
+        sections.append(f"**{kind}** {point['point']} {links}")
+    signed = "\n\n".join(filter(None, sections))
     text, removed = check_narrative(record["text"], table["rows"], steps=record["steps"], references=references)
     items = [i for step in record["steps"] for i in step.get("results", [])]
     if record["outcome"] == "dry_run":

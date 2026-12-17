@@ -107,3 +107,69 @@ cd frontend && npm test && npm run build
 ```
 
 命令均退出 0。专项单测 13/13，正式离线 CI 516/516，路由鉴权 59/59，回放 3/3，云调用 0。冻结主集和留出集逐题差异为空，指标与 develop 相同，原有 H01 仍漏召回。Vue 17/17，生产构建通过。
+
+## 受管原文签发与分析归因
+
+正式 POST /v1/qa 和 /v1/qa/stream 继续由 qa_mode=llm_native 启用。未改旧路由、快照、冻结题集和评分器。
+
+- native_tools.py 在公司、年份和截止日过滤且去重后，将实际返回的原文片段放进单次请求的 EvidenceLedger。native_grounding.py 注册 ground_evidence_and_calculate。模型提交本轮 chunk_id、逐字引文、原行名、数据年、原值和单位。CitationVerifier 核对原文和数字，再检查本行单位及年份列。不能确定的列或无单位裸数拒签。公司和页码由服务端取出。支持可定位的单行表格和带明确单位的短句，跨行、重复行、复杂多级表头可能被拒绝。
+- 主表、模板返回的 m 系列编号和原文签发编号可作为同轮操作数。calculator.calculate 执行 subtract、yoy_growth、ratio_percent、divide、pp_diff。单批全部核验成功才交付，complete=true 可结束循环。原文事实进入 facts，结果和操作数进入 calculations，原值、计算结果与引用一起进入核验表。
+- 定性论点使用逐条绑定的 evidence，每项包含 chunk_id 与 quote，对外仍输出 analysis 的 kind、point、refs、quotes，编号与 references 对应。纯归因无需数值表。Vue 避免重复展示，显示计算式、未注明口径和多页来源。
+- native_loop.py 保留最近两个工具轮次的检索消息，更早的仅向模型重发 chunk_id、doc_id、pages 和至多 90 字摘要。未折叠的本轮片段留在服务端，历史会话不能提供签发依据。
+
+## 研究助手原文签发配对复测（2026-12-17）
+
+分支 feature/llm-native-evidence-grounding，基于 develop 8c188f84 的未提交候选。对照来自 parity_20261217_59ffbc2 的同题 llm_native 首跑。12 题均要求 answered。真实 FastAPI TestClient 调用 POST /v1/qa，DeepSeek Flash 温度 0，截止日 2026-12-17，stateless、BM25，关闭重排、图扩展与事实缓存。9 份 PDF、28 指标版本 kb_v0001_cb0ebdb5ef3c，快照和题集哈希已核对。
+
+| 同一批 12 道应答题 | 旧 llm_native | 当前 llm_native |
+|---|---:|---:|
+| 严格通过 | 0/12 | 12/12 |
+| 误拒 | 5 | 0 |
+| 检索与工具证据命中 | 12/12 | 12/12 |
+| 最终引用命中金标 | 4/12 | 11/12 |
+| 总 Token | 388,330 | 123,405 |
+| 平均 Token | 32,360.83 | 10,283.75 |
+| 模型请求 | 44 | 24 |
+| 中位延迟（秒） | 2.853 | 1.865 |
+
+单题平均 Token 降低 68.22%。A02 从 110,073 降至 14,547。SF03、CAL02、CMP02、CMP03、CMP04 的开销上升。候选每题只发两次模型请求，提前签发与减少无关工具调用都影响成本。这轮最终答卷没有进入第 4 次请求，无法单独量化折叠的节省。
+
+| 题号 | 旧状态 | 新状态 | 旧 Token | 新 Token | 最终引用 |
+|---|---|---|---:|---:|---|
+| SF03 | not_found | answered | 9,278 | 10,807 | 命中 |
+| CAL01 | not_found | answered | 14,574 | 10,005 | 命中 |
+| CAL02 | partial | answered | 5,572 | 7,018 | 命中 |
+| CAL03 | partial | answered | 31,519 | 10,427 | 命中 |
+| CAL04 | not_found | answered | 14,705 | 10,024 | 命中 |
+| CMP02 | not_found | answered | 10,708 | 12,206 | 命中 |
+| CMP03 | partial | answered | 5,615 | 7,021 | 命中 |
+| CMP04 | partial | answered | 5,563 | 6,961 | 命中 |
+| A01 | partial | answered | 52,186 | 10,312 | 命中 |
+| A02 | partial | answered | 110,073 | 14,547 | 命中 |
+| A04 | not_found | answered | 84,925 | 13,586 | 未命中 |
+| H06 | partial | answered | 43,612 | 10,491 | 命中 |
+
+### 对照条件与证据
+
+- 本地记录在 work/native/grounding_8c188f84/，paired/ 为最终候选，父目录与 final/ 分别保留前两次开发验证。双方逐题请求体完全相同。paired/frozen.py 导入与上次逐字节一致的 score.py，复算旧答卷与 firstpass 记录逐项相等。沿用原来的回执投影和 score_case，HTTP 回执投影后也为 12/12。完全跳过历史适配直接传服务原对象仍为 0/12，旧评分器不能直接读取受管签发的证据、结构化表与向量计数。各口径均留在 paired/comparison.json。
+- 中间两版分别为 3/12 和 8/12。第一版跨公司差额触发旧投影的单公司断言，诊断版 adapter.py 对双主体逐项核对操作数来源。最终一批独立用未修改的原版 score.py 评分，未采用该扩展。三批完整答卷均保留，没有挑选各题的最佳结果。开发合计用量 763,422 Token，最终比较只使用最后一版。Token 含缓存命中输入。
+- 19 个论点共 25 对引文。9 条原文数值事实、3 条通用计算，其余主表值和同比走既有 DAG。35 个引用中有 29 个携带引文，逐一回读均属于本轮片段，且在登记 PDF 的对应物理页匹配。PDF 文本按 NFKC 和空白规范化，表格按非空单元格查找。结果保存在 paired/quote_audit.json。
+- 严格评分检验上下文覆盖、应答状态、数值、分析分离和引用有效性等。最终引用内容命中另要求摘句覆盖指定内容。A04 引用物理页 23 正确，摘句“主要因对联营企业阿维塔增资影响”缺少同一行的“长期股权投资”。第 146 页引文的追加投资列为空，单靠该行不足以证明追加投资与损益同时发生。A02 对减值是否属于非经常性损益的推断超出引文。自动评分通过不能证明推断成立。
+- 这是定向开发复测，未做全量 32 题真实生成或浏览器实测。默认 legacy 不变，保留旧正则。
+
+### 验收与复跑
+
+专项 19 项，离线 CI 522 项均通过且无跳过，Vue 18 项及构建通过。冻结 BM25 相对既有基线逐题无差异，benchmark 的 Top5、最终上下文分别为 20/21、21/21，holdout 为 6/7、6/7。
+
+~~~sh
+export PYTHONPATH=src:tests
+out=work/native/grounding_8c188f84/paired
+"$py" -B -m unittest test_native_qa
+"$py" -B scripts/ci/run_release_checks.py --mode offline --index-dir "$repo/data/processed/bm25_auto_2023_2025_stage5a_v3/index" --baseline-benchmark-dir work/native/base-artifacts/benchmark --baseline-holdout-dir work/native/base-artifacts/holdout --output "$out/ci.json"
+(cd frontend && npm test && npm run build)
+"$py" -B "$out/live.py"
+"$py" -B "$out/frozen.py"
+"$py" -B "$out/audit.py"
+~~~
+
+py 为项目虚拟环境解释器，repo 为项目根目录，导出 kb、ver、old 指向受管库、上述版本和旧配对目录。live.py 需要配置模型凭据、DEEPSEEK_MODEL=deepseek-flash 和 FINANCIAL_RAG_FACT_CACHE=off，已有答卷会跳过。再次真实运行应使用新目录，保留原始答卷。

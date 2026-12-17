@@ -4,7 +4,7 @@ import re
 from collections import defaultdict
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import Field, ValidationError
 
 from ..analysis import AnalysisEngine, AnalysisRequest
 from ..data.company_identity import CompanyDirectory
@@ -14,16 +14,14 @@ from ..facts.metric_registry import METRIC_SPECS, METRIC_LABELS, KNOWN_RATIOS, E
 from ..facts.query_plan import document_rows
 from ..retrieval.report_governance import resolve_document_versions
 
+from .native_grounding import Args, EvidenceLedger, GROUND, Ground
+
 FORMULAS = sorted(set(df.NAMES) | set(df.NAMES.values()) | set(KNOWN_RATIOS) |
                   set(df.TURNOVER) | set(df.DAYS) | set(df.DUPONT_FACTORS) |
                   set(df.DUPONT_CHANGES) | {"dupont_roe_product", "DSO", "DIO", "DPO"})
 Text = Annotated[str, Field(min_length=1, max_length=400)]
 Years = Annotated[list[Annotated[int, Field(ge=1900, le=2200)]], Field(min_length=1, max_length=10)]
 Scope = Literal["consolidated", "parent"]
-
-
-class Args(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
 
 
 class Lookup(Args):
@@ -73,6 +71,9 @@ TOOLS = {
         "data_year 是数据年度。引用用 source_report_year 年报和 physical_page 物理页，多来源按 sources 逐条引用。"),
     "run_analysis_template": (Template, "运行结构化确定性模板。同行至少两家公司，其他只传一家，杜邦和同行限合并。"),
     "search_filings": (Search, "在指定公司及年报年份内检索原文。表格缺明确单位时只能作为线索。"),
+    GROUND: (Ground, "签发本轮证据。纯数值只交 facts 和所需 calculations；纯归因只交 analysis。facts 自定 id，label 原样复制行名，不添加年份或公司，quote 逐字复制完整行含竖线。"
+             "calculations 的 left/right 只填本批或此前已签发 id，先本期或分子。analysis 每条论点的 evidence 由 chunk_id 和原文短句 quote 成对组成。"
+             "每一维度只提炼核心原因，每点优先引用一句。已完整满足用户要求时 complete=true 直接交付。"),
     ASK: (Ask, "当上下文无法确定影响答案的关键含义时，提出一个具体问题，可给选项。确认分析方案时用 approach_choice 和 plan_preview。必须单独调用并停止。"),
 }
 
@@ -151,6 +152,7 @@ class FinancialTools:
     def __init__(self, snapshot, store, cutoff):
         directory, self.root, self.version = snapshot
         self.seen_chunks = set()
+        self.ledger = EvidenceLedger()
         self.path = directory / "facts.sqlite"
         self.catalog = json.loads((directory / "catalog.json").read_text())
         self.cutoff, self.store = cutoff, store
@@ -172,7 +174,12 @@ class FinancialTools:
         try:
             args = TOOLS[name][0].model_validate_json(raw)
         except ValidationError as exc:
-            return {"error": "invalid_arguments", "issues": exc.errors(include_url=False, include_input=False)}
+            return {"error": "invalid_arguments", "issues": exc.errors(include_url=False, include_input=False, include_context=False)}
+        if name == GROUND:
+            try:
+                return self.ledger.ground(args)
+            except ValueError as exc:
+                return {"error": "grounding_rejected", "reason": str(exc)}
         if name == ASK:
             if not args.question.strip() or any(not v.strip() for v in args.options):
                 return {"error": "empty_clarification"}
@@ -205,7 +212,7 @@ class FinancialTools:
         ids = {self.by_company[company][y] for y in years} & self.allowed
         if not ids:
             return {"error": "no_eligible_document"}
-        hits, fresh, skipped = [], set(), 0
+        hits, fresh, skipped = [], {}, 0
         for channel, fn in (("tables", self.store.search_tables), ("prose", self.store.search_prose)):
             if args.channel in (channel, "both"):
                 for row in fn(args.query, args.top_k, allowed_doc_ids=ids):
@@ -216,7 +223,10 @@ class FinancialTools:
                         skipped += 1
                         continue
                     hits.append(dict(excerpt(row.chunk), source_report_year=self.report_years[row.chunk["doc_id"]]))
-                    fresh.add(chunk_id)
+                    scope = row.chunk.get("effective_statement_scope") or row.chunk.get("statement_scope")
+                    fresh[chunk_id] = dict(hits[-1], company=company, source=self.catalog[row.chunk["doc_id"]]["source"],
+                                           scope=scope if scope in ("parent", "consolidated") else "unspecified")
+        self.ledger.hits.update(fresh)
         self.seen_chunks.update(fresh)
         return dict(company=company, allowed_doc_ids=sorted(ids), hits=hits, duplicates_skipped=skipped)
 
@@ -250,7 +260,10 @@ class FinancialTools:
                             label = dict(metric=node["label"], periods=claim["periods"],
                                          company=claim["company"], operation="value")
                             rows.append(result_row(label, node, sources, False))
-        response = dict(status=result["status"], claims=claims, scope=args.scope, verified_rows=rows)
+        self.ledger.register(rows, args.scope)
+        response = dict(status=result["status"], claims=claims, scope=args.scope, verified_rows=rows,
+                        operands=[{k: row[k] for k in ("id", "company", "metric", "data_year", "value", "unit")}
+                                  for row in rows])
         if len(companies) == 1:
             response["company"] = companies[0]
         if result["coverage_gaps"]:
@@ -311,6 +324,7 @@ class FinancialTools:
         single = len(companies) == 1
         outputs = [result_row(labels[n["node_id"]], n, sources, single)
                    for n in solved["dag_nodes"] if n["node_id"] in labels and n["status"] == "verified"]
+        self.ledger.register(outputs, args.scope, companies[0] if single else None)
         result = dict(status=solved["status"], scope=args.scope, outputs=[compact_row(r) for r in outputs],
                       verified_rows=outputs)
         if single:
