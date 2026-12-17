@@ -11,6 +11,7 @@ from ..evaluation.feedback_loop import _clean_feedback
 from .memory_store import _WORKING_SCHEMA, _require_session, _save_finding, _update_constraints, make_verified_finding
 
 
+_NATIVE_FIELDS = ("qa_mode", "verified_table", "narrative", "verified_answer")
 _ANSWER_FIELDS = ("facts", "calculations", "analysis", "missing", "pipeline_trace_summary",
                   "follow_up_suggestions", "display_amounts", "question_type")
 _TURN_FIELDS = ("original_query", "standalone_query", "session_rewrite", "resolved_slots", "as_of_date",
@@ -121,7 +122,8 @@ class SessionStore:
                                                **json.loads(row["record"])} for row in rows]}
 
     def append_turn(self, session_id, *, expected_latest=..., _finding=None, _constraint_updates=None, **record):
-        serialized = _clean_feedback({key: record.get(key) for key in _TURN_FIELDS})
+        fields = _TURN_FIELDS + (_NATIVE_FIELDS if record.get("qa_mode") == "llm_native" else ())
+        serialized = _clean_feedback({key: record.get(key) for key in fields})
         turn = {"turn_id": str(uuid4()), "created_at": self._now(), **serialized}
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -164,4 +166,5 @@ def persist_session_turn(store, session, rewrite, result, *, as_of_date, trace_p
                              kb_version_id=result.get("kb_version_id"), run_id=result["run_id"], status=result["status"],
                              answer=result["answer"], references=result["references"], trace_path=str(trace_path),
                              clarification=result.get("clarification"), follow_up=result.get("follow_up"),
+                             **{key: result[key] for key in _NATIVE_FIELDS if key in result},
                              **{key: result.get(key) for key in _ANSWER_FIELDS})

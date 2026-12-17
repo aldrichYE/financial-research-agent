@@ -20,6 +20,7 @@ const token = ref('')
 const notice = ref('')
 const composer = ref(null)
 const timeline = ref(null)
+const qaMode = ref('legacy')
 const home = computed(() => !chat.value.turns.length && !chat.value.loading)
 let requestNumber = 0
 const groups = computed(() => {
@@ -88,6 +89,7 @@ async function openSession(id) {
     current.loading = true
     try {
       current.turns = (await json('/sessions/' + id)).turns
+      if (chat.value === current) qaMode.value = current.turns.at(-1)?.qa_mode || 'legacy'
     } catch {
       if (chat.value === current) {
         notice.value = '无法打开该会话，请从历史列表重试。'
@@ -122,14 +124,20 @@ async function reconcile(current, turn, previousId) {
     scrollEnd()
   }
 }
-async function send(retry) {
+async function send(retry, selectionTurn, choice) {
   const current = chat.value
-  const question = retry?.original_query || current.draft.trim()
+  if (selectionTurn && current.turns.at(-1) !== selectionTurn) return
+  const question = choice || retry?.original_query || current.draft.trim()
+  const mode = selectionTurn ? 'llm_native' : retry?.qa_mode || qaMode.value
+  const pin = selectionTurn
+    ? { kb_version: selectionTurn.kb_version_id, as_of_date: selectionTurn.effective_as_of_date || selectionTurn.as_of_date }
+    : retry?.pin
+  if (selectionTurn) qaMode.value = mode
   if (!question || current.busy || current.loading) return
-  const turn = reactive({ original_query: question, status: 'running', preview: '', stage: '准备提问' })
+  const turn = reactive({ original_query: question, qa_mode: mode, pin, status: 'running', preview: '', stage: '准备提问' })
   const previousId = current.turns.findLast((entry) => entry.turn_id)?.turn_id ?? null
   if (retry?.status === 'interrupted') current.turns.splice(current.turns.indexOf(retry), 1)
-  if (!retry) current.draft = ''
+  if (!retry && !selectionTurn) current.draft = ''
   current.turns.push(turn)
   current.busy = true
   selection.value = null
@@ -143,7 +151,10 @@ async function send(retry) {
     } else pending.set(current.id, current)
     const response = await request('/qa/stream', {
       method: 'POST',
-      body: { session_id: current.id, question, context_mode: 'session_working', expected_latest_turn_id: previousId },
+      body: {
+        session_id: current.id, question, context_mode: 'session_working', expected_latest_turn_id: previousId,
+        ...(mode === 'llm_native' ? { qa_mode: mode, ...pin } : {}),
+      },
     })
     const final = await readAnswer(response.body, (event, data) => {
       if (event === 'delta') turn.preview += data.text
@@ -257,6 +268,10 @@ onUnmounted(() => {
           <PanelLeft />
         </button>
         财报问答
+        <select v-model="qaMode" class="qa-mode" aria-label="问答模式" :disabled="chat.busy || chat.loading">
+          <option value="legacy">标准问答</option>
+          <option value="llm_native">研究助手</option>
+        </select>
       </header>
       <div v-if="notice" class="notice fl" role="alert">
         {{ notice }}<button @click="connect">重新连接</button>
@@ -267,6 +282,8 @@ onUnmounted(() => {
           <div class="bubble">{{ turn.original_query }}</div>
           <Answer
             :turn="turn"
+            :inactive="i !== chat.turns.length - 1 || chat.busy"
+            @confirm="send(null, turn, $event)"
             :selected="selection?.turn === turn ? selection.id : null"
             @choose="(id, quote) => selectEvidence(turn, id, quote)"
             @fill="fill"
