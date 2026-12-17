@@ -215,7 +215,7 @@ class FinancialTools:
                     if chunk_id in self.seen_chunks or chunk_id in fresh:
                         skipped += 1
                         continue
-                    hits.append(excerpt(row.chunk))
+                    hits.append(dict(excerpt(row.chunk), source_report_year=self.report_years[row.chunk["doc_id"]]))
                     fresh.add(chunk_id)
         self.seen_chunks.update(fresh)
         return dict(company=company, allowed_doc_ids=sorted(ids), hits=hits, duplicates_skipped=skipped)
