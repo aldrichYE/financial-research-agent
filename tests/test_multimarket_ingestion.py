@@ -56,6 +56,23 @@ class MarketReports(unittest.TestCase):
                     pdf.new_page().insert_text((40, 80), page, fontname="china-s")
                 self.assertEqual(_identify_report(pdf)[0], "高山有限公司")
 
+    def test_profile_beyond_cover_needs_exact_issuer_and_unique_short_name(self):
+        with pymupdf.open() as pdf:
+            pdf.new_page().insert_text((40, 80), "星河动力股份有限公司2024年年度报告\n股票代码：001111",
+                                       fontname="china-s")
+            for _ in range(11):
+                pdf.new_page()
+            def profile(issuer, alias):
+                pdf.new_page().insert_text((40, 80), f"公司的中文名称：{issuer}\n公司的中文简称：{alias}",
+                                           fontname="china-s")
+            profile("星河动力子公司有限公司", "不相关")
+            self.assertEqual(_identify_report(pdf)[3], ["001111"])
+            profile("星河动力股份有限公司", "星河动力")
+            self.assertEqual(_identify_report(pdf)[3], ["001111", "星河动力"])
+            self.assertEqual(_identify_report(pdf, aliases_override=["显式"])[3], ["显式"])
+            profile("星河动力股份有限公司", "不同简称")
+            self.assertEqual(_identify_report(pdf)[3], ["001111"])
+
     def test_market_aliases_and_collision(self):
         paths = [
             report(self.root / "a.pdf", "星河股份有限公司\n2025年年度报告\n证券简称：星河汽车\n证券代码：600012"),

@@ -174,6 +174,109 @@ def _number(cell: str) -> Decimal | None:
         return None
 
 
+def _overlap(span, column):
+    """Fraction of the physical span inside a column, in PDF points."""
+    return max(0, min(span[2], column[2]) - max(span[0], column[0])) / max(.01, span[2] - span[0])
+
+
+def _project_amounts(row, cells, columns, words):
+    """Move complete printed amounts only. Fail the entire row on conflicting evidence."""
+    bounds = [c for c in cells if c]
+    if not bounds or any(c is None for c in columns.values()):
+        return None
+    left = min(c[0] for c in columns.values())
+    top, bottom = min(c[1] for c in bounds), max(c[3] for c in bounds)
+    right = max(c[2] for c in columns.values())
+    tokens = [w for w in words if top <= (w[1] + w[3]) / 2 < bottom
+              and left <= (w[0] + w[2]) / 2 <= right]
+    sources, targets = set(), {}
+    for i, (value, box) in enumerate(zip(row, cells, strict=True)):
+        if not value or not box or box[2] <= left:
+            continue
+        if _number(value) is None and _compact(value) not in _BLANK:
+            return None
+        owners = [k for k, col in columns.items() if _overlap(box, col) >= .80]
+        if len(owners) != 1 or owners[0] in targets:
+            return None
+        k = owners[0]
+        hits = [w for w in tokens if box[0] <= (w[0] + w[2]) / 2 < box[2]]
+        if (not hits or any(_overlap(w, columns[k]) < .9 for w in hits)
+                or _compact("".join(w[4] for w in sorted(hits, key=lambda w: w[0]))) != _compact(value)):
+            return None
+        sources.add(i)
+        targets[k] = value
+        tokens = [w for w in tokens if w not in hits]
+    if tokens or any(row[k] and k not in sources for k in targets):
+        return None
+    result = row.copy()
+    for i in sources:
+        result[i] = ""
+    for k, value in targets.items():
+        result[k] = value
+    return result
+
+
+def _statement_columns(table, period):
+    statement = _statement(table.context)
+    if not statement or not period or not table.rows:
+        return {}
+    first, last = date.fromisoformat(period["start"]), date.fromisoformat(period["end"])
+    return {i: table.cells[0][i] for i, text in enumerate(table.rows[0])
+            if _column_period(text, first, last, statement.family == "资产负债表")}
+
+
+def statement_continuation_cells(previous, table, period):
+    """Blank opening rows need a later pair of amounts under the same two periods."""
+    columns = list(_statement_columns(previous, period).values())
+    if len(columns) != 2 or not all(columns):
+        return None
+    for row, cells in zip(table.rows, table.cells, strict=True):
+        amounts = [box for v, box in zip(row, cells, strict=True) if box and _number(v) is not None]
+        if len(amounts) == 2 and all(min(_overlap(a, b), _overlap(b, a)) >= .8
+                                     for a, b in zip(amounts, columns, strict=True)):
+            return cells
+    return None
+
+
+def align_statement_rows(table, page, period):
+    """Use the original PDF rectangles before Markdown serialization loses them.
+
+    Return rejected row indices separately so uncertain evidence stays readable
+    but cannot become a verified or a blank observation.
+    """
+    columns = _statement_columns(table, period)
+    if not columns:
+        return table, []
+    header = table.rows[0]
+    # Empty grid slots may be gutters, including one immediately before a year.
+    # A printed notes column is never a candidate amount.
+    def displaced(row):
+        return any(not header[i] and _number(v) is not None for i, v in enumerate(row) if v)
+
+    indices = [i for i, row in enumerate(table.rows[1:], 1) if displaced(row)]
+    if not indices:
+        return table, []
+    boxes = list(columns.values())
+    simple = (len(boxes) == 2 and all(boxes) and boxes[0][2] <= boxes[1][0]
+              and len({_compact(header[k]) for k in columns}) == 2)
+    words = page.get_text("words")
+    if simple and table.number == table.header_page:
+        for k, box in columns.items():
+            printed = [w for w in words if box[0] <= (w[0] + w[2]) / 2 < box[2]
+                       and box[1] <= (w[1] + w[3]) / 2 < box[3]]
+            if _compact("".join(w[4] for w in sorted(printed, key=lambda w: w[0]))) != _compact(header[k]):
+                return table, indices
+    rows, rejected = table.rows.copy(), []
+    for i in indices:
+        row = rows[i]
+        projected = _project_amounts(row, table.cells[i], columns, words) if simple else None
+        if projected is None or displaced(projected):
+            rejected.append(i)
+        else:
+            rows[i] = projected
+    return replace(table, rows=rows), rejected
+
+
 def _aligned_markdown_cells(row, columns):
     """Handle an extra empty PDF grid cell only when no amount could be skipped."""
     cells = [row[col.index] if col.index < len(row) else "" for col in columns]
@@ -275,6 +378,9 @@ def _rows(chunk, document, page_cache, table, first, last, global_unit, header):
             previous = None
             continue
         row_found = True
+        if line in chunk.get("unverified_statement_rows", ()):
+            yield label, metric_label, line, header, [""] * len(header), None, None, pages[-1]
+            continue
         bound_columns, raw_cells = _aligned_markdown_cells(row, header)
         unit = _units(lines[:next((i for i, item in enumerate(lines) if item.startswith("|")), len(lines))], global_unit)
         page = _pdf_page(pages, document, page_cache, metric_label, raw_cells)
@@ -319,6 +425,7 @@ def extract_observations(*, kb_version_id, chunks, catalog, relocated_documents=
         last_table, last_page = None, None
         page_cache = {}
         with document_context as pdf:
+            observations = []
             balances = defaultdict(dict)
             seen = set()
             for chunk in items:
@@ -385,11 +492,30 @@ def extract_observations(*, kb_version_id, chunks, catalog, relocated_documents=
                             "raw_row_quote": quote,
                             "verification_status": status,
                         }
-                        yield observation
+                        observations.append(observation)
                         if table.family == "资产负债表":
                             balances[table.scope, column.end][observation["metric_code"]] = observation
-            for group in balances.values():
-                yield from _unlisted(group, pdf)
+            failed = {key for key, group in balances.items() if _balance_conflict(group)}
+            for obs in observations:
+                if ((obs["statement_scope"], date.fromisoformat(obs["period_end"])) in failed
+                        and obs["period_type"] == "point_in_time"):
+                    obs = {**obs, "verification_status": "rejected_ambiguous",
+                           "raw_value": None, "normalized_value_yuan": None}
+                yield obs
+            for key, group in balances.items():
+                if key not in failed:
+                    yield from _unlisted(group, pdf)
+
+
+def _balance_conflict(group):
+    """Fail closed on a proven contradiction. Never infer a missing operand."""
+    totals = [group.get(code) for code in ("total_assets", "total_liabilities", "total_equity")]
+    if not all(t and t["verification_status"] == "verified" for t in totals):
+        return False
+    with localcontext() as context:
+        context.prec = 50
+        assets, debt, equity = (Decimal(t["normalized_value_yuan"]) for t in totals)
+        return assets != debt + equity
 
 
 def _unlisted(group, pdf):

@@ -47,6 +47,7 @@ def amounts(company, year):
                   net_profit=(100, 96 if company == SAIC else 180, 200)[i],
                   net_profit_attributable=120, equity_attributable=(500, 700, 900)[i],
                   total_assets=(1000, 2000, 3000)[i], total_liabilities=(500, 900, 1200)[i],
+                  total_equity=(500, 1100, 1800)[i],
                   rd_expense=(50, {BYD: 96, SAIC: 120, CHANGAN: 60}[company], 90)[i],
                   selling_expense=(40, 60, 90)[i], admin_expense=36, finance_expense=-12,
                   operating_cash_flow=(80, 48, 240)[i], investing_cash_flow=0)
