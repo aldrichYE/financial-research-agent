@@ -5,6 +5,7 @@ import re
 from ..facts.derived_formulas import NAMES
 from ..facts.metric_registry import METRIC_LABELS, QUERY_METRIC_ALIASES
 from ..generation.calculator import parse_decimal
+from ..generation.fact_answer import ref_number
 
 _LABELS = {
     **METRIC_LABELS, **NAMES,
@@ -44,14 +45,51 @@ def _summary(rows):
     return [group[i] for i in range(12) for group in groups.values() if i < len(group)][:12]
 
 
-def verified_table(steps):
+def verified_table(steps, delivery=None):
     rows, refs = {}, {}
+    facts, calculations, analysis = [], [], []
+
+    def bind(source, company):
+        doc, chunk = source["doc_id"], source["chunk_id"]
+        pages = source.get("pages") or [source["physical_page"]]
+        quote = source.get("quote")
+        key = (doc, chunk, tuple(pages), quote)
+        if key not in refs:
+            ref = dict(ref_id=f"资料{len(refs)+1}", doc_id=doc, chunk_id=chunk,
+                       company=source.get("company", company), pages=pages)
+            if quote:
+                ref["quote"] = quote
+            refs[key] = ref
+        return refs[key]
+
+    def fact(raw):
+        refs_used = [bind(s, raw["company"]) for s in raw["sources"]]
+        data = dict(id=raw["id"], label=label_of(raw), company=raw["company"], scope=raw["scope"],
+                    period=f"{raw['data_year']}年", value=raw["value"], unit=raw["unit"],
+                    ref=ref_number(refs_used[0]["ref_id"]))
+        if raw.get("extracted"):
+            data["quote"] = refs_used[0]["quote"]
+        if len(refs_used) > 1:
+            data["refs"] = [ref_number(r["ref_id"]) for r in refs_used]
+        return data
+
+    def label_of(raw):
+        if raw.get("extracted") or raw.get("calculation"):
+            return raw["metric"]
+        return metric_label(raw["metric"]) + _OPS.get(raw.get("operation"), "")
+
     for step in steps:
         for item in step.get("results", []):
             result = item["result"]
             for raw in item.get("verified_rows", []):
                 company = raw.get("company") or result["company"]
-                label = metric_label(raw["metric"]) + _OPS.get(raw.get("operation"), "")
+                scope = raw.get("scope") or result["scope"]
+                label = label_of(raw)
+                if raw.get("extracted"):
+                    facts.append(fact(raw))
+                if raw.get("calculation"):
+                    calculations.append(dict(raw["calculation"], label=label,
+                                             operands=[fact(r) for r in raw["operands"]]))
                 value, unit = raw["value"], raw["unit"]
                 amount = None
                 if unit in ("元", "人民币元"):
@@ -62,18 +100,26 @@ def verified_table(steps):
                 period = f"{raw['from_year']}→{year}" if "from_year" in raw else str(year)
                 sources = []
                 for source in raw["sources"]:
-                    doc, chunk, page = source["doc_id"], source["chunk_id"], source["physical_page"]
-                    ref = refs.setdefault((doc, chunk, page), dict(ref_id=f"资料{len(refs)+1}", doc_id=doc,
-                                                                   company=company, chunk_id=chunk, pages=[page]))
-                    sources.append(dict(data_year=source["data_year"], source_report_year=source["source_report_year"],
-                                        physical_page=page, ref_id=ref["ref_id"]))
-                key = (company, result["scope"], period, label, value, unit,
+                    ref = bind(source, company)
+                    pages = ref["pages"]
+                    entry = dict(data_year=source["data_year"], source_report_year=source["source_report_year"],
+                                 physical_page=pages[0] if len(pages) == 1 else None, ref_id=ref["ref_id"])
+                    if len(pages) > 1:
+                        entry["pages"] = pages
+                    sources.append(entry)
+                key = (company, scope, period, label, value, unit,
                        tuple((s["data_year"], s["ref_id"]) for s in sources))
-                row = rows.setdefault(key, dict(company=company, scope=result["scope"], label=label,
+                row = rows.setdefault(key, dict(company=company, scope=scope, label=label,
                                                 period=period, data_year=year, value=value, unit=unit,
                                                 amount_yi=amount, sources=sources, requested=False))
-                if item["name"] == "compute_financial_metrics":
+                if item["name"] != "run_analysis_template":
                     row["requested"] = True
+            for point in item.get("verified_points", []):
+                cited = [bind(s, s["company"]) for s in point["sources"]]
+                analysis.append(dict(kind=point["kind"], point=point["point"],
+                                     refs=[ref_number(r["ref_id"]) for r in cited], quotes=[r["quote"] for r in cited]))
+    if delivery is not None:
+        delivery.update(facts=facts, calculations=calculations, analysis=analysis)
     full = list(rows.values())
     return {"summary": _summary(full), "rows": full}, list(refs.values())
 
@@ -84,8 +130,9 @@ def render_summary(table):
     lines = ["### 已核验数据", "", "| 公司与口径 | 年度 | 指标 | 原值 | 约合亿元 | 来源 |",
              "|---|---|---|---:|---:|---|"]
     for row in table["summary"]:
-        pages = dict.fromkeys(f"{s['source_report_year']}年报第{s['physical_page']}页" for s in row["sources"])
-        scope = "合并" if row["scope"] == "consolidated" else "母公司"
+        pages = dict.fromkeys(f"{s['source_report_year']}年报第{page}页" for s in row["sources"]
+                              for page in s.get("pages", [s["physical_page"]]))
+        scope = {"consolidated": "合并", "parent": "母公司"}.get(row["scope"], "口径未注明")
         cells = (f"{row['company']}（{scope}）", row["period"], row["label"], row["value"] + row["unit"],
                  row["amount_yi"] or "—", "；".join(pages))
         lines.append("| " + " | ".join(c.replace("|", "&#124;").replace("\n", " ") for c in cells) + " |")

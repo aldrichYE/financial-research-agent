@@ -199,6 +199,26 @@ describe('native research answers', () => {
       .toEqual(['成长', '收益', '现金流', '2025年风险', '1.5倍杠杆', '偿债'])
   })
 
+  it('shows signed rows once and keeps quote buttons for standalone analysis', () => {
+    const choose = vi.fn()
+    const row = { ...fact, scope: 'unspecified', sources: [{ ref_id: reference.ref_id,
+      source_report_year: 2025, pages: [40, 41] }] }
+    const view = mount(Answer, { turn: { ...turn, qa_mode: 'llm_native', narrative: '',
+      calculations: [{ label: '差额', formula: '5 − 2 = 3' }], verified_table: { summary: [row], rows: [row] } } })
+    expect(view.querySelectorAll('tbody tr')).toHaveLength(1)
+    expect(view.textContent).toContain('口径未注明')
+    expect(view.textContent).toContain('40、41 页')
+    expect(view.textContent).toContain('5 − 2 = 3')
+    app.unmount()
+    const analysis = [{ kind: 'inference', point: '不能外推。', refs: [8], quotes: ['提前支付'] }]
+    const panel = mount(Answer, { turn: { ...turn, facts: [], qa_mode: 'llm_native', narrative: '',
+      verified_table: { summary: [], rows: [] }, answer: '不能外推。', analysis }, onChoose: choose })
+    expect(panel.querySelector('.verified')).toBeNull()
+    expect(panel.textContent.match(/不能外推/g)).toHaveLength(1)
+    panel.querySelector('.point button').click()
+    expect(choose).toHaveBeenCalledWith('资料8', '提前支付')
+  })
+
   it('renders the summary once, expands detail rows and opens their exact sources', async () => {
     const choose = vi.fn()
     const row = { company: '甲', scope: 'consolidated', label: '营业收入', period: '2023',

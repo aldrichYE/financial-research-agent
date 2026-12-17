@@ -9,6 +9,7 @@ from unittest.mock import Mock
 from fastapi.testclient import TestClient
 
 from financial_report_rag.agent.native_loop import ASK, LIMIT, conversation, dispatch
+from financial_report_rag.agent.native_grounding import EvidenceLedger
 from financial_report_rag.agent.native_qa import _compose, turn_context
 from financial_report_rag.agent.native_render import check_narrative, metric_label, verified_table
 from financial_report_rag.agent.native_tools import FORMULAS, FinancialTools, Search
@@ -190,6 +191,7 @@ class NativeQA(TestCase):
         t = FinancialTools.__new__(FinancialTools)
         t.seen_chunks, t.allowed, t.by_company = set(), {"d"}, {"甲": {2020: "d"}}
         t.report_years = {"d": 2020}
+        t.catalog, t.ledger = {"d": {"source": "file.pdf"}}, EvidenceLedger()
         t.store = Mock()
         hit = Mock(chunk=dict(chunk_id="x", company="甲", doc_id="d", pages=[3], text="资料"))
         t.store.search_tables.return_value = t.store.search_prose.return_value = [hit]
@@ -251,3 +253,114 @@ class NativeQA(TestCase):
                 self.assertEqual(saved[0]["clarification"], card["clarification"])
                 self.assertEqual(saved[1]["verified_table"], final["verified_table"])
                 self.assertEqual(client.post("/v1/qa", json=payload).status_code, 409)
+
+
+class NativeGrounding(TestCase):
+    def setUp(self):
+        t = self.tools = FinancialTools.__new__(FinancialTools)
+        t.ledger = EvidenceLedger()
+        self.line = "| 交付量（台） | 1,250 | 1,000 | 25% |"
+        self.text = ("| 项目 | 2024年 | 2023年 | 增减 |\n| --- | --- | --- | --- |\n" + self.line +
+                     "\n| 合格率 | 90.35% | 88.10% | 2.25% |\n| 其他 | 72 | 20 | 260% |\n"
+                     "2024年维护费用为12.34万元。")
+        hit = dict(chunk_id="c", doc_id="d", pages=[19], company="甲", scope="unspecified",
+                   source="a.pdf", source_report_year=2024, text=self.text)
+        t.ledger.hits.update(c=hit, other=dict(hit, chunk_id="other", pages=[20], text="因客户提前付款而增加。"))
+        self.fact = dict(id="now", label="交付量", year=2024, value="1250", unit="台", quote=self.line, chunk_id="c")
+        self.prior = dict(self.fact, id="prior", year=2023, value="1000")
+        self.point = dict(kind="source_fact", point="客户提前付款。", refs=["other"], quotes=["因客户提前付款而增加"])
+
+    def submit(self, **args):
+        return self.tools.call("ground_evidence_and_calculate", json.dumps(args))
+
+    def test_binds_exact_source_value_unit_and_period_atomically(self):
+        for patch in (dict(chunk_id="old"), dict(year=2023), dict(value="25"), dict(unit="件"),
+                      dict(label="其他"), dict(quote="交付量为1250台"), dict(quote="1,250"), dict(id="m1"),
+                      dict(quote="| 其他 | 72 | 20 | 260% |", label="其他", value="72", unit="元")):
+            with self.subTest(patch=patch):
+                response = self.submit(facts=[self.prior, dict(self.fact, **patch)])
+                self.assertEqual(response["error"], "grounding_rejected")
+                self.assertFalse(self.tools.ledger.operands)
+        item = dispatch([call("ground_evidence_and_calculate", facts=[self.prior])], self.tools)
+        result = dict(missing=[])
+        _compose(result, dict(steps=[item], outcome="answer", text=""))
+        self.assertEqual(result["facts"][0]["quote"], self.line)
+        self.assertEqual(result["references"][0]["pages"], [19])
+        self.assertEqual(result["facts"][0]["ref"], 1)
+        self.assertIn("2024年报第19页", result["answer"])
+        self.assertEqual(result["verified_table"]["rows"][0]["data_year"], 2023)
+
+    def test_label_comes_from_row_and_year_must_agree(self):
+        self.assertIn("error", self.submit(facts=[dict(self.fact, label="交付量（2023年）")]))
+        receipt = self.submit(facts=[dict(self.fact, label="交付量（2024年）")])
+        self.assertEqual(receipt["outputs"][0]["metric"], "交付量（台）")
+
+    def test_decimal_calculations_bind_only_receipt_ids(self):
+        ops = [dict(op=op, left="now", right="prior") for op in ("subtract", "divide", "ratio_percent", "yoy_growth")]
+        data = self.submit(facts=[self.fact, self.prior], calculations=ops)
+        self.assertEqual([r["value"] for r in data["outputs"][2:]], ["250", "1.25", "125.00", "25.00"])
+        line = "| 合格率 | 90.35% | 88.10% | 2.25% |"
+        a = dict(self.fact, id="a", quote=line, label="合格率", value="90.35", unit="%")
+        b = dict(a, id="b", year=2023, value="88.10")
+        data = self.submit(facts=[a, b], calculations=[dict(op="pp_diff", left="a", right="b")])
+        self.assertEqual(data["outputs"][-1]["value"], "2.25")
+        for bad in (dict(ops[0], left="other"), dict(ops[0], right="a"), dict(ops[1], value="10"),
+                    dict(ops[-1], left="prior", right="now")):
+            self.assertIn("error", self.submit(calculations=[bad]))
+
+    def test_decimal_between_dag_and_prose_with_unit_conversion(self):
+        ref = dict(doc_id="b", chunk_id="m", data_year=2024, source_report_year=2024, physical_page=6)
+        row = dict(metric="revenue", data_year=2024, value="246800", unit="元", sources=[ref])
+        self.tools.ledger.register([row], "consolidated", "乙")
+        fact = dict(self.fact, quote="2024年维护费用为12.34万元", label="维护费用", value="12.34", unit="万元")
+        op = dict(op="divide", left="m1", right="now")
+        item = dispatch([call("ground_evidence_and_calculate", facts=[fact], calculations=[op])], self.tools)
+        result = dict(missing=[])
+        _compose(result, dict(steps=[item], outcome="answer", text=""))
+        calc = result["calculations"][0]
+        self.assertEqual(calc["computed_value"], "2")
+        self.assertEqual([result["references"][x["ref"]-1]["company"] for x in calc["operands"]], ["乙", "甲"])
+        self.assertIn("2倍", result["answer"])
+        self.assertIn("error", self.submit(facts=[dict(fact, id="bad", unit="元")]))
+
+    def test_analysis_only_with_ordered_anchors(self):
+        for patch in (dict(refs=["c"]), dict(quotes=[]), dict(quotes=["客户延迟付款"]),
+                      dict(refs=["other", "c"]), dict(point="增加，999万元")):
+            self.assertIn("error", self.submit(analysis=[dict(self.point, **patch)]))
+        inference = dict(kind="inference", point="不宜外推为持续改善。",
+                         evidence=[dict(chunk_id="c", quote=self.line),
+                                   dict(chunk_id="other", quote=self.point["quotes"][0])])
+        item = dispatch([call("ground_evidence_and_calculate", analysis=[self.point, inference])], self.tools)
+        result = dict(missing=[])
+        _compose(result, dict(steps=[item], outcome="answer", text=""))
+        self.assertEqual(result["status"], "answered")
+        self.assertEqual(result["analysis"][1]["refs"], [2, 1])
+        self.assertEqual(result["analysis"][1]["quotes"], [self.line, self.point["quotes"][0]])
+        self.assertEqual([r["pages"] for r in result["references"]], [[20], [19]])
+        self.assertIn("分析推断", result["answer"])
+
+    def test_folds_old_search_only_and_signs_using_original_text(self):
+        t = self.tools
+        t.ledger = EvidenceLedger()
+        t.coverage, t.seen_chunks, t.allowed, t.by_company = {}, set(), {"d"}, {"甲": {2024: "d"}}
+        t.report_years, t.catalog = {"d": 2024}, {"d": {"source": "a.pdf"}}
+        t.directory, t.store = Mock(), Mock()
+        t.directory.resolve.return_value = SimpleNamespace(status="unique", companies=["甲"])
+        text = "背景" * 100 + "\n" + self.text
+        t.store.search_tables.return_value = [Mock(chunk=dict(chunk_id="c", doc_id="d", pages=[19], company="甲",
+                                                              has_table=True, text=text))]
+        client = Mock()
+        client.generate_response.side_effect = [
+            reply(call("search_filings", company="甲", years=[2024], query="交付", channel="tables")),
+            reply(call("get_kb_coverage")), reply(call("get_kb_coverage")),
+            reply(call("ground_evidence_and_calculate", facts=[self.fact], complete=True))]
+        record = conversation("交付量", [], t, client)
+        self.assertEqual(record["outcome"], "answer")
+        self.assertEqual(record["steps"][0]["results"][0]["result"]["hits"][0]["text"], text)
+        self.assertEqual(record["steps"][-1]["results"][0]["verified_rows"][0]["value"], "1250")
+        def sent(i):
+            messages = client.generate_response.call_args_list[i].args[0]
+            return json.loads(next(m["content"] for m in messages if m["role"] == "tool"))["hits"][0]
+        self.assertEqual(sent(2)["text"], text)
+        self.assertEqual(set(sent(3)), {"chunk_id", "doc_id", "pages", "summary"})
+        self.assertNotIn(self.line, sent(3)["summary"])

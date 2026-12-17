@@ -9,16 +9,17 @@ const opened = ref(false)
 const expanded = ref(false)
 const card = computed(() => props.turn.clarification?.clarification_type && props.turn.clarification)
 const valid = computed(() => ['answered', 'partial'].includes(props.turn.status))
-const verified = computed(() => valid.value && props.turn.verified_table)
+const verified = computed(() => valid.value && props.turn.verified_table?.rows?.length ? props.turn.verified_table : null)
 const rows = computed(() => expanded.value ? verified.value.rows : verified.value.summary)
 const refs = computed(() => uniqueRefs(props.turn))
 const cited = (id) => refs.value.some((r) => r.ref_id === refId(id))
-const facts = computed(() => (valid.value ? props.turn.facts || [] : []))
+const facts = computed(() => (valid.value && !verified.value ? props.turn.facts || [] : []))
 const numbers = computed(() => facts.value.filter((f) => /^[+-]?[\d,.]+%?$/.test(String(f.value))))
 const table = computed(() => pivot(numbers.value))
 const analysis = computed(() => (valid.value ? props.turn.analysis || [] : []))
+const structured = computed(() => verified.value || (props.turn.qa_mode === 'llm_native' && analysis.value.length))
 const prose = computed(() =>
-  renderAnswer(verified.value ? { ...props.turn, answer: props.turn.narrative } : props.turn,
+  renderAnswer(structured.value ? { ...props.turn, answer: props.turn.narrative } : props.turn,
     props.selected, facts.value.length, analysis.value.length),
 )
 const trace = computed(() => Object.entries(props.turn.pipeline_trace_summary?.stages || {}))
@@ -167,19 +168,20 @@ function choose(id, quote) {
           <thead><tr><th>公司与指标</th><th>年度</th><th>原值</th><th>约合亿元</th><th>来源 · 物理页</th></tr></thead>
           <tbody>
             <tr v-for="(row, index) in rows" :key="index">
-              <th><span class="mut">{{ shortName(row.company) }} · {{ row.scope === 'parent' ? '母公司' : '合并' }}</span>
+              <th><span class="mut">{{ shortName(row.company) }} · {{ row.scope === 'parent' ? '母公司' : row.scope === 'consolidated' ? '合并' : '口径未注明' }}</span>
                 <br />{{ row.label }}</th>
               <td>{{ row.period }}</td>
               <td>{{ formatted(row.value) }}{{ row.unit }}</td>
               <td>{{ row.amount_yi == null ? '—' : formatted(row.amount_yi) }}</td>
               <td><button v-for="src in rowSources(row)" :key="src.ref_id" class="ref" :disabled="!cited(src.ref_id)"
                 :aria-pressed="selected === src.ref_id" @click="choose(src.ref_id)">
-                {{ src.source_report_year }} 年报 · {{ src.physical_page }} 页
+                {{ src.source_report_year }} 年报 · {{ src.pages?.join('、') || src.physical_page }} 页
               </button></td>
             </tr>
           </tbody>
         </table>
       </div>
+      <p v-for="(calc, i) in turn.calculations" :key="i" class="mut">{{ calc.label }}计算式：{{ calc.formula }}</p>
     </section>
     <div v-for="gap in turn.missing" :key="gap" class="gap">{{ gap }}</div>
     <div v-if="refs.length && !verified" class="sources fl">
