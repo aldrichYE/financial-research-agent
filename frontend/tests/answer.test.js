@@ -191,6 +191,14 @@ describe('native research answers', () => {
     expect(confirm).toHaveBeenCalledTimes(1)
   })
 
+  it('lets the ordered list number the outline without changing years or decimals', () => {
+    const plan_preview = ['一、成长', '2. 收益', '（三）现金流', '2025年风险', '1.5倍杠杆', '模块六 偿债']
+    const clarification = { clarification_type: 'approach_choice', options: [], plan_preview }
+    const view = mount(Answer, { turn: { status: 'not_found', clarification } })
+    expect(Array.from(view.querySelectorAll('.confirmation ol li'), li => li.textContent))
+      .toEqual(['成长', '收益', '现金流', '2025年风险', '1.5倍杠杆', '偿债'])
+  })
+
   it('renders the summary once, expands detail rows and opens their exact sources', async () => {
     const choose = vi.fn()
     const row = { company: '甲', scope: 'consolidated', label: '营业收入', period: '2023',

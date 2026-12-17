@@ -45,7 +45,7 @@ def _compose(result, record):
         return 0
     table, references = verified_table(record["steps"])
     signed = render_summary(table)
-    text, removed = check_narrative(record["text"], table["rows"])
+    text, removed = check_narrative(record["text"], table["rows"], steps=record["steps"], references=references)
     items = [i for step in record["steps"] for i in step.get("results", [])]
     if record["outcome"] == "dry_run":
         result.update(status="dry_run", answer="未调用模型。")
@@ -61,7 +61,7 @@ def _compose(result, record):
     else:
         gaps = result["missing"]
         if removed:
-            gaps.append("正文中未匹配本轮回执的数字已标记，金额和来源请以核验表为准。")
+            gaps.append("正文中未匹配本轮回执或原文的数字已标记，金额和来源请以核验表为准。")
         if record["outcome"] != "answer":
             gaps.append("模型解读未完成，仅展示已核验的数据。")
         if any(i["result"].get("status") in ("partial", "not_found", "refused", "error")

@@ -32,6 +32,11 @@ const badge = computed(
       answered: props.turn.pipeline_trace_summary?.stages?.judge === 'executed' ? '已核验' : '无核验记录',
     })[props.turn.status] || '未核验',
 )
+// The ordered list supplies the number. Keep periods in years and decimals.
+function moduleTitle(title) {
+  const ordinal = /^(?:模块[一二三四五六七八九十\d]{1,3}(?:\s+|[：:、])|[（(][一二三四五六七八九十\d]{1,3}[）)]|[一二三四五六七八九十\d]{1,3}(?:[、）)]|[.．](?!\d)))\s*/
+  return title.trim().replace(ordinal, '') || title
+}
 function rowSources(row) {
   return [...new Map(row.sources.map((src) => [src.ref_id, src])).values()]
 }
@@ -143,7 +148,7 @@ function choose(id, quote) {
     <section v-if="card" class="confirmation">
       <strong>{{ card.prompt || card.question }}</strong>
       <ol v-if="card.plan_preview?.length">
-        <li v-for="module in card.plan_preview" :key="module">{{ module }}</li>
+        <li v-for="(module, i) in card.plan_preview" :key="i">{{ moduleTitle(module) }}</li>
       </ol>
       <button v-for="option in card.options" :key="option" :disabled="inactive"
               @click="emit('confirm', option)">{{ option }}</button>

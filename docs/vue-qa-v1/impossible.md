@@ -37,3 +37,7 @@ PYTHONPATH=src:scripts/evaluation:work/vue-v1-check/tables ../../.venv/bin/pytho
 
 - Q05 纠正了追问前提，Q18 点击方案后正常续跑。两者仍有部分取数缺口，正文中未匹配回执的数字会被标记。复跑时用同一受管快照核对标记、缺口和表格，禁止把标记项当作核验通过。原问、前置轮和浏览器命令见[集成记录](../experiments/generation/llm_native_qa_integration.md)。
 - 冻结留出集 H01“长安汽车2023年赚了多少营收？报年报里营业收入的原值，单位元。”的目标证据为 changan_2023_annual_1219647347.pdf 物理页 6。原 develop 和候选均未命中，复跑集成记录中的 offline 命令，核对 holdout 的 Top5 与最终上下文。未改默认检索。
+
+## 正文数值与确认卡复测（2026-12-17）
+
+原 Q05 的 19 处、Q18 续答的 29 处标记未保留原始数字。使用新一批真实输出作同文对照，分别由 12 降至 6、24 降至 7。两题仍有工具缺口。待复核跨单位现金流表述、归母权益乘数简称、无回执的比较阈值，继续拒绝单位不明表格中的裸数。按[集成记录](../experiments/generation/llm_native_qa_integration.md)中的 paired_check.py 复跑，不以清空标记为目标。大纲双重编号已修复，原有 12 行核心摘要顺序经真实浏览器复验。

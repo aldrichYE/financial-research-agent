@@ -9,7 +9,7 @@ from unittest.mock import Mock
 from fastapi.testclient import TestClient
 
 from financial_report_rag.agent.native_loop import ASK, LIMIT, conversation, dispatch
-from financial_report_rag.agent.native_qa import turn_context
+from financial_report_rag.agent.native_qa import _compose, turn_context
 from financial_report_rag.agent.native_render import check_narrative, metric_label, verified_table
 from financial_report_rag.agent.native_tools import FORMULAS, FinancialTools, Search
 from financial_report_rag.generation.answer_service import answer_question
@@ -56,6 +56,95 @@ class NativeQA(TestCase):
         self.assertEqual(check_narrative("本期1.23亿元，另有999亿元。", rows),
                          ("本期1.23亿元，另有〔数值未核实〕。", 1))
 
+    def test_receipts_and_structural_numbers_do_not_authorize_new_amounts(self):
+        rows = table_fixture()[0]["rows"]
+        rows.append(dict(rows[0], unit="个百分点", value="-0.25", amount_yi=None))
+        good = "1. 2023 年至 2024 年，营业收入1.23亿元。\n（2）变化-0.25pp。\n3、2023～2024年变化-0.25个百分点。"
+        self.assertEqual(check_narrative(good, rows), (good, 0))
+        for bad in ("1.23%", "0.25pp", "-0.25%", "1.23亿美元", "1.23万股", "2023至2024亿元",
+                    "2023年至2026年", "第8页", "1. 现金流999元"):
+            with self.subTest(bad=bad):
+                self.assertGreater(check_narrative(bad, rows)[1], 0)
+
+    def test_only_returned_filing_claims_with_bound_source_pass(self):
+        rows = table_fixture()[0]["rows"]
+        quote = "2023年销售费用同比变动-12.38%，研发投入为98万元。"
+        hit = dict(doc_id="d", chunk_id="x", pages=[11], channel="prose", text=quote,
+                   source_report_year=2023)
+        item = dict(name="search_filings", result=dict(company="甲", allowed_doc_ids=["d"], hits=[hit]))
+        refs = []
+
+        def verify(text):
+            return check_narrative(text, rows, steps=[dict(results=[item])], references=refs)
+        text, n = verify("1. 销售费用同比-12.38%，研发投入98万元。")
+        self.assertEqual((n, text.count("[资料1]")), (0, 2))
+        self.assertEqual(refs, [dict(ref_id="资料1", company="甲", doc_id="d", chunk_id="x",
+                                     pages=[11], quote=quote)])
+        for bad in ("销售费用12.38%", "销售费用-12.38pp", "2024年销售费用-12.38%",
+                    "管理费用-12.38%", "销售费用率-12.38%", "研发投入98元", "研发投入99万元", "研发投入98",
+                    "研发投入98万元/股", "2024年，研发投入98万元"):
+            with self.subTest(bad=bad):
+                self.assertEqual(verify(bad)[1], 1)
+        self.assertEqual(check_narrative("研发投入98万元", rows)[1], 1)
+        item["result"]["allowed_doc_ids"] = ["other"]
+        self.assertEqual(verify("研发投入98万元")[1], 1)
+        self.assertEqual(len(refs), 1)
+
+    def test_table_needs_a_local_unit_and_unambiguous_column(self):
+        rows = table_fixture()[0]["rows"]
+        table = "| 项目 | 2023年 | 2024年 | 同比 |\n| --- | --- | --- | --- |\n| 研发投入 | 40 | 42 | 5% |"
+        hit = dict(doc_id="d", chunk_id="x", pages=[9], channel="table", text=table, unit_context_missing=True)
+        item = dict(name="search_filings", result=dict(company="甲", allowed_doc_ids=["d"], hits=[hit]))
+        refs = []
+
+        def verify(text):
+            return check_narrative(text, rows, steps=[dict(results=[item])], references=refs)
+        self.assertEqual(verify("研发投入42元")[1], 1)
+        self.assertEqual(verify("研发投入同比5%")[1], 0)
+        hit.update(text="单位：万元\n" + table, unit_context_missing=False)
+        self.assertEqual(verify("2024年研发投入42万元")[1], 0)
+        self.assertEqual(verify("2023年研发投入42万元")[1], 1)
+        self.assertEqual(verify("2024年研发投入42元")[1], 1)
+        hit.update(text="单位：万元\n其他段落\n" + table)
+        self.assertEqual(verify("研发投入42万元")[1], 1)
+
+    def test_rendering_equivalences_require_exact_metric_year_sign_and_scale(self):
+        rows = table_fixture()[0]["rows"]
+        rows.extend([dict(rows[0], label="营业收入变动额", amount_yi="-0.37", value="-37000000"),
+                     dict(rows[0], label="净现比", amount_yi=None, unit="", value="2.345"),
+                     dict(rows[0], label="应收账款周转天数", amount_yi=None, unit="天", value="32.05")])
+        good = "2023年营业收入1亿元，营业收入减少0.37亿元。净现比2.35倍。DSO 32.05→32.05天。"
+        text, n = check_narrative(good, rows)
+        self.assertEqual(n, 0)
+        self.assertIn("1.23亿元", text)
+        self.assertIn("32.05天→32.05天", text)
+        for bad in ("2024年营业收入1亿元", "2023年营业收入2亿元", "2023年营业收入率1亿元",
+                    "营业收入增加0.37亿元", "营业收入减少+0.37亿元", "营业收入减少0.38亿元",
+                    "净现比2.35%", "净现比2.34倍", "净现比- 2.35倍", "2.35倍", "DSO 32.05→32.05元"):
+            with self.subTest(bad=bad):
+                self.assertGreater(check_narrative(bad, rows)[1], 0)
+
+    def test_cited_filing_can_resolve_numeric_gap_but_not_other_gaps(self):
+        src = dict(doc_id="d", chunk_id="c", physical_page=1, data_year=2024, source_report_year=2024)
+        value = dict(metric="revenue", data_year=2024, unit="元", value="480", sources=[src])
+        receipt = dict(name="compute_financial_metrics", verified_rows=[value],
+                       result=dict(company="甲", scope="consolidated", status="answered"))
+        hit = dict(doc_id="d", chunk_id="x", pages=[6], text="研发开支为15万元。", source_report_year=2024)
+        search = dict(name="search_filings", result=dict(company="甲", allowed_doc_ids=["d"], hits=[hit]))
+        record = dict(outcome="answer", text="研发开支15万元。", steps=[dict(results=[receipt, search])])
+        result = dict(missing=[])
+        self.assertEqual(_compose(result, record), 0)
+        self.assertEqual((result["status"], result["narrative"]), ("answered", "研发开支15万元[资料2]。"))
+        self.assertEqual(result["references"][-1]["chunk_id"], "x")
+        receipt["result"]["status"] = "partial"
+        self.assertEqual(_compose(result, record), 0)
+        self.assertEqual(result["status"], "partial")
+        receipt["result"]["status"] = "answered"
+        record["text"] = "研发开支16万元。"
+        result = dict(missing=[])
+        self.assertEqual(_compose(result, record), 1)
+        self.assertEqual((result["status"], len(result["references"])), ("partial", 1))
+
     def test_signed_rows_and_sources(self):
         table, refs = table_fixture()
         self.assertEqual(table["summary"], table["rows"])
@@ -100,6 +189,7 @@ class NativeQA(TestCase):
     def test_chunks_are_local_to_one_conversation(self):
         t = FinancialTools.__new__(FinancialTools)
         t.seen_chunks, t.allowed, t.by_company = set(), {"d"}, {"甲": {2020: "d"}}
+        t.report_years = {"d": 2020}
         t.store = Mock()
         hit = Mock(chunk=dict(chunk_id="x", company="甲", doc_id="d", pages=[3], text="资料"))
         t.store.search_tables.return_value = t.store.search_prose.return_value = [hit]
