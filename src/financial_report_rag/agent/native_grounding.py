@@ -176,6 +176,110 @@ def _calculation(spec, operands):
     return row
 
 
+_TOTAL = re.compile(r"合计|总额|整体|总体|总计")
+_PART = re.compile(r"其中|分项|子项|小计|明细项")
+_RESERVATION = re.compile(r"不能|不可|不宜|未必|不代表|并非|不等于|不意味着|无法|没有|不足以|尚未|未能|是否|可能|假设|若|并未|并不")
+_MOVEMENT = re.compile(r"(增加|上升|增长|提高|下降|减少|下滑|降低)(?!幅度|率|速度)")
+_MODIFIERS = re.compile(r"(?:同比|环比|较上年同期|较上年|较上期|大幅|明显|有所|显著|小幅|持续|亦|也|均|为)+$")
+
+
+def _movements(text):
+    for match in _MOVEMENT.finditer(text):
+        prefix = text[:match.start()]
+        if _RESERVATION.search(prefix) or prefix.endswith(("未", "不", "无")):
+            continue
+        subject = _MODIFIERS.sub("", prefix)
+        subject = re.sub(r"^(?:年报显示|报告显示|公司|本期|本年|报告期内|其中:?|[|:])+", "", subject)
+        if len(subject) >= 2:
+            yield subject, match[1] in ("增加", "上升", "增长", "提高")
+
+
+def _total_pair(line, body):
+    """Only compare an intact total row under an unambiguous two-period header."""
+    if body.count(line) != 1 or line not in body.splitlines():
+        return None
+    cells = compact(line).strip("|").split("|")
+    if len(cells) != 3 or not _TOTAL.search(cells[0]):
+        return None
+    try:
+        amounts = [parse_decimal(v) for v in cells[1:]]
+    except ValueError:
+        return None
+    for previous in reversed(body[:body.index(line)].strip().splitlines()):
+        if "|" not in previous:
+            break
+        header = compact(previous).strip("|").split("|")
+        if len(header) != 3:
+            continue
+        periods = [re.fullmatch(r"(本期|上期|本年|上年|期末|期初|年末|年初)(?:金额|发生额|余额)?", s)
+                   for s in header[1:]]
+        if all(periods):
+            labels = [p[1] for p in periods]
+            for current, prior in (("本期", "上期"), ("本年", "上年"), ("期末", "期初"), ("年末", "年初")):
+                if set(labels) == {current, prior}:
+                    return amounts[labels.index(current)], amounts[labels.index(prior)]
+    return None
+
+
+def _check_total(claim, total, sources, hits):
+    pairs = {_total_pair(line, hits[s["chunk_id"]]["text"])
+             for s in sources for line in s["quote"].splitlines()
+             if "|" in line and _TOTAL.search(line) and compact(line).strip("|").split("|")[0] in claim}
+    if len(pairs) != 1 or None in pairs:
+        return
+    current, prior = pairs.pop()
+    predicate = claim[total.end():]
+    if re.search(r"未|不曾|并非", predicate):
+        return
+    if ((re.search(r"由负转正|扭亏为盈|由亏转盈", predicate) and not prior < 0 < current)
+            or (re.search(r"由正转负|由盈转亏", predicate) and not prior > 0 > current)):
+        raise ValueError("合计行两期数值不支持所述正负变化")
+    for subject, up in _movements(claim):
+        if _TOTAL.search(subject) and subject.endswith(("合计", "总额", "总计", "整体", "总体", "余额")) and (
+                current == prior or up != (current > prior)):
+            raise ValueError("合计行两期数值与论点增减方向冲突")
+
+
+def _check_claim(point, sources, hits):
+    """Reject explicit contradictions after anchoring. Silence is not proof of entailment."""
+    lines, clauses = [], []
+    for source in sources:
+        quote = source["quote"]
+        lines.extend(line for line in quote.splitlines() if line.strip())
+        # Preserve a scope marker immediately before a cropped quote, never adjacent amounts.
+        body = hits[source["chunk_id"]]["text"]
+        if body.count(quote) == 1 and re.search(r"(?:其中|分项|子项)[:|,]*$", compact(body[:body.index(quote)])):
+            quote = "其中:" + quote
+        clauses.extend(compact(part) for part in re.split(r"[。;,、\n]", normalized_numeric_text(quote)) if part)
+    totals = [c for c in clauses if _TOTAL.search(c) and not _PART.search(c) and not _RESERVATION.search(c)]
+    for claim in re.split(r"[。;,、]", compact(point)):
+        if not claim or _RESERVATION.search(claim):
+            continue
+        if re.search(r"(?:栏|列|项)(?:均|全|全部)?(?:为空|空白|留空)", claim):
+            if all(re.match(r"^\|+[+\-(−]?\d", compact(line)) for line in lines):
+                raise ValueError("无行名的数值行不能证明整栏为空，请补充项目名及对应范围")
+        total = _TOTAL.search(claim)
+        evidence = clauses
+        if total and not _PART.search(claim):
+            # A named total for another subject cannot validate this one.
+            evidence = []
+            for clause in totals:
+                label = _TOTAL.split(clause, maxsplit=1)[0].strip("|:")
+                label = re.sub(r"^(?:公司|本期|本年|报告期内)+", "", label)
+                if not label or label in claim:
+                    evidence.append(clause)
+            if not evidence and any(_PART.search(c) for c in clauses):
+                raise ValueError("分项引文不能证明合计或整体结论，请引用对应总计")
+            if "环比" not in claim:
+                _check_total(claim, total, sources, hits)
+        for subject, up in _movements(claim):
+            directions = {direction for clause in evidence if ("环比" in clause) == ("环比" in claim)
+                          for other, direction in _movements(clause) if subject == other}
+            if directions == {not up}:
+                raise ValueError("论点与同一项目引文的增减方向冲突")
+
+
+
 class EvidenceLedger:
     def __init__(self):
         self.hits = {}
@@ -220,6 +324,7 @@ class EvidenceLedger:
             text = re.sub(rf"(?<![\d.]){year}(?=\s*年)", "", text)
         if re.search(r"\d", text):
             raise ValueError("分析论点只写定性内容，金额和比率请提交 facts 或 calculations")
+        _check_claim(item.point, sources, self.hits)
         return dict(kind=item.kind, point=item.point.strip(), sources=sources)
 
     def ground(self, args):

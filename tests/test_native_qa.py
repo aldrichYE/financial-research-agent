@@ -323,6 +323,45 @@ class NativeGrounding(TestCase):
         self.assertIn("2倍", result["answer"])
         self.assertIn("error", self.submit(facts=[dict(fact, id="bad", unit="元")]))
 
+    def claim(self, text, *quotes, body=None, kind="source_fact"):
+        self.tools.ledger.hits["other"]["text"] = body or "\n".join(quotes)
+        return self.submit(analysis=[dict(kind=kind, point=text, refs=["other"] * len(quotes), quotes=list(quotes))])
+
+    def test_claim_component_scope_and_cropped_quote(self):
+        for claim, quote in (("费用合计增加", "其中：运输费用增加"), ("销量整体上升", "子项销量上升"),
+                             ("支出总额减少", "分项支出减少"), ("费用总计减少", "费用小计减少")):
+            with self.subTest(claim=claim):
+                self.assertEqual(self.claim(claim, quote, kind="inference")["error"], "grounding_rejected")
+        self.assertIn("error", self.claim("费用整体下降", "运费下降", body="其中：运费下降"))
+        self.assertIn("error", self.claim("费用合计下降", "其中：运费下降", "收入合计下降"))
+        self.assertNotIn("error", self.claim("不能据此推断费用整体增加", "其中：运费增加"))
+        self.assertNotIn("error", self.claim("运费增加，费用合计下降", "其中：运费增加", "费用合计下降"))
+
+    def test_claim_direction_requires_same_subject_and_comparison(self):
+        for claim, quote in (("收入增加", "收入同比下降"), ("销量明显上升", "本期销量减少"),
+                             ("毛利下降", "毛利增加"), ("净额减少", "净额同比大幅上升")):
+            with self.subTest(claim=claim):
+                self.assertIn("方向", self.claim(claim, quote)["reason"])
+        for claim, quote in (("收入增加", "成本下降"), ("收入上升", "其他收入下降"),
+                             ("销量未上升", "销量下降"), ("销量增长", "销量下降幅度收窄"),
+                             ("销量同比增长", "销量环比下降"), ("利润下降", "利润下降，费用增加")):
+            with self.subTest(claim=claim):
+                self.assertNotIn("error", self.claim(claim, quote))
+
+    def test_claim_total_sign_and_reversed_periods(self):
+        part = "| 分项 | -2 | 7 |"
+        total = "| 合计 | 8,900 | 1,200 |"
+        body = "\n".join(["| 项目 | 上期金额 | 本期金额 |", "| --- | --- | --- |", part, total])
+        self.assertIn("正负", self.claim("分项由负转正，收益合计亦由负转正", part, total, body=body)["reason"])
+        self.assertIn("方向", self.claim("收益合计增长", total, body=body)["reason"])
+        self.assertNotIn("error", self.claim("分项由负转正，收益合计下降", part, total, body=body))
+        self.assertNotIn("error", self.claim("收益合计由负转正", "| 合计 | 2 | (5) |",
+                                             body="| 名称 | 本期 | 上期 |\n| 合计 | 2 | (5) |"))
+
+    def test_claim_unlabelled_row_cannot_establish_column_scope(self):
+        self.assertIn("无行名", self.claim("本期变动中处置一栏为空", "| 121 |  | 37 |")["reason"])
+        self.assertNotIn("error", self.claim("材料子项处置栏为空", "| 材料 | 121 |  | 37 |"))
+
     def test_analysis_only_with_ordered_anchors(self):
         for patch in (dict(refs=["c"]), dict(quotes=[]), dict(quotes=["客户延迟付款"]),
                       dict(refs=["other", "c"]), dict(point="增加，999万元")):
