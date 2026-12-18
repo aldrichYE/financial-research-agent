@@ -1,10 +1,10 @@
 # 财报投研助手
 
-[English](README.md) · [![CI 工作流已配置](https://img.shields.io/badge/CI-workflow_configured-426780)](.github/workflows/ci.yml) · [建库与运维手册](OPERATIONS.md)
+[English](README.md) · [![CI](https://github.com/aldrichYE/financial-research-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/aldrichYE/financial-research-agent/actions/workflows/ci.yml) · [建库与运维手册](OPERATIONS.md)
 
-**站在当时的披露日，分析师能查到哪个数？** 这个个人项目围绕中国车企年报查数、比较和计算，让每个结果都能回查公司、报告期、报表口径、单位与 PDF 物理页。徽章仅链接 CI 配置，远端运行结果未验证。
+**站在当时的披露日，分析师能查到哪个数？** 这个个人项目围绕中国车企年报查数、比较和计算，让每个结果都能回查公司、报告期、报表口径、单位与 PDF 物理页。
 
-**Live Demo** 在本地运行 `docker compose up --build`，打开 `http://127.0.0.1:8000`，点击「追溯重述」并切换两个日期。[内置快照](docs/public-demo.md) 来自 9 份年报，包含 657 条观测与 186 个原文块，零密钥即可体验。可用[采集脚本](frontend/tests/capture-demo.mjs)生成演示。
+**Local Interactive Demo（本地交互演示）** 在本地运行 `docker compose up --build`，打开 `http://127.0.0.1:8000`，点击「追溯重述」并切换两个日期。[内置快照](docs/public-demo.md) 来自 9 份年报，包含 657 条观测与 186 个原文块，零密钥即可体验。可用[采集脚本](frontend/tests/capture-demo.mjs)生成演示。
 
 ![45 秒财报工作台演示](docs/assets/demo.gif)
 
@@ -51,9 +51,9 @@ flowchart TD
 |---|---|
 |2026-12-06 混合检索与在线模型|严格通过主集 **23/24**、独立未见集 **7/8**。留出集 7 道可答题的最终上下文命中由纯 BM25 **5/7** 提高到混合检索 **6/7**。|
 |2026-12-13 压力题，BM25 关闭补检|压力题 **17/24**，另组复杂投研题严格审阅 **0/6**。|
-|当前本地离线回归，Python 3.12 与 Node 22|pytest **835 通过、41 跳过**，Vitest **25 通过、0 跳过**，生产构建通过。[离线四案例](scripts/ci/run_public_demo_regression.py) **4/4**。跳过项涉及可选解析依赖、可选工具 `git-filter-repo`、样本、原 PDF 与完整索引。|
+|本地与 [GitHub Actions](https://github.com/aldrichYE/financial-research-agent/actions/runs/50290462656)（Ubuntu 24.04）离线回归 · Python 3.12 / Node 22|两端均通过。pytest **835 通过、41 跳过**，Vitest **25 通过、0 跳过**。[演示回归](scripts/ci/run_public_demo_regression.py) **4/4**、Vite 生产构建、Docker Compose 健康检查与 Playwright Chromium 离线演示交互采集均通过。跳过项涉及可选解析依赖、可选工具 `git-filter-repo`、样本、原 PDF 与完整索引。|
 
-长安汽车 2023 年营收金额正确，引文在 p.91，冻结标准要求 p.6，保留严格判错。复杂投研 **0/6** 说明多项需求完整交付与解释依据仍需逐项验证。当前离线测试覆盖证据、计算和拒答，本轮未验收在线生成与原生研究助手质量。
+长安汽车 2023 年营收金额正确，引文在 p.91，冻结标准要求 p.6，保留严格判错。复杂投研 **0/6** 说明多项需求完整交付与解释依据仍需逐项验证。当前离线测试覆盖证据、计算和拒答，本轮未重测在线模型生成与原生 Agent。
 
 ## 性能与并发工程
 
@@ -81,12 +81,21 @@ flowchart TD
 
 延续 [linsh63 的 v0.1.0 早期基线](https://github.com/linsh63/financial_research_assistant)（linsh / Lin Sihan），保留 [Apache-2.0 许可证](LICENSE)。本项目为个人研究实践，无商业生产上线或真实对冲基金部署声明。
 
-在仓库根目录任选下列两条命令之一启动工作台，未安装 Compose 时用第二条。另开终端使用 Python 3.12、Node 22.12+ 复现测试并启动 stdio 服务。
+克隆仓库并用 Docker Compose 启动本地工作台。
 
 ```sh
+git clone https://github.com/aldrichYE/financial-research-agent.git
+cd financial-research-agent
 docker compose up --build
-docker build -t financial-research-assistant . && docker run --rm -p 127.0.0.1:8000:8000 financial-research-assistant
 ```
+
+若未安装 Compose，在仓库根目录用以下命令替代上面的最后一行。
+
+```sh
+docker build -t financial-research-agent . && docker run --rm -p 127.0.0.1:8000:8000 financial-research-agent
+```
+
+另开终端，在仓库根目录使用 Python 3.12 和 Node 22.12+ 复现测试并启动 stdio 服务。
 
 ```sh
 python3.12 -m venv .venv

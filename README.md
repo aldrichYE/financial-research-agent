@@ -1,10 +1,10 @@
 # Financial Research Assistant
 
-[简体中文](README_CN.md) · [![CI workflow configured](https://img.shields.io/badge/CI-workflow_configured-426780)](.github/workflows/ci.yml) · [Operations](OPERATIONS.md)
+[简体中文](README_CN.md) · [![CI](https://github.com/aldrichYE/financial-research-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/aldrichYE/financial-research-agent/actions/workflows/ci.yml) · [Operations](OPERATIONS.md)
 
-**Which number could an analyst have known on a given day?** This personal research project answers questions about Chinese auto filings with the issuer, reporting period, statement scope, unit and physical PDF page attached. The badge links to the workflow configuration only. Remote CI status is unverified.
+**Which number could an analyst have known on a given day?** This personal research project answers questions about Chinese auto filings with the issuer, reporting period, statement scope, unit and physical PDF page attached.
 
-**Live Demo** — Run `docker compose up --build` and open `http://127.0.0.1:8000`. Start with 追溯重述 and switch the two March dates. The local Vue workbench uses a [real filing excerpt](docs/public-demo.md) with 657 observations and 186 chunks from nine reports. No API key or hosted deployment is required. [Capture the walkthrough](frontend/tests/capture-demo.mjs).
+**Local Interactive Demo** — Run `docker compose up --build` and open `http://127.0.0.1:8000`. Start with 追溯重述 and switch the two March dates. The local Vue workbench uses a [real filing excerpt](docs/public-demo.md) with 657 observations and 186 chunks from nine reports. No API key or hosted deployment is required. [Capture the walkthrough](frontend/tests/capture-demo.mjs).
 
 ![45-second financial research walkthrough](docs/assets/demo.gif)
 
@@ -51,9 +51,9 @@ flowchart TD
 |---|---|
 |2026-12-06 · hybrid retrieval with online generation|Strict passes **23/24** main and **7/8** independent unseen. On seven answerable holdout questions, final-context hits rose from BM25 **5/7** to hybrid **6/7**.|
 |2026-12-13 · BM25 stress run, follow-up disabled|**17/24** stress questions. Separate strict review of complex research tasks **0/6**.|
-|Current local offline run · Python 3.12, Node 22|**835 passed, 41 skipped** in pytest, **25 passed, 0 skipped** in Vitest, production build passed. **4/4** [demo cases](scripts/ci/run_public_demo_regression.py) passed. Optional parsing dependencies, optional `git-filter-repo`, samples, PDFs and full indexes account for skips.|
+|Offline checks locally and on [GitHub Actions](https://github.com/aldrichYE/financial-research-agent/actions/runs/50290462656) (Ubuntu 24.04) · Python 3.12 / Node 22|Both runs recorded pytest **835 passed, 41 skipped** and Vitest **25 passed, 0 skipped**. All **4/4** [demo cases](scripts/ci/run_public_demo_regression.py), the Vite production build, Docker Compose health checks and Playwright Chromium capture of the offline demo passed. Optional parsing dependencies, optional `git-filter-repo`, samples, PDFs and full indexes account for skips.|
 
-Changan's FY2023 revenue matched the amount on p.91. The frozen rubric required p.6, so the citation failed. We kept that score. The **0/6** result leaves end-to-end coverage of multi-part questions and support for explanations unproven. Offline checks verify evidence, arithmetic and refusal. Online generation and the native agent have not been re-evaluated here.
+Changan's FY2023 revenue matched the amount on p.91. The frozen rubric required p.6, so the citation failed. We kept that score. The **0/6** result leaves end-to-end coverage of multi-part questions and support for explanations unproven. Offline checks verify evidence, arithmetic and refusal. Online model generation and the native agent have not been re-evaluated here.
 
 ## Performance & Concurrency Engineering
 
@@ -81,12 +81,21 @@ Humans define accounting scope, adversarial examples, frozen evaluation sets and
 
 Built on [linsh63's v0.1.0 baseline](https://github.com/linsh63/financial_research_assistant) (linsh / Lin Sihan), under [Apache-2.0](LICENSE). This is a personal project with no claim of commercial production or hedge-fund deployment.
 
-From the repository root, choose either launch command for the local demo. Use the second if Compose is unavailable. The remaining commands reproduce checks and start the stdio server in a separate shell with Python 3.12 and Node 22.12+.
+Clone the repository and start the local workbench with Docker Compose.
 
 ```sh
+git clone https://github.com/aldrichYE/financial-research-agent.git
+cd financial-research-agent
 docker compose up --build
-docker build -t financial-research-assistant . && docker run --rm -p 127.0.0.1:8000:8000 financial-research-assistant
 ```
+
+If Compose is unavailable, replace the last line above with this command from the repository root.
+
+```sh
+docker build -t financial-research-agent . && docker run --rm -p 127.0.0.1:8000:8000 financial-research-agent
+```
+
+In a separate shell at the repository root, use Python 3.12 and Node 22.12+ to reproduce the checks and start the stdio server.
 
 ```sh
 python3.12 -m venv .venv
