@@ -151,6 +151,8 @@ def answer_native(result, *, identity, retriever_factory, client_factory, query,
     stages["answer"]["output"].update(verified_table=result.get("verified_table"), citation_anchored=anchored)
     stages["judge"]["input"]["prediction"].update(citation_anchored=anchored)
     stages["judge"]["output"].update(citation_anchored=anchored, withheld_numbers=removed)
+    if not dry_run and (removed or result.get("verified_table", {}).get("rows")):
+        stages["judge"]["output"]["verification_status"] = "failed" if removed else "verified"
     rounds = [dict(tools_enabled=s["tools_enabled"], llm_ms=s["llm_ms"], usage=s.get("usage"),
                    mixed=s.get("mixed", False), suppressed=s.get("suppressed", []), hard_stop=s.get("hard_stop", False),
                    actions=[dict(name=i["name"], ms=i["ms"], error=i["result"].get("error"),

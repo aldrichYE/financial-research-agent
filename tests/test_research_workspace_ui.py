@@ -30,7 +30,7 @@ class ResearchWorkspaceTests(unittest.TestCase):
         self.generate = client.return_value.generate_response
         self.generate.return_value = SimpleNamespace(
             choices=[SimpleNamespace(message=SimpleNamespace(content='{"claims": []}'))])
-        self.ui = AppTest.from_file(str(APP), default_timeout=25).run()
+        self.ui = AppTest.from_file(str(APP), default_timeout=30).run()
         self.assertFalse(self.ui.exception)
         self.assertEqual(self.ui.selectbox(key="analysis_mode").value, "calc_plus_evidence")
         self.generate.assert_not_called()

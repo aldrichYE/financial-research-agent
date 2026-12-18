@@ -521,7 +521,20 @@ def _event(event, payload):
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False, allow_nan=False)}\n\n"
 
 
-def _projection(result, execution, request_id, rewrite, session_id, payload):
+def _verification_status(judge):
+    # runtime_guard.status mirrors the answer. Only a verdict represents verification.
+    if judge.get("status") == "executed":
+        output = judge.get("output") or {}
+        passed = output.get("strict_pass")
+        if isinstance(passed, bool):
+            return "passed" if passed else "failed"
+        verdict = output.get("verification_status")
+        if verdict in ("passed", "verified", "failed"):
+            return verdict
+    return "unavailable"
+
+
+def _projection(result, execution, request_id, rewrite, session_id, payload, started):
     trace = result["pipeline_trace"]
     stages = current_trace_stages(trace)
     receipt = execution["record"] if execution else {"graph_retrieval": result.get("graph_retrieval")}
@@ -594,14 +607,15 @@ def _projection(result, execution, request_id, rewrite, session_id, payload):
         "dag_node_count": len(layer.get("dag_nodes") or []),
         "calculations": [{k: c.get(k) for k in ("formula", "computed_value", "result_unit")}
                          for c in result["calculations"]],
-        "citation_count": len(result["references"]), "verification_status": status,
+        "citation_count": len(result["references"]), "answer_status": status,
+        "verification_status": _verification_status(stages["judge"]),
         "model_calls": 0 if offline else calls if calls is not None else "unavailable",
         "token_usage": {"total_tokens": 0} if offline else usage or "unavailable",
         "cost_usd": 0 if offline else "unavailable",
     }
     if layer:
         execution_trace["stages"]["facts"] = {"status": layer.get("status"), "elapsed_ms": layer.get("elapsed_ms", "unavailable")}
-    return public_payload({
+    public = public_payload({
         "execution_trace": execution_trace, "restatements": result.get("restatements", []),
         "request_id": request_id, "run_id": result["run_id"], "session_id": session_id,
         "kb_version_id": result.get("kb_version_id"), "vector_backend": result.get("vector_backend"),
@@ -634,6 +648,8 @@ def _projection(result, execution, request_id, rewrite, session_id, payload):
         },
         "usage": result["usage"], "error": error,
     })
+    public["execution_trace"]["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 3)
+    return public
 
 
 def _form_fingerprint(form):
@@ -975,8 +991,8 @@ def create_app(*, index_dir=None, allowed_companies=None, public_timeout_seconds
 
     def ask(payload, request_id, progress=None, *, entrypoint="api", mode, include_verified_finding=False,
             query_index_dir=None):
-        check_request_connected()
         started = time.perf_counter()
+        check_request_connected()
         session_id = str(payload.session_id) if payload.session_id else None
         use_session = mode != "stateless" and session_id is not None
         session = sessions.get_session(session_id, recent=3) if use_session else None
@@ -1040,11 +1056,11 @@ def create_app(*, index_dir=None, allowed_companies=None, public_timeout_seconds
         check_request_connected()
         rewrite = result.get("session_rewrite") or {"original_query": question, "standalone_query": question,
                                                     "resolved_slots": {}, "rewritten": False}
-        public = _projection(result, execution, request_id, rewrite, session_id, payload)
+        public = _projection(result, execution, request_id, rewrite, session_id, payload, started)
         check_sources(public, query_index_dir or index_dir)
         if public_demo and public["status"] is None:
             public.update(status="not_found", answer="离线模式未找到可核验的结构化事实，无法生成结论。")
-            public["execution_trace"]["verification_status"] = public["status"]
+            public["execution_trace"]["answer_status"] = public["status"]
         traces.mkdir(parents=True, exist_ok=True)
         trace_path = traces / f"{result['run_id']}.json"
         _write(trace_path, result["pipeline_trace"])

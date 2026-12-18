@@ -28,3 +28,15 @@ docs/experiments/rerank/15_routed_with_compare_coarse_to_fine/details.json
 docs/experiments/rerank/16_routed_compare_entity_slots/details.json
 docs/experiments/rerank/17_routed_compare_raw_entity_slots/details.json
 docs/experiments/rerank/18_routed_summary_subtopic_slots/details.json
+# 私人学习、课程、面试和临时记录，仅从公开副本历史中排除。
+docs/interview/high_frequency_questions.md
+docs/record.md
+docs/tmp.md
+docs/project_guide_project2.md
+docs/step_by_step_guide.md
+docs/todo.md
+docs/experiments/third_week_status.md
+docs/ref_project/LEARNING_NOTES_DEEPDOC_RAG.md
+docs/ref_project/LEARNING_NOTES_CHATCHAT_RAG.md
+docs/ref_project/LEARNING_NOTES_BM25_KNN.md
+docs/ref_project/LEARNING_NOTES_QANYTHING_RETRIEVAL.md

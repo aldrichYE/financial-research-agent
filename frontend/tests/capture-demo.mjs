@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { spawnSync, execFileSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 
-const output = fileURLToPath(new URL('../../docs/assets/', import.meta.url))
+const output = process.env.CAPTURE_GIF_DIR || fileURLToPath(new URL('../../docs/assets/', import.meta.url))
 const captureDir = process.env.CAPTURE_PNG_DIR || await mkdtemp(join(tmpdir(), 'fra-demo-'))
 await mkdir(captureDir, { recursive: true })
 console.log('Capture directory:', captureDir)
@@ -38,6 +38,31 @@ async function capture(name, width, height) {
   try {
     await page.goto(url)
     await expect(page.locator('.mode-badge')).toContainText('离线 · 确定性')
+    const cutoff = page.locator('.cutoff input')
+    async function reset() {
+      await page.getByRole('button', { name: '恢复默认' }).click()
+      await expect(cutoff).toHaveValue('')
+    }
+    const probes = [
+      ['2025-03-24', '追溯重述', ['480,558,350', 'p.140']],
+      ['2026-04-01', '现金流口径', ['尚未披露']],
+      ['2026-04-02', '现金流口径', ['合并', '-27,561,161,950.79', '母公司', '13,562,876,417.14']],
+    ]
+    for (const [i, [date, title, values]] of probes.entries()) {
+      await cutoff.fill(date)
+      const request = page.waitForRequest(r => r.method() === 'POST' && new URL(r.url()).pathname === '/v1/qa/stream')
+      await page.locator('.case-strip').getByRole('button', { name: title }).click()
+      assert.equal((await request).postDataJSON().as_of_date, date)
+      const turn = page.locator('.conversation').nth(i)
+      await turn.locator('.execution').waitFor()
+      for (const value of values) await expect(turn).toContainText(value)
+      if (date === '2026-04-01') {
+        await expect(turn.locator('.fact-card')).toHaveCount(0)
+        await expect(turn.locator('.execution')).toContainText('回答状态 not_found')
+      }
+    }
+    await reset()
+    await page.reload()
     const steps = [
       ['追溯重述', 'start', ['490,398,945']],
       ['03-24', 'original', ['480,558,350', 'p.140']],
@@ -47,6 +72,7 @@ async function capture(name, width, height) {
       ['报告期边界', 'missing', ['未覆盖']],
     ]
     for (const [i, [title, label, checks]] of steps.entries()) {
+      if (label === 'scope') await reset()
       await page.locator('.case-strip').getByRole('button', { name: title }).click()
       const turn = page.locator('.conversation').nth(i)
       const trace = turn.locator('.execution')
@@ -68,7 +94,9 @@ async function capture(name, width, height) {
       }
       await trace.locator('summary').click()
       await expect(trace).toContainText('模型调用 0')
-      if (label === 'ratio') await expect(trace).toContainText('DAG 节点 7')
+      if (label === 'ratio') {
+        for (const value of ['DAG 节点 7', '6.5705%', '6.8453%', '未舍入']) await expect(trace).toContainText(value)
+      }
       if (label === 'missing') await expect(trace).toContainText('上下文 0 块')
       await trace.evaluate(el => el.scrollIntoView({ block: 'end' }))
       await shot(label + '-trace', label === 'missing')
@@ -92,6 +120,6 @@ if (spawnSync('ffmpeg', ['-version']).status === 0) {
   await mkdir(output, { recursive: true })
   execFileSync('ffmpeg', ['-loglevel', 'error', '-y', '-f', 'image2pipe', '-framerate', '1/5',
     '-vcodec', 'png', '-i', '-', '-vf', 'scale=1008:-2:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse',
-    '-loop', '0', '-final_delay', '500', output + 'demo.gif'],
+    '-loop', '0', '-final_delay', '500', join(output, 'demo.gif')],
   { input: Buffer.concat(frames.map(path => readFileSync(path))) })
 } else console.warn('Install ffmpeg for demo.gif. Saved PNG screenshots.')

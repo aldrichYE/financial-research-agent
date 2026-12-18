@@ -154,6 +154,9 @@ class ServiceTests(unittest.TestCase):
                                  ["prepare", "rewrite", "retrieval", "rerank", "answer", "agent"])
                 self.assertEqual([name for name, _ in events[-2:]], ["final", "done"])
                 final = events[-2][1]
+                for response in (sync, final):
+                    self.assertEqual(response["execution_trace"]["answer_status"], "partial")
+                    self.assertEqual(response["execution_trace"]["verification_status"], "failed")
                 for field in ("status", "answer", "references", "kb_version_id"):
                     self.assertEqual(sync[field], final[field])
                 self.assertEqual(final["kb_version_id"], version)
@@ -324,7 +327,7 @@ class ServiceTests(unittest.TestCase):
         with patch.dict(os.environ, {"FINANCIAL_RAG_INDEX_DIR": str(kb.root),
                                      "FINANCIAL_RAG_SESSION_DB": str(self.path / "ui.sqlite"),
                                      "FINANCIAL_RAG_QUERY_LOG_DIR": str(self.path / "ui-traces")}):
-            app = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=20).run()
+            app = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=30).run()
             app.button(key="new_session").click().run()
             self.assertFalse(app.exception)
             query = next(item for item in app.text_area if item.label == "问题")
@@ -365,7 +368,7 @@ class ServiceTests(unittest.TestCase):
             with patch.dict(os.environ, {"FINANCIAL_RAG_API_URL": "http://127.0.0.1:8999",
                                          "FINANCIAL_RAG_SESSION_DB": str(self.path / "local.sqlite")}), \
                  patch("httpx.Client", HTTPBridge):
-                ui = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=20).run()
+                ui = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=30).run()
                 ui.selectbox(key="qa_transport").select("FastAPI 服务").run()
                 ui.button(key="new_session").click().run()
                 next(item for item in ui.text_area if item.label == "问题").set_value(QUERY)

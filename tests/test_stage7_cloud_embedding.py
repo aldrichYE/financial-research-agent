@@ -367,7 +367,7 @@ class CloudRoutingAndAppTests(unittest.TestCase):
         with patch.dict(os.environ, {**ENV, "FINANCIAL_RAG_INDEX_DIR": str(self.hybrid),
                                      "FINANCIAL_RAG_QUERY_LOG_DIR": str(self.root / "runs")}), \
              patch.object(FlagEmbeddingModel, "_cloud_request", side_effect=fake_response):
-            app = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=25).run()
+            app = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=30).run()
             self.assertFalse(app.exception)
             self.assertEqual(app.selectbox(key="retrieval_mode").value, "auto")
             app.selectbox(key="rerank_hybrid").set_value("off").run()

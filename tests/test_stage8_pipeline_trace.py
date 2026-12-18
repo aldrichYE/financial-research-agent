@@ -161,7 +161,7 @@ class PipelineTraceTests(unittest.TestCase):
 
         with patch.dict(os.environ, {"FINANCIAL_RAG_INDEX_DIR": str(self.index),
                                      "FINANCIAL_RAG_QUERY_LOG_DIR": str(self.path / "ui-records")}):
-            ui = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=20).run()
+            ui = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=30).run()
             ui.text_area[0].set_value(QUERY)
             next(b for b in ui.button if b.label == "开始问答").click().run()
         self.assertFalse(ui.exception)

@@ -22,11 +22,20 @@ const notice = ref('')
 const composer = ref(null)
 const timeline = ref(null)
 const qaMode = ref('legacy')
-const cutoff = ref('')
+const customDate = ref('')
+const caseDate = ref('')
+const cutoff = computed({
+  get: () => customDate.value || caseDate.value,
+  set(date) {
+    customDate.value = date
+    caseDate.value = ''
+  },
+})
 const availableCases = computed(() => cases.filter(item => !runtime.value?.allowed_companies ||
   runtime.value.allowed_companies.some(name => shortName(name) === item.issuer)))
-function tryCase(item, date = '') {
-  cutoff.value = date
+function tryCase(item, date) {
+  if (date) cutoff.value = date
+  else caseDate.value = item.dates?.at(-1) || ''
   qaMode.value = 'legacy'
   send(null, null, item.question)
 }
@@ -283,6 +292,7 @@ onUnmounted(() => {
         <strong>观澜 · 财报投研</strong>
         <span class="mode-badge">{{ !runtime ? (notice ? '连接异常' : '读取状态中') : runtime.public_demo_mode ? '离线 · 确定性' : runtime.llm_configured ? '在线 · 已配置模型' : '未配置模型' }}</span>
         <label class="cutoff">披露截止日 <input type="date" v-model="cutoff" :disabled="chat.busy" /></label>
+        <button class="qa-mode" :disabled="chat.busy || !cutoff" @click="cutoff = ''">恢复默认</button>
         <select v-if="!runtime?.public_demo_mode" v-model="qaMode" class="qa-mode" aria-label="问答模式" :disabled="chat.busy || chat.loading">
           <option value="legacy">标准问答</option>
           <option value="llm_native">研究助手</option>
@@ -290,7 +300,7 @@ onUnmounted(() => {
       </header>
       <nav class="case-strip" aria-label="投研案例" v-if="availableCases.length">
         <section v-for="item in availableCases" :key="item.title">
-          <button :disabled="chat.busy || chat.loading" :title="item.question" @click="tryCase(item, item.dates?.at(-1))">
+          <button :disabled="chat.busy || chat.loading" :title="item.question" @click="tryCase(item)">
             <small>{{ item.issuer }}</small>{{ item.title }}
           </button>
           <div v-if="item.dates" class="date-pair">

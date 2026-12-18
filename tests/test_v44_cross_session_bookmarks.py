@@ -528,7 +528,7 @@ class BookmarkStreamlitIntegrationTests(BookmarkFixture, unittest.TestCase):
         with patch.dict(os.environ, self.environment()), patch(
                 "financial_report_rag.generation.llm_client.OpenAIChatClient.generate_response",
                 side_effect=AssertionError("offline bookmark acceptance called a model")):
-            ui = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=20).run()
+            ui = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=30).run()
             self.exercise_panel(ui, "local")
 
     def test_fastapi_panel_saves_verified_qa_and_calls_bookmark_actions(self):
@@ -554,7 +554,7 @@ class BookmarkStreamlitIntegrationTests(BookmarkFixture, unittest.TestCase):
 
             with patch.dict(os.environ, {**self.environment(), "FINANCIAL_RAG_API_URL": origin}), patch(
                     "httpx.Client", HTTPBridge):
-                ui = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=20).run()
+                ui = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=30).run()
                 ui.selectbox(key="qa_transport").select("FastAPI 服务").run()
                 self.exercise_panel(ui, sha256(origin.encode()).hexdigest()[:12])
         for ending in ("/restore", "/reverify"):

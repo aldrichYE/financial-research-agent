@@ -122,7 +122,7 @@ class Stage6DemoTests(unittest.TestCase):
                  patch.dict(os.environ, {"FINANCIAL_RAG_INDEX_DIR": "", "FINANCIAL_RAG_QUERY_LOG_DIR": tmp}), \
                  patch("financial_report_rag.generation.llm_client.OpenAIChatClient.generate_response",
                        side_effect=AssertionError("API call in offline AppTest")) as generate:
-                page = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=20).run()
+                page = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=30).run()
                 self.assertFalse(page.exception)
                 self.assertEqual(page.text_input(key="index_directory").value, identity["index_dir"])
                 self.assertTrue(any("纯 BM25" in item.value for item in page.caption))

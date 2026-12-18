@@ -497,7 +497,7 @@ data/processed/           页面、chunk、索引、query rewrite 等中间产�
 data/eval/                120 条自建评测集
 data/generated/           生成答案和 dry-run 输出
 demo/                     Streamlit 可视化 Demo
-docs/                     项目文档、实验报告、badcase、面试问答
+docs/                     项目文档、实验报告、badcase
 models/                   本地 embedding / reranker 模型，默认不提交到 Git
 scripts/                  数据处理、索引构建、检索评测、生成评测脚本
 src/financial_report_rag/  可复用核心代码
@@ -682,7 +682,6 @@ python scripts/evaluation/evaluate_generation.py \
 - [docs/experiments/summary.md](docs/experiments/summary.md)：阶段性实验总览。
 - [docs/experiments/generation/badcase_analysis/report.md](docs/experiments/generation/badcase_analysis/report.md)：生成 badcase 分析。
 - [docs/experiments/rerank/badcase_analysis.md](docs/experiments/rerank/badcase_analysis.md)：检索 badcase 分析。
-- [docs/interview/high_frequency_questions.md](docs/interview/high_frequency_questions.md)：面试高频追问。
 
 ## 项目亮点
 

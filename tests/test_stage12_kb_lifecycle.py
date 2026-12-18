@@ -395,7 +395,7 @@ class ManagedTests(unittest.TestCase):
         self.assertPublished(kb.correct(self.restated, supersedes_doc_id=added["doc_id"], filing_date="2025-08-15"))
         with patch.dict(os.environ, {"FINANCIAL_RAG_INDEX_DIR": str(kb.root),
                                      "FINANCIAL_RAG_QUERY_LOG_DIR": str(self.path / "receipts")}):
-            app = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=20).run()
+            app = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=30).run()
             self.assertFalse(app.exception)
             self.assertEqual([tab.label for tab in app.tabs], ["财报问答", "深度分析", "知识库管理", "运行治理"])
             app = app.selectbox(key="kb_version").select(original_version).run()

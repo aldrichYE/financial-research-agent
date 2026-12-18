@@ -14,6 +14,11 @@ else:
 MANIFEST = Path(__file__).resolve().with_name("public_export_prune_paths.txt")
 
 
+def valid_path(path):
+    return ".." not in path and bool(re.fullmatch(
+        r"docs/(?:experiments/(?:[\w-]+/)+[\w.-]+\.json|(?:[\w-]+/)*[\w.-]+\.md)", path))
+
+
 def snapshot(root):
     result = stats(root, "--all")
     result["main_commits"] = int(git(root, "rev-list", "--count", "refs/heads/main"))
@@ -40,8 +45,7 @@ def export(source, target, filter_repo, branch):
     if not tool.is_file() or not os.access(tool, os.X_OK):
         raise ValueError("Expected executable git-filter-repo")
     paths = [s for s in MANIFEST.read_text().splitlines() if s and not s.startswith("#")]
-    if not paths or any(not re.fullmatch(r"docs/experiments/(?:[\w-]+/)+[\w.-]+\.json", p)
-                        for p in paths):
+    if not paths or not all(valid_path(p) for p in paths):
         raise ValueError("Invalid exact-path manifest")
     head = "refs/heads/" + branch
     git(source, "check-ref-format", head)
@@ -55,12 +59,14 @@ def export(source, target, filter_repo, branch):
     git(target, "read-tree", "-m", "-u", "HEAD")
     before = snapshot(target)
     metadata = sorted(lines(target, "log", "--all", "--format=%an <%ae> %aI %cn <%ce> %cI"))
-    rules = b"literal:" + HOME + b"==><LOCAL_HOME>/\n"
+    # Message callbacks apply to both commits and annotated tags. Blob callbacks
+    # also see NUL-containing files skipped by filter-repo's --replace-text.
+    redact = f"re.sub({HOME!r}, b'<LOCAL_HOME>/', {{}})"
     subprocess.run([str(tool), "--force", "--paths-from-file", str(MANIFEST), "--invert-paths",
-                    "--replace-text", "/dev/stdin", "--message-callback",
-                    f"return message.replace({HOME!r}, b'<LOCAL_HOME>/')",
+                    "--blob-callback", "blob.data = " + redact.format("blob.data"),
+                    "--message-callback", "return " + redact.format("message"),
                     "--prune-empty", "never", "--prune-degenerate", "never"],
-                   cwd=target, env=environment(), input=rules, check=True, stdout=subprocess.DEVNULL)
+                   cwd=target, env=environment(), check=True, stdout=subprocess.DEVNULL)
     git(target, "gc", "--prune=now", "--aggressive")
     after = snapshot(target)
     expected = {"refs/heads/main", *(f"refs/tags/{t}" for t in tags)}

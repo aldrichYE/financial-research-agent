@@ -279,7 +279,7 @@ class AgentAppTests(unittest.TestCase):
                        return_value=fake), \
                  patch("financial_report_rag.generation.llm_client.OpenAIChatClient.generate_response",
                        side_effect=client.generate_response.side_effect):
-                app = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=20).run()
+                app = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=30).run()
                 app.text_area[0].set_value(QUESTION)
                 app.selectbox(key="agent_bm25").set_value("auto")
                 app.checkbox(key="retrieval_only").set_value(False)

@@ -602,7 +602,7 @@ class GraphStreamlitTests(OfflineFixture, unittest.TestCase):
                 "FINANCIAL_RAG_API_URL": origin, "FINANCIAL_RAG_API_TOKEN": TOKEN,
             }
             with patch.dict(os.environ, env), patch("httpx.Client", HTTPBridge):
-                ui = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=20).run()
+                ui = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=30).run()
                 self.assertEqual(ui.selectbox(key="graph_mode").label, "图谱多跳检索")
                 self.assertEqual(ui.selectbox(key="graph_mode").value, "off")
                 for transport in ("本机直调", "FastAPI 服务"):

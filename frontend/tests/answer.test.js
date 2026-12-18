@@ -1,6 +1,6 @@
 import { describe, expect, it, vi, afterEach } from 'vitest'
 import { createApp, nextTick } from 'vue'
-import { catalog, readAnswer, authenticate, needToken } from '../src/api'
+import { runtime, catalog, readAnswer, authenticate, needToken } from '../src/api'
 import { formatted, pivot, uniqueRefs, excerpts, highlight, renderAnswer, unit } from '../src/answer'
 import Answer from '../src/Answer.vue'
 import Evidence from '../src/Evidence.vue'
@@ -255,13 +255,27 @@ describe('research workbench', () => {
     const node = mount(ResearchPanel, { turn: {
       ...turn, references: [{ ...reference, table_pages: [39, 40] }],
       execution_trace: { stages: { prepare: { elapsed_ms: 0, status: 'executed' } },
+        elapsed_ms: 12.345, answer_status: 'answered', verification_status: 'unavailable',
         request_id: 'r1', token_usage: { total_tokens: 0 }, model_calls: 0, cost_usd: 0 },
     } })
     expect(node.textContent).toContain('p.39–40')
     expect(node.textContent).toContain(fact.quote)
     expect(node.textContent).toContain('0 ms')
+    expect(node.textContent).toContain('总耗时 12.345 ms')
+    expect(node.textContent).toContain('回答状态 answered')
+    expect(node.textContent).toContain('核验状态 unavailable')
     expect(node.textContent).toContain('Tokens 0')
     expect(node.querySelector('details').open).toBe(false)
+  })
+  it('requires a real verdict even if the judge stage ran', () => {
+    for (const [verification_status, label] of [['unavailable', '已回答'], ['answered', '已回答'],
+      ['passed', '已核验'], ['failed', '核验失败']]) {
+      const result = { ...turn, execution_trace: { verification_status },
+        pipeline_trace_summary: { stages: { judge: 'executed' } } }
+      expect(mount(Answer, { turn: result }).querySelector('.status').textContent).toBe(label)
+      const verdict = verification_status === 'answered' ? 'unavailable' : verification_status
+      expect(mount(ResearchPanel, { turn: result }).textContent).toContain('核验状态 ' + verdict)
+    }
   })
   it('never attaches mismatched evidence to a fact or refusal', () => {
     expect(factCards({ ...turn, status: 'not_found' })).toEqual([])
@@ -269,7 +283,8 @@ describe('research workbench', () => {
   })
 })
 
-it('submits the selected disclosure date through the public streaming workbench', async () => {
+async function workbench(allowed_companies) {
+  runtime.value = null
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
   const requests = []
   vi.stubGlobal('fetch', async (path, options) => {
@@ -278,11 +293,47 @@ it('submits the selected disclosure date through the public streaming workbench'
       return new Response('event: stage\ndata: {"stage":"prepare"}\n\nevent: final\ndata: {"status":"not_found","answer":"未覆盖该期间","execution_trace":{"request_id":"fixture-run"}}\n\n')
     }
     if (path === '/v1/sessions') return Response.json(options.method === 'POST' ? { session_id: 's' } : [])
-    return Response.json({ public_demo_mode: true, allowed_companies: ['比亚迪股份有限公司'] })
+    return Response.json({ public_demo_mode: true, allowed_companies })
   })
   const { default: App } = await import('../src/App.vue')
   const node = mount(App, {})
   await vi.waitFor(() => expect(node.textContent).toContain('离线 · 确定性'))
+  return { node, requests }
+}
+
+it('preserves manual and explicit dates until reset and scopes defaults to one case', async () => {
+  const { node, requests } = await workbench()
+  const input = node.querySelector('.cutoff input')
+  const buttons = node.querySelectorAll('.case-strip section > button')
+  const pair = node.querySelectorAll('.date-pair button')
+  async function submit(button, date) {
+    const count = requests.length
+    button.click()
+    await nextTick()
+    await vi.waitFor(() => {
+      expect(requests).toHaveLength(count + 1)
+      expect(button.disabled).toBe(false)
+    })
+    expect(requests.at(-1).as_of_date).toBe(date)
+    expect(input.value).toBe(date || '')
+  }
+  await submit(buttons[0], '2025-03-25')
+  await submit(buttons[1], null)
+  input.value = '2025-03-24'
+  input.dispatchEvent(new Event('input'))
+  for (const button of buttons) await submit(button, '2025-03-24')
+  await submit(pair[1], '2025-03-25')
+  await submit(buttons[1], '2025-03-25')
+  await submit(pair[0], '2025-03-24')
+  node.querySelector('.titlebar button.qa-mode').click()
+  await nextTick()
+  expect(input.value).toBe('')
+  await submit(buttons[1], null)
+  await submit(buttons[0], '2025-03-25')
+})
+
+it('submits the selected disclosure date through the public streaming workbench', async () => {
+  const { node, requests } = await workbench(['比亚迪股份有限公司'])
   expect(node.textContent).not.toContain('上汽集团')
   node.querySelector('.date-pair button').click()
   await vi.waitFor(() => expect(node.textContent).toContain('fixture-run'))

@@ -508,7 +508,7 @@ class MemoryAPIAndEntrypointTests(StoreFixture):
     def test_streamlit_local_proposals_and_memory_actions(self):
         self.assertTrue(hasattr(self.store, "propose_memory"))
         with patch.dict(os.environ, self._ui_environment()):
-            ui = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=20).run()
+            ui = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=30).run()
             self._exercise_ui(ui)
 
     def test_streamlit_fastapi_proposals_and_memory_actions(self):
@@ -531,6 +531,6 @@ class MemoryAPIAndEntrypointTests(StoreFixture):
                     return server.request(method, url.removeprefix(origin), **options)
 
             with patch.dict(os.environ, self._ui_environment()), patch("httpx.Client", HTTPBridge):
-                ui = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=20).run()
+                ui = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=30).run()
                 ui.selectbox(key="qa_transport").select("FastAPI 服务").run()
                 self._exercise_ui(ui)

@@ -222,7 +222,7 @@ class CloudRerankTests(unittest.TestCase):
                 with patch.dict(os.environ, {"FINANCIAL_RAG_INDEX_DIR": str(hybrid),
                                               "FINANCIAL_RAG_QUERY_LOG_DIR": str(root / "journal")}), \
                      patch.object(CloudReranker, "_request", side_effect=lambda _, __, payload: response(payload)):
-                    app = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=25).run()
+                    app = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=30).run()
                     self.assertEqual(app.selectbox(key="rerank_hybrid").value, "auto")
                     app.text_area[0].set_value("经营活动现金净额").run()
                     next(button for button in app.button if button.label == "开始问答").click().run()

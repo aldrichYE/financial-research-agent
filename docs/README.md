@@ -1,6 +1,6 @@
 # 项目文档导航
 
-这个目录保存项目设计、实验、Demo 和面试准备材料。
+这个目录保存项目设计、实验和 Demo。
 
 ## 主线文档
 
@@ -10,9 +10,6 @@
 
 - [Vue 财报问答 V1.0](vue-qa-v1.md) 介绍前后端启动、会话、证据回读和联调。
 
-- [project_guide_project2.md](project_guide_project2.md)：原始项目指导。
-- [step_by_step_guide.md](step_by_step_guide.md)：阶段实践指南。
-- [todo.md](todo.md)：任务拆分和阶段规划。
 - [architecture.md](architecture.md)：系统架构、模块选型和关键设计。
 - [demo.md](demo.md)：Streamlit Demo 使用说明。
 
@@ -39,18 +36,3 @@
 - [金融财报问答入口](FINANCIAL_ANSWER_SERVICE.md)说明页面与生成 CLI 的共同接口、回答状态和固定题册。
 - [experiments/generation/README.md](experiments/generation/README.md)：生成评测索引。
 - [experiments/generation/badcase_analysis/report.md](experiments/generation/badcase_analysis/report.md)：生成 badcase 分析。
-
-## 参考项目学习
-
-- [ref_project/LEARNING_NOTES_DEEPDOC_RAG.md](ref_project/LEARNING_NOTES_DEEPDOC_RAG.md)：RAGFlow DeepDoc 学习记录。
-- [ref_project/LEARNING_NOTES_CHATCHAT_RAG.md](ref_project/LEARNING_NOTES_CHATCHAT_RAG.md)：Langchain-Chatchat RAG 学习记录。
-- [ref_project/LEARNING_NOTES_BM25_KNN.md](ref_project/LEARNING_NOTES_BM25_KNN.md)：BM25 + KNN 学习记录。
-- [ref_project/LEARNING_NOTES_QANYTHING_RETRIEVAL.md](ref_project/LEARNING_NOTES_QANYTHING_RETRIEVAL.md)：QAnything 检索学习记录。
-
-## 面试准备
-
-- [interview/high_frequency_questions.md](interview/high_frequency_questions.md)：围绕本项目的高频追问和回答要点。
-
-## 个人临时文档
-
-`record.md` 和 `tmp.md` 是个人记录文档，不作为正式项目产物整理，也不建议随最终项目提交。

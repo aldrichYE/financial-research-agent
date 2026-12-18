@@ -30,7 +30,8 @@ const badge = computed(
       not_found: '资料不足',
       error: '回答失败',
       interrupted: '未完成',
-      answered: props.turn.pipeline_trace_summary?.stages?.judge === 'executed' ? '已核验' : '无核验记录',
+      answered: ['verified', 'passed'].includes(props.turn.execution_trace?.verification_status)
+        ? '已核验' : props.turn.execution_trace?.verification_status === 'failed' ? '核验失败' : '已回答',
     })[props.turn.status] || '未核验',
 )
 // The ordered list supplies the number. Keep periods in years and decimals.

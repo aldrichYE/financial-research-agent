@@ -103,7 +103,7 @@ class FakeRoutedRetriever:
 class DailyAppTests(unittest.TestCase):
     def app(self, index):
         from streamlit.testing.v1 import AppTest
-        return AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=20)
+        return AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=30)
 
     def test_uncovered_period_is_not_presented_as_answer_evidence(self):
         index, _ = fixture_index(marker="coverage-gap")

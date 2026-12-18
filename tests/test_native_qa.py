@@ -236,6 +236,7 @@ class NativeQA(TestCase):
                 card = client.post("/v1/qa", json=payload).json()
                 self.assertEqual(card["clarification"]["plan_preview"], ["收入"])
                 self.assertEqual(card["clarification"]["prompt"], "执行吗？")
+                self.assertEqual(card["execution_trace"]["verification_status"], "unavailable")
                 payload.update(question="继续执行", expected_latest_turn_id=card["turn_id"])
                 payload.pop("as_of_date")
                 events = read_events(client.post("/v1/qa/stream", json=payload).text)
@@ -247,6 +248,7 @@ class NativeQA(TestCase):
                 self.assertEqual(final["usage"]["total_tokens"], 30)
                 self.assertEqual(len(final["pipeline_trace_summary"]["stages"]), 10)
                 self.assertNotIn("9999元", final["answer"])
+                self.assertEqual(final["execution_trace"]["verification_status"], "failed")
                 self.assertIn("90元", final["narrative"])
                 self.assertEqual("".join(e["text"] for k, e in events if k=="delta"), final["verified_answer"])
                 saved = client.get("/v1/sessions/"+sid).json()["turns"]

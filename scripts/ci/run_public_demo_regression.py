@@ -52,7 +52,11 @@ def check(client):
     assert diff["delta"] == "9840595" and diff["original"]["physical_page"] == 140
     assert diff["note"]["pages"] == [184] and "保证类质量保证" in diff["note"]["quote"]
     assert "9,840,595" in diff["note"]["quote"]
-    flow = ask(client, FLOW)
+    early = ask(client, FLOW, "2026-04-01")
+    assert early["status"] == "not_found" and not early["facts"] and not early["references"]
+    assert "尚未披露" in early["answer"]
+    flow = ask(client, FLOW, "2026-04-02")
+    assert ask(client, FLOW)["facts"] == flow["facts"]
     assert flow["status"] == "answered"
     expected = {"合并": "-27561161950.79", "母公司": "13562876417.14"}
     assert {f["scope"]: f["value"] for f in flow["facts"] if f["unit"] == "元"} == expected
@@ -63,6 +67,8 @@ def check(client):
     a, b, c, d = [Decimal(f["value"]) for f in ratio["facts"]]
     assert ((c/d-a/b)*100).quantize(Decimal(".01")) == Decimal("0.27")
     assert ratio["calculations"][-1]["computed_value"] == "0.27"
+    for part in ("6.5705%", "6.8453%", "未舍入"):
+        assert part in ratio["answer"] and any(part in calc["formula"] for calc in ratio["execution_trace"]["calculations"])
     missing = ask(client, FUTURE)
     assert missing["status"] == "not_found" and "未覆盖" in missing["answer"]
     assert not missing["references"] and not missing["context_references"]

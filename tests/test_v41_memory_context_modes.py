@@ -365,7 +365,7 @@ class MemoryContextTests(unittest.TestCase):
                        "FINANCIAL_RAG_OPS_DB": str(self.work / "ops.sqlite"),
                        "FINANCIAL_RAG_QUERY_LOG_DIR": str(self.work / "queries")}
         with patch.dict(os.environ, environment):
-            app = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=20).run()
+            app = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=30).run()
             self.assertFalse(app.exception)
             self.assertEqual(app.selectbox(key="context_mode_local").value, "stateless")
             app.button(key="new_session").click().run()

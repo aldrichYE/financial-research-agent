@@ -152,6 +152,7 @@ class GroundedAnswerTests(unittest.TestCase):
         result = generated(data, body)
         calc = result["calculations"][0]
         self.assertEqual(result["status"], "answered")
+        self.assertEqual(result["verification_status"], "verified")
         self.assertEqual(calc["computed_value"], "18.24")
         self.assertEqual(calc["result_unit"], "%")
         self.assertIn("121,598", calc["formula"])

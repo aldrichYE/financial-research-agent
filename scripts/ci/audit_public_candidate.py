@@ -12,11 +12,12 @@ from urllib.parse import unquote
 
 TAGS = {"v0.1.0", "v3.0", "v4.0", "v4.1", "v4.3"}
 OWNER = "1471064163@qq.com"
-HOME = b"/Users/" + b"apple/"
+# Match UTF-8 account names and escaped Windows separators, excluding <placeholders>.
+HOME = rb"""(?i)(?:[a-z]:(?:/|\\+)users[/\\]+|(?<![a-z0-9._:/-])/(?:users|home)/)[^/\\<>"\x00-\x1f]+[/\\]+"""
 LIMIT = 5 * 1024 * 1024
 CORE = ("README.md", "README_CN.md", "CHANGELOG.md", "ROADMAP.md", "OPERATIONS.md")
 PATTERNS = {
-    "home": re.compile(re.escape(HOME)),
+    "home": re.compile(HOME),
     "private_key": re.compile(rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"),
     "token": re.compile(rb"(?<![\w])(?:sk-(?:proj-)?[\w-]{16,}|gh[pousr]_[\w]{20,}|github_pat_[\w]{20,}"
                         rb"|(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[\w-]{35}|xox[baprs]-[\w-]{12,}"
@@ -174,7 +175,8 @@ def audit(root):
     refs = lines(root, "for-each-ref", "--format=%(refname)")
     allowed = {"refs/heads/main"} | {"refs/tags/" + tag for tag in TAGS}
     for ref in refs:
-        inspect(ref.encode(), ref, findings)
+        # A tag cannot start with '/', so retain the namespace's final slash.
+        inspect(ref.removeprefix("refs/tags").encode(), ref, findings)
     for ref in sorted(set(refs) - allowed):
         findings.append(dict(kind="unexpected_ref", location=ref))
     if "refs/heads/main" not in refs or lines(root, "branch", "--show-current") != ["main"]:

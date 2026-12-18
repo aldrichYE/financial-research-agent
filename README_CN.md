@@ -51,7 +51,7 @@ flowchart TD
 |---|---|
 |2026-12-06 混合检索与在线模型|严格通过主集 **23/24**、独立未见集 **7/8**。留出集 7 道可答题的最终上下文命中由纯 BM25 **5/7** 提高到混合检索 **6/7**。|
 |2026-12-13 压力题，BM25 关闭补检|压力题 **17/24**，另组复杂投研题严格审阅 **0/6**。|
-|当前本地离线回归，Python 3.12 与 Node 22|pytest **827 通过、40 跳过**，Vitest **23 通过、0 跳过**，生产构建通过。[离线四案例](scripts/ci/run_public_demo_regression.py) **4/4**。跳过项涉及可选解析依赖、可选工具 `git-filter-repo`、样本、原 PDF 与完整索引。|
+|当前本地离线回归，Python 3.12 与 Node 22|pytest **835 通过、41 跳过**，Vitest **25 通过、0 跳过**，生产构建通过。[离线四案例](scripts/ci/run_public_demo_regression.py) **4/4**。跳过项涉及可选解析依赖、可选工具 `git-filter-repo`、样本、原 PDF 与完整索引。|
 
 长安汽车 2023 年营收金额正确，引文在 p.91，冻结标准要求 p.6，保留严格判错。复杂投研 **0/6** 说明多项需求完整交付与解释依据仍需逐项验证。当前离线测试覆盖证据、计算和拒答，本轮未验收在线生成与原生研究助手质量。
 
@@ -69,7 +69,7 @@ flowchart TD
 
 ## MCP、Execution Trace 与安全护栏
 
-- [6 个只读 MCP 工具](docs/MCP_INTEGRATION.md)覆盖库范围、查数、原文、问答、版本差异和分析。执行记录展示请求与快照标识、阶段、DAG 节点、引用和模型调用。SQL 命中只统计实际采用的观测，`unavailable` 表示未采集，不能当成零。
+- [6 个只读 MCP 工具](docs/MCP_INTEGRATION.md)覆盖库范围、查数、原文、问答、版本差异和分析。执行记录展示请求总耗时（`elapsed_ms`，单位为毫秒）、请求与快照标识、阶段、DAG 节点、引用和模型调用。回答状态 `answer_status` 与核验状态 `verification_status` 分开记录。未执行核验时，`verification_status` 为 `unavailable`。SQL 命中只统计实际采用的观测，`unavailable` 表示未采集，不能当成零。
 - `allowed_companies` 前置过滤 BM25 文档、SQL 行与图节点，隔离缓存。发行人元数据必须可信。Prompt Injection 规则可能漏掉改写指令，也可能误拦引用攻击样本的文本。
 - 公网演示模式由服务端强制离线、禁止写库，以 HttpOnly Cookie 隔离访客。[ROUTE_AUTH_POLICY](src/financial_report_rag/service/api.py)登记 **59 个方法与路径组合**，门禁检查遗漏和冗余。对外服务仍需 TLS、鉴权与网关限流。
 

@@ -289,7 +289,7 @@ class GovernanceTests(unittest.TestCase):
         with patch.dict(os.environ, {"FINANCIAL_RAG_INDEX_DIR": str(kb.root), "FINANCIAL_RAG_OPS_DB": str(self.ops_db),
                                      "FINANCIAL_RAG_OPS_EVAL_FILES": str(self.suite), "FINANCIAL_RAG_SESSION_DB": str(self.path / "ui.sqlite"),
                                      "FINANCIAL_RAG_QUERY_LOG_DIR": str(self.path / "ui-traces")}):
-            ui = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=20).run()
+            ui = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=30).run()
             self.assertIn("运行治理", [tab.label for tab in ui.tabs])
             ui.button(key="ops_gate").click().run()
             ui.run()

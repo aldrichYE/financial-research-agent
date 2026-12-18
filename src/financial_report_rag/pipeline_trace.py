@@ -273,6 +273,8 @@ def build_pipeline_trace(*, query, requested_type, actual_type, identity, questi
     judge_started = time.perf_counter()
     runtime = {"status": result.get("status"), "has_error": bool(err), "citation_anchored": citation_anchored,
                "has_missing": bool(result.get("missing")), "offline_benchmark": None}
+    if "verification_status" in result:
+        runtime["verification_status"] = result["verification_status"]
     judge_ms = (time.perf_counter() - judge_started) * 1000
     stages = [
         _node("prepare", "executed" if "coverage" in observed else "error", "prepare.coverage.v1",

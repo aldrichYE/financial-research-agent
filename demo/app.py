@@ -35,7 +35,6 @@ from research.workspace import coverage_html, render_analysis, sidebar_brand  # 
 from financial_report_rag.analysis.engine import annual_catalog  # noqa: E402
 from financial_report_rag.evaluation.feedback_loop import TRIAGE_CATEGORIES, FeedbackStore  # noqa: E402
 from financial_report_rag.facts.query_plan import METRIC_LABELS  # noqa: E402
-from financial_report_rag.facts.version_diff import diff_kb_snapshots, scan_snapshot_restatements  # noqa: E402
 from financial_report_rag.governance.runtime import OpsRuntime  # noqa: E402
 from financial_report_rag.generation.answer_service import FLASH_BASE_URL, answer_question, default_deepseek_model  # noqa: E402
 from financial_report_rag.generation.llm_client import DEFAULT_MAX_TOKENS, OpenAIChatClient, OpenAIChatConfig  # noqa: E402
@@ -712,10 +711,12 @@ def _render_kb_diff(*, kb=None, api=None, versions=None):
                     payload["base_kb_version"] = base_version
                 diff_result = api("POST", "/v1/kb/diff", **payload)
             elif mode == "restatement_scan":
+                from financial_report_rag.facts.version_diff import scan_snapshot_restatements
                 diff_result = scan_snapshot_restatements(
                     kb.root, kb_version=target_version, with_analysis=with_analysis, dry_run=dry_run,
                 )
             else:
+                from financial_report_rag.facts.version_diff import diff_kb_snapshots
                 diff_result = diff_kb_snapshots(
                     kb.root, base_kb_version=base_version, target_kb_version=target_version,
                     with_analysis=with_analysis, dry_run=dry_run,

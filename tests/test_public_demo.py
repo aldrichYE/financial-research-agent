@@ -29,6 +29,21 @@ def test_real_demo(tmp_path):
         check(client)
 
 
+def test_trace_verdict(tmp_path):
+    with TestClient(app_at(tmp_path)) as client:
+        for date, status in (("2026-04-01", "not_found"), ("2026-04-02", "answered")):
+            trace = ask(client, FLOW, date)["execution_trace"]
+            assert trace["answer_status"] == status
+            assert trace["verification_status"] == "unavailable"
+            assert trace["elapsed_ms"] > 0
+            assert trace["elapsed_ms"] == round(trace["elapsed_ms"], 3)
+    for passed in (True, False):
+        judge = dict(status="executed", output=dict(strict_pass=passed))
+        assert api._verification_status(judge) == ("passed" if passed else "failed")
+        judge["status"] = "skipped"
+        assert api._verification_status(judge) == "unavailable"
+
+
 def test_isolation(tmp_path, monkeypatch):
     monkeypatch.setenv("FINANCIAL_RAG_ALLOWED_COMPANIES", "比亚迪")
     with TestClient(app_at(tmp_path)) as client:

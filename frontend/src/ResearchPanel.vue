@@ -4,6 +4,9 @@ import { factCards, formatted, stages } from './answer'
 
 const props = defineProps({ turn: Object })
 const trace = computed(() => props.turn.execution_trace)
+// Older sessions copied the answer status into the verification field.
+const verdict = computed(() => ['passed', 'verified', 'failed'].includes(trace.value?.verification_status)
+  ? trace.value.verification_status : 'unavailable')
 const cards = computed(() => factCards(props.turn))
 defineEmits(['choose'])
 </script>
@@ -30,7 +33,8 @@ defineEmits(['choose'])
     </details>
     <details v-if="trace" class="execution">
       <summary>Execution Trace · 执行记录</summary>
-      <p>{{ trace.qa_mode }} / {{ trace.branch }} · {{ trace.verification_status }}</p>
+      <p>{{ trace.qa_mode }} / {{ trace.branch }} · 总耗时 {{ typeof trace.elapsed_ms === 'number' ? trace.elapsed_ms + ' ms' : 'unavailable' }}</p>
+      <p>回答状态 {{ trace.answer_status ?? turn.status ?? 'unavailable' }} · 核验状态 {{ verdict }}</p>
       <p>截止日 {{ trace.as_of_date || '不限' }} · {{ trace.kb_version_id }}</p>
       <div v-for="(step, key) in trace.stages" :key="key" class="fl apart">
         <span>{{ stages[key] || key }} · {{ step.status }}</span>

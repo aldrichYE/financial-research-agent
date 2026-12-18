@@ -2,7 +2,7 @@
 
 ## 实验目标
 
-根据 `docs/project_guide_project2.md` 第一周第 3 步，完成以下内容：
+本次实验验证以下索引构建步骤。
 
 - 使用 `BAAI/bge-large-zh-v1.5` 编码 chunk。
 - 使用 FAISS 构建三类索引：`Flat`、`IVF`、`HNSW`。
@@ -33,7 +33,7 @@ src/financial_report_rag/retrieval/vector_store.py
 ## 本次运行命令
 
 ```bash
-cd <LOCAL_HOME>/Documents/Recommendation/project/ProjectSet/financial_research_assistant
+cd "$(git rev-parse --show-toplevel)"
 
 .venv-brew/bin/python scripts/retrieval/build_faiss_index.py \
   --chunks data/processed/chunks/chunks_deepdoc_sample.jsonl \

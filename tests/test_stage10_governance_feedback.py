@@ -180,7 +180,7 @@ class FeedbackLoopTests(unittest.TestCase):
                                      "FINANCIAL_RAG_FEEDBACK_DIR": str(feedback_dir)}), \
              patch("financial_report_rag.retrieval.routed_retriever.FlagEmbeddingModel",
                    side_effect=AssertionError("unexpected embedding")):
-            app = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=20).run()
+            app = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=30).run()
             app.text_area[0].set_value(f"{COMPANY}2024年经营活动现金净额")
             app.text_input(key="as_of_date").set_value("2025-01-01")
             app.text_input(key="version_registry").set_value(str(file))

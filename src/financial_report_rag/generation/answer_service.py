@@ -458,6 +458,7 @@ def _apply_grounded_answer(result, data, query, sources, references, *, verify_f
         raise ValueError("缺口须为文字说明")
     gaps = [gap.strip() for gap in missing if gap.strip()]
     verified_refs = set()
+    rejected = False
     verifier = CitationVerifier(sources, references)
     handlers = (
         ("facts", "原文事实", _ground_fact),
@@ -475,10 +476,13 @@ def _apply_grounded_answer(result, data, query, sources, references, *, verify_f
                 if key == "facts" and verify_fact_metadata is not None:
                     grounded = verify_fact_metadata(grounded)
             except ValueError as exc:
+                rejected = True
                 gaps.append(f"{label}未获核验。{exc}。")
                 continue
             result[key].append(grounded)
             verified_refs.update(refs)
+    if rejected or verified_refs:
+        result["verification_status"] = "failed" if rejected else "verified"
     if data["status"] in {"partial", "insufficient"} and not gaps:
         gaps.append("已发送资料未能覆盖问题的全部要求。")
     if not verified_refs and not gaps:

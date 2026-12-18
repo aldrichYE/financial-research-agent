@@ -56,11 +56,11 @@ def run_audit(root, status):
 
 
 def test_manifest():
-    assert len(PRUNE) == len(set(PRUNE)) == 23
+    assert len(PRUNE) == len(set(PRUNE)) == 34
     # The same test suite must run in both the source and the cleaned export.
     present = {p for p in PRUNE if (ROOT / p).is_file()}
     assert not present or present == set(PRUNE)
-    assert all(p.startswith("docs/experiments/") and not set("*?[]:").intersection(p) for p in PRUNE)
+    assert all(exporter.valid_path(p) and not set("*?[]:").intersection(p) for p in PRUNE)
     if present:
         assert sum((ROOT / p).stat().st_size for p in present) > 25 * 1024**2
     assert (ROOT / "docs/experiments/generation/details/routed_v17_deepseek_full_judge/details.json").is_file()
@@ -160,5 +160,68 @@ def test_local_and_internal_addresses():
 def test_links_after_pruning():
     docs = [ROOT / name for name in audit.CORE] + list((ROOT / "docs").rglob("*.md"))
     findings = []
-    audit.links(ROOT, docs, findings, excluded={ROOT / p for p in PRUNE})
+    audit.links(ROOT, docs, findings)
+    excluded = {ROOT / p for p in PRUNE}
+    audit.links(ROOT, [p for p in docs if p not in excluded], findings, excluded=excluded)
     assert not findings
+
+
+def test_exact_docs_paths():
+    for path in ("docs/a.md", "docs/interview/example.md", "docs/experiments/s/report.json"):
+        assert exporter.valid_path(path)
+    for path in ("docs/../a.md", "docs/a..b.md", "docs/*.md", "docs/a?.md", "docs/[ab].md",
+                 "src/a.md", "/docs/a.md", "docs//a.md", "docs/test.json"):
+        assert not exporter.valid_path(path)
+
+
+HOMES = [b"/Users/" + b"linsh/", b"/home/" + b"alice/",
+         b"C:\\Users\\" + b"Test User\\", b"d:/Users/" + b"apple/",
+         b"D:\\\\Users\\\\" + b"bob\\\\"]
+
+
+def with_private_history(repo, home):
+    append(repo, home + b"message", {"history": b"\x00" + home + b"old", PRUNE[-1]: b"private"})
+    append(repo, b"clean", {"history": b"clean", "latest": home + b"now"})
+    git(repo, "read-tree", "-m", "-u", "HEAD")
+    git(repo, "-c", "user.name=Tester", "-c", "user.email=example@example.org",
+        "tag", "-a", "v4.3", "-m", (home + b"tag").decode())
+
+
+@pytest.mark.parametrize("home", HOMES)
+def test_home_locations(repo, home):
+    with_private_history(repo, home)
+    locations = [f["location"] for f in audit.audit(repo)["findings"] if f["kind"] == "home"]
+    assert "latest" in locations
+    assert any(loc.startswith("blob ") and loc.endswith(" history") for loc in locations)
+    assert any(loc.startswith("commit ") for loc in locations)
+    assert any(loc.startswith("tag ") for loc in locations)
+
+
+def test_home_refs_and_placeholders(repo):
+    ref = "refs/tags/home/" + "alice/file"
+    git(repo, "update-ref", ref, "HEAD")
+    assert dict(kind="home", location=ref) in audit.audit(repo)["findings"]
+    findings = []
+    audit.inspect(b"<LOCAL_HOME>/ /Users/<user>/ /home/<name>/ C:\\Users\\<user>\\", "examples", findings)
+    urls = b"https://github.com/users/foo/bar https://example.com/home/page/test /api/users/123/"
+    audit.inspect(urls, "url_probe", findings)
+    assert not findings
+    assert audit.PATTERNS["home"].sub(b"<LOCAL_HOME>/", urls) == urls
+    for home in HOMES:
+        for prefix in (b"", b"\n", b" ", b"\t", b'"', b"'", b"=", b"\x00"):
+            probe = prefix + home + b"file"
+            assert audit.PATTERNS["home"].sub(b"<LOCAL_HOME>/", probe) == prefix + b"<LOCAL_HOME>/file"
+
+
+@pytest.mark.skipif(not TOOL, reason="Set GIT_FILTER_REPO to a git-filter-repo executable")
+def test_cross_platform_export(repo, tmp_path):
+    with_private_history(repo, b" ".join(h + b"test" for h in HOMES) + b" ")
+    target = tmp_path / "clean"
+    exporter.export(repo, target, Path(TOOL), "main")
+    expected = b"<LOCAL_HOME>/test " * len(HOMES)
+    assert git(target, "show", "HEAD~1:history") == b"\x00" + expected + b"old"
+    assert git(target, "show", "HEAD:latest") == expected + b"now"
+    assert expected + b"message" in git(target, "log", "--format=%B")
+    assert expected + b"tag" in git(target, "cat-file", "tag", "v4.3")
+    assert not git(target, "log", "--all", "--", PRUNE[-1])
+    assert not audit.audit(target)["findings"]

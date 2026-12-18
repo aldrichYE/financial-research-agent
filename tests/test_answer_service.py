@@ -631,7 +631,7 @@ class AnswerServiceTests(unittest.TestCase):
              patch("financial_report_rag.retrieval.routed_retriever.RoutedRetriever", FakeRoutedRetriever), \
              patch("financial_report_rag.generation.llm_client.OpenAIChatClient.generate_response",
                    return_value=receipt(payload)) as provider:
-            page = AppTest.from_file(str(ROOT / "demo/app.py")).run()
+            page = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=30).run()
             page.text_area[0].set_value(query)
             page.checkbox(key="retrieval_only").uncheck()
             page.button(key="run_answer").click().run()

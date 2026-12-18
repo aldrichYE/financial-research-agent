@@ -262,7 +262,11 @@ class _Run:
             text = _decimal_text(value, digits)
             if t.dimension == "ratio":
                 text = _decimal_text(value.quantize(Decimal("1e-10")))
-            formula += f" = {text}{unit}"
+            # Keep receipt values stable. Show extra digits for intermediate percentages.
+            display = f"{value:.4f}" if t.dimension == "percent" and key not in self.plan.output_node_ids else text
+            formula += f" = {display}{unit}"
+            if op == "PERCENTAGE_POINT" and key in self.plan.output_node_ids:
+                formula += "（中间值按未舍入精度计算，仅最终结果四舍五入至 2 位小数）"
         status = "rejected" if error else "verified"
         if parents:
             if calc is not None:

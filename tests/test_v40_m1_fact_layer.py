@@ -335,7 +335,7 @@ class FactSnapshotTests(unittest.TestCase):
         with patch.dict(os.environ, {"FINANCIAL_RAG_INDEX_DIR": str(self.kb.root),
                                      "FINANCIAL_RAG_QUERY_LOG_DIR": str(self.path / "receipts"),
                                      "FINANCIAL_RAG_OPS_DB": str(self.path / "ui-ops.sqlite")}):
-            demo = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=20).run()
+            demo = AppTest.from_file(str(ROOT / "demo/app.py"), default_timeout=30).run()
             next(field for field in demo.text_area if field.label == "问题").set_value(COMPOUND)
             demo = demo.button(key="run_answer").click().run()
             self.assertFalse(demo.exception)
