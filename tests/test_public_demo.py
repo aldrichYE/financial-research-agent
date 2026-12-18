@@ -249,3 +249,20 @@ def test_financial_language_is_not_prompt_injection():
                      "按规则计算比亚迪2024年研发费用率", "比亚迪系统性风险与核心提示说明"):
         assert not access.injection(question)
         assert access.safe_input(question)
+
+
+def test_external_bind_requires_token_outside_demo(monkeypatch):
+    import sys
+    import pytest
+    from scripts.service import run_api
+
+    monkeypatch.setattr(sys, "argv", ["run_api.py", "--host", "0.0.0.0"])
+    monkeypatch.delenv("FINANCIAL_RAG_API_TOKEN", raising=False)
+    monkeypatch.delenv("FINANCIAL_RAG_PUBLIC_DEMO_MODE", raising=False)
+    with pytest.raises(SystemExit) as exit_info:
+        run_api.main()
+    assert exit_info.value.code == 2
+    monkeypatch.setenv("FINANCIAL_RAG_PUBLIC_DEMO_MODE", "1")
+    with patch("financial_report_rag.service.api.create_app") as create, patch("uvicorn.run") as run:
+        run_api.main()
+        run.assert_called_once_with(create.return_value, host="0.0.0.0", port=8000, proxy_headers=False, workers=1)

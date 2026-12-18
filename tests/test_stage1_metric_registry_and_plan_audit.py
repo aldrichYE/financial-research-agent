@@ -26,7 +26,7 @@ class RegistryTests(unittest.TestCase):
     def test_import_without_retrieval_preload(self):
         result = subprocess.run(
             [sys.executable, "-B", "-c", "import financial_report_rag.facts.query_plan"],
-            cwd=ROOT, capture_output=True, text=True, timeout=30,
+            cwd=ROOT / "src", capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 

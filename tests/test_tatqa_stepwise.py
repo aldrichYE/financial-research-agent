@@ -189,7 +189,7 @@ class StepwiseTests(unittest.TestCase):
                 assert globals()[name] is getattr(getattr(package, module_name), name)
             assert not hasattr(package, "unknown_export")
         """)
-        subprocess.run([sys.executable, "-B", "-c", script], check=True)
+        subprocess.run([sys.executable, "-B", "-c", script], cwd=ROOT / "src", check=True)
 
     def test_legacy_text_client_with_injected_transport(self):
         import httpx

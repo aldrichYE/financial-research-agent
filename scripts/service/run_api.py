@@ -31,7 +31,7 @@ def main():
     parser.add_argument("--rate-limit-per-minute", type=int, default=120)
     args = parser.parse_args()
     token = os.getenv("FINANCIAL_RAG_API_TOKEN", "").strip()
-    if not token and not is_loopback(args.host):
+    if not token and not is_loopback(args.host) and os.getenv("FINANCIAL_RAG_PUBLIC_DEMO_MODE") != "1":
         parser.error("非回环监听需要设置 FINANCIAL_RAG_API_TOKEN。")
 
     import uvicorn

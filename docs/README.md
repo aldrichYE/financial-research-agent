@@ -4,6 +4,8 @@
 
 ## 主线文档
 
+- [技术演进](PROJECT_EVOLUTION.md)、[MCP 接入](MCP_INTEGRATION.md)与[建库运维手册](../OPERATIONS.md)。
+
 - [离线投研工作台](public-demo.md) 介绍演示快照、重述核对、权限和离线验收。
 
 - [Vue 财报问答 V1.0](vue-qa-v1.md) 介绍前后端启动、会话、证据回读和联调。
@@ -22,7 +24,7 @@
 ## MinerU 候选
 
 - [4.2.3 本地 Standard 接入](MINERU4_LOCAL_20261117.md)记录本地模型解析、4.x 续表/页码映射、候选索引与逐题对照。
-- 当前入口见 [本地 MinerU 4.x 解析、切片与候选建库](../README.md#本地-mineru-4x-解析切片与候选建库)。
+- 当前入口见 [本地 MinerU 4.x 解析、切片与候选建库](../OPERATIONS.md#本地-mineru-4x-解析切片与候选建库)。
 - 3.x 的[解析接入](MINERU_INGESTION_20261116.md)和[候选索引验证](MINERU_CANDIDATE_20261117.md)保留为历史记录。
 
 ## 实验与评测
