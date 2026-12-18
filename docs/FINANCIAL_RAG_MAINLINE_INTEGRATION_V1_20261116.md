@@ -1,12 +1,14 @@
 # FINANCIAL_RAG_MAINLINE_INTEGRATION_V1 — 2026-11-16 交付报告
 
+> 文中 `../data/processed/` 路径指向未随仓库分发的本地实验产物。
+
 > 这是历史运行记录。报告中的开发机路径和本地验证产物需按各自环境配置。
 
 本次集成已在主项目正式入口完成真实入库、检索和来源回读；暂停时发现的两处父页扩展兼容问题已修复。最终 112 项相关测试全部通过，固定 20 题回归通过。范围仍限于已审核的单页两列键值表，没有扩展剩余十题表型。
 
 仓库为 `.`；分支 `main`，HEAD `9aa17cfc5bc6add1d6abc426a00aec360d16c25d`。仓库及相关父目录未发现磁盘版 AGENTS.md，遵守用户提供的禁止批量删除指令。任务开始时无已跟踪文件改动；原有未跟踪 `.venv-docling/`、`learning` 链接及 `work/` 均保留。暂停后核对 HEAD 与工作区延续一致。未删除、reset、clean、commit、push 或部署。
 
-正式源码差异：[完整补丁（含新增源码与测试）](../data/processed/mainline_integration_20261116T1700/final_validation/source_changes.patch)；[逐文件 SHA256 与状态清单](../data/processed/mainline_integration_20261116T1700/final_validation/source_changes.json)。此补丁不把历史实验、模型资源或索引打包为业务代码。
+正式源码差异：完整补丁（含新增源码与测试） `../data/processed/mainline_integration_20261116T1700/final_validation/source_changes.patch`；逐文件 SHA256 与状态清单 `../data/processed/mainline_integration_20261116T1700/final_validation/source_changes.json`。此补丁不把历史实验、模型资源或索引打包为业务代码。
 
 **正式模块与调用位置**
 
@@ -93,9 +95,9 @@ search_hybrid 或 RoutedRetriever → 原有召回/融合/父页流程
 | `#/tables/23` | 上述采购金额占比 | 15.31% | %；年度采购总额 |
 | `#/tables/23` | 关联方采购金额占比 | 1.15% | %；年度采购总额 |
 
-金额保留源值与 Decimal 精度，不擅自换算；单独的“元”不自动推断 CNY。0.00% 保留为明确零值，空白不当作零。相较最终严格实验，数字/单位/复合单位/期间校验未降低；[严格规则 AST 对比证据](../data/processed/mainline_integration_20261116T1700/resume_native_validation/strict_rule_audit.json)记录了 10 项原生校验函数/常量及 6 项事实函数的一致性，正式可发布校验还增加单位语义和单元格一致性检查。
+金额保留源值与 Decimal 精度，不擅自换算；单独的“元”不自动推断 CNY。0.00% 保留为明确零值，空白不当作零。相较最终严格实验，数字/单位/复合单位/期间校验未降低；严格规则 AST 对比证据 `../data/processed/mainline_integration_20261116T1700/resume_native_validation/strict_rule_audit.json`记录了 10 项原生校验函数/常量及 6 项事实函数的一致性，正式可发布校验还增加单位语义和单元格一致性检查。
 
-交付索引为 [index_verified](../data/processed/mainline_integration_20261116T1700/index_verified)，6,746 条 metadata/向量，其中保留旧 B 6,744 条，加两个正式事实块。首次正式构建真实编码两块；随后正式入口复验复用了全部 6,746 条已核验向量。原索引仍在 [首次真实编码索引](../data/processed/mainline_integration_20261116T1700/index)。登记页域内另外 208 个表对象进入待审（198 个形状不支持、7 个非数值或实际表头、2 个缺失单元格、1 个合并单元格）；这个数量仅对应本次登记文档页域。
+交付索引为 `../data/processed/mainline_integration_20261116T1700/index_verified`，6,746 条 metadata/向量，其中保留旧 B 6,744 条，加两个正式事实块。首次正式构建真实编码两块；随后正式入口复验复用了全部 6,746 条已核验向量。原索引仍在 首次真实编码索引 `../data/processed/mainline_integration_20261116T1700/index`。登记页域内另外 208 个表对象进入待审（198 个形状不支持、7 个非数值或实际表头、2 个缺失单元格、1 个合并单元格）；这个数量仅对应本次登记文档页域。
 
 **最终测试**
 
@@ -103,13 +105,13 @@ search_hybrid 或 RoutedRetriever → 原有召回/融合/父页流程
 
 | 测试文件 | 数量 | 退出码 | 执行记录 |
 |---|---:|---:|---|
-| [test_native_tables.py](../tests/test_native_tables.py) | 20 | 0 | [native.command.json](../data/processed/mainline_integration_20261116T1700/resume_native_validation/native.command.json) |
-| [test_table_facts.py](../tests/test_table_facts.py) | 19 | 0 | [facts.command.json](../data/processed/mainline_integration_20261116T1700/resume_native_validation/facts.command.json) |
-| [test_table_pipeline.py](../tests/test_table_pipeline.py) | 11 | 0 | [pipeline.command.json](../data/processed/mainline_integration_20261116T1700/resume_native_validation/pipeline.command.json) |
-| [test_embedding_cache.py](../tests/test_embedding_cache.py) | 10 | 0 | [test_embedding_cache.py.command.json](../data/processed/mainline_integration_20261116T1700/resume_index_validation/test_embedding_cache.py.command.json) |
-| [test_index_integration.py](../tests/test_index_integration.py) | 9 | 0 | [test_index_integration.py.command.json](../data/processed/mainline_integration_20261116T1700/resume_index_validation/test_index_integration.py.command.json) |
-| [test_context_evidence.py](../tests/test_context_evidence.py) | 31 | 0 | [context_tests_final_20261116T095133973558Z.json](../data/processed/mainline_integration_20261116T1700/resume_context_validation/context_tests_final_20261116T095133973558Z.json) |
-| [test_table_regression.py](../tests/test_table_regression.py) | 12 | 0 | [execution.json](../data/processed/mainline_integration_20261116T1700/resume_evaluator_validation/execution.json) |
+| [test_native_tables.py](../tests/test_native_tables.py) | 20 | 0 | `../data/processed/mainline_integration_20261116T1700/resume_native_validation/native.command.json` |
+| [test_table_facts.py](../tests/test_table_facts.py) | 19 | 0 | `../data/processed/mainline_integration_20261116T1700/resume_native_validation/facts.command.json` |
+| [test_table_pipeline.py](../tests/test_table_pipeline.py) | 11 | 0 | `../data/processed/mainline_integration_20261116T1700/resume_native_validation/pipeline.command.json` |
+| [test_embedding_cache.py](../tests/test_embedding_cache.py) | 10 | 0 | `../data/processed/mainline_integration_20261116T1700/resume_index_validation/test_embedding_cache.py.command.json` |
+| [test_index_integration.py](../tests/test_index_integration.py) | 9 | 0 | `../data/processed/mainline_integration_20261116T1700/resume_index_validation/test_index_integration.py.command.json` |
+| [test_context_evidence.py](../tests/test_context_evidence.py) | 31 | 0 | `../data/processed/mainline_integration_20261116T1700/resume_context_validation/context_tests_final_20261116T095133973558Z.json` |
+| [test_table_regression.py](../tests/test_table_regression.py) | 12 | 0 | `../data/processed/mainline_integration_20261116T1700/resume_evaluator_validation/execution.json` |
 
 其中 105 项是合成来源、Mock 或流程/配置契约测试，7 项读取同两张真实表或已完成真实编码的索引。模型服务验收独立列在下文：实际请求与实际索引回读不以 Mock 替代。另 7 个正式 CLI 的 --help 与 27 个 Python 文件 AST 检查通过，git diff --check 通过。未重跑原项目全量 120 题生成/reranker 评测，也未宣称本轮验证了最终回答质量。
 
@@ -167,7 +169,7 @@ cd .
 
 主案例客户/供应商两块在 Top1/Top2，六个 fact_id 均保留；回读到两张表各自的 `[0,1,2]` 行。最终上下文 4088 tokens，包括引用包装；20 题无来源解析错误。正式上下文预算包含引用头，而历史 B/D2 context 指标沿用已保存的 plain-join 口径；本次未改历史结果，这一包装差异已在回归报告标记。
 
-[完整逐题结果](../data/processed/mainline_integration_20261116T1700/final_regression.json)；[最终命令、退出码及源码冻结记录](../data/processed/mainline_integration_20261116T1700/final_regression_execution.json)；[运行日志](../data/processed/mainline_integration_20261116T1700/final_regression.log)。退出码 0；评测内部耗时 19.134 秒。
+完整逐题结果 `../data/processed/mainline_integration_20261116T1700/final_regression.json`；最终命令、退出码及源码冻结记录 `../data/processed/mainline_integration_20261116T1700/final_regression_execution.json`；运行日志 `../data/processed/mainline_integration_20261116T1700/final_regression.log`。退出码 0；评测内部耗时 19.134 秒。
 
 ```bash
 ./.venv/bin/python -B ./scripts/evaluation/evaluate_table_integration.py --index-dir ./data/processed/mainline_integration_20261116T1700/index_verified --questions ./learning/llm_chunking_f01/runs/20261116T104816362934/evaluation/development_questions.v1.jsonl ./learning/llm_chunking_f01/runs/20261116T104816362934/evaluation/holdout_questions.v1.jsonl --labels ./learning/docling_f01/runs/D2_20261116T060906316613Z/regression_assessment.json --query-cache ./learning/llm_chunking_f01/runs/20261116T104816362934/query_vectors --frozen-config ./learning/llm_chunking_f01/runs/20261116T104816362934/baseline_audit.json --baseline-b-index ./learning/llm_chunking_f01/runs/20261116T104816362934/index_B_full --baseline-d2-index ./learning/docling_f01/runs/D2_20261116T060906316613Z/index_B_D2 --baseline-regression ./learning/docling_f01/runs/D2_20261116T060906316613Z/regression --tokenizer ./learning/docling_f01/assets/qwen3_embedding_06b_tokenizer/tokenizer.json --native-manifest ./data/processed/mainline_integration_20261116T1700/index_verified/evidence_manifest.json --output ./data/processed/mainline_integration_20261116T1700/final_regression.json
@@ -184,7 +186,7 @@ cd .
 | 最终 20 题离线回归 | 0 | 0 | 0 | 评测 19.134 秒；使用 20 条原 query 缓存 |
 | 本任务可见累计 | 3 | 4 | 470 | 所有生成模型与 reranker 推理调用为 0 |
 
-恢复后最终真实搜索经正式 search_hybrid.py 入口完成，六个原始值和六个 fact_id 全部出现，上下文 1033 tokens，skipped 为空。[实际请求与命令 receipt](../data/processed/mainline_integration_20261116T1700/final_validation/live_search_execution.json)；[完整检索上下文与来源](../data/processed/mainline_integration_20261116T1700/final_validation/live_search.json)。模型返回的 prompt tokens 与本地上下文 token 预算计数是不同指标，未相加混用。
+恢复后最终真实搜索经正式 search_hybrid.py 入口完成，六个原始值和六个 fact_id 全部出现，上下文 1033 tokens，skipped 为空。实际请求与命令 receipt `../data/processed/mainline_integration_20261116T1700/final_validation/live_search_execution.json`；完整检索上下文与来源 `../data/processed/mainline_integration_20261116T1700/final_validation/live_search.json`。模型返回的 prompt tokens 与本地上下文 token 预算计数是不同指标，未相加混用。
 
 ```bash
 ./.venv/bin/python -B ./scripts/retrieval/search_hybrid.py --index-dir ./data/processed/mainline_integration_20261116T1700/index_verified --query '比亚迪2025年向前五名客户销售和前五名供应商采购的金额、占比以及关联方占比是多少？' --vector-weight 0.6 --bm25-weight 0.4 --with-context --context-token-budget 4096

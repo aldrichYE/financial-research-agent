@@ -1,0 +1,30 @@
+# 仅供独立公开副本使用。每行一个精确文件名，保留所有报告、失败分析和复算脚本。
+# 36 项中保留 13 项：prompt_v2 的两组 badcase、旧上下文对照、risk_control 生成与评判，
+# GPT54mini 和 V17 DeepSeek 全量生成与评判、3 份 retrieval_eval 与 FAISS 对照。
+# 下列 3 次试跑已有 smoke/report.md、smoke_dry_run_report.md 和 subset_report.md。
+docs/experiments/generation/details/smoke/details.json
+docs/experiments/generation/details/summary_evidence_pack_deepseek/smoke_dry_run_details.json
+docs/experiments/generation/details/summary_evidence_pack_deepseek/subset_details.json
+# 01–05 基线与父文档，06–13 路由、实体及改写，14 三种粗到细，15–18 槽位与子主题。
+# 20 份逐题候选见各目录 report.md 的汇总及 rerank/badcase_analysis.md 的失败分析。
+# 报告中的原始路径是文字记录，evaluate_compare_coarse_to_fine.py 将 14 路径用作输出。
+docs/experiments/rerank/01_vector_top20_rerank_top5/details.json
+docs/experiments/rerank/02_hybrid_top20_rerank_top5/details.json
+docs/experiments/rerank/03_hybrid_parent_page_threshold/details.json
+docs/experiments/rerank/04_hybrid_rerank_parent_page_after/details.json
+docs/experiments/rerank/05_hybrid_rerank_parent_window1_after/details.json
+docs/experiments/rerank/06_routed_retrieval/details.json
+docs/experiments/rerank/07_compare_entity_recall/details.json
+docs/experiments/rerank/08_compare_llm_query_rewrite/details.json
+docs/experiments/rerank/09_compare_llm_entity_prefer/details.json
+docs/experiments/rerank/10_compare_parent_fill/details.json
+docs/experiments/rerank/11_snjt_single_pdf_repair/details.json
+docs/experiments/rerank/12_financial_table_query_rewrite/details.json
+docs/experiments/rerank/13_financial_table_query_rewrite_no_unit/details.json
+docs/experiments/rerank/14_compare_coarse_to_fine/details.json
+docs/experiments/rerank/14_compare_coarse_to_fine/details_adaptive.json
+docs/experiments/rerank/14_compare_coarse_to_fine/details_doc_top1.json
+docs/experiments/rerank/15_routed_with_compare_coarse_to_fine/details.json
+docs/experiments/rerank/16_routed_compare_entity_slots/details.json
+docs/experiments/rerank/17_routed_compare_raw_entity_slots/details.json
+docs/experiments/rerank/18_routed_summary_subtopic_slots/details.json

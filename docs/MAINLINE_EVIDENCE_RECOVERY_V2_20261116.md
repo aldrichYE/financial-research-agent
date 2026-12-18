@@ -1,5 +1,7 @@
 # MAINLINE_EVIDENCE_RECOVERY_V2 — 正式交付报告
 
+> 文中 `../data/processed/` 路径指向未随仓库分发的本地实验产物。
+
 > 这是历史运行记录。报告中的开发机路径和本地验证产物需按各自环境配置。
 
 日期：2026-11-16。项目：`.`。
@@ -10,13 +12,13 @@
 
 当前分支 `main`，HEAD `9aa17cfc5bc6add1d6abc426a00aec360d16c25d`。项目及父目录未发现磁盘 AGENTS.md，本轮遵守用户传入的删除限制及保留工作区指令。开始时30个正式文件与V1交付SHA全部一致，保留原有未提交修改、`.venv-docling/`、`learning` 链接、`work/`、历史实验和全部旧索引。
 
-[起始工作区与源码快照清单](../data/processed/mainline_evidence_recovery_v2_20261116T181736/baseline_worktree.json)；[旧文件保护与PDF核对](../data/processed/mainline_evidence_recovery_v2_20261116T181736/preservation_and_visual_review.json)。本轮补丁相对于该已集成V1工作区快照，不把V1已有未提交代码再算作V2新增。
+起始工作区与源码快照清单 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/baseline_worktree.json`；旧文件保护与PDF核对 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/preservation_and_visual_review.json`。本轮补丁相对于该已集成V1工作区快照，不把V1已有未提交代码再算作V2新增。
 
 V1真实索引 `data/processed/mainline_integration_20261116T1700/index_verified` 的artifact哈希、元数据/向量以及旧报告均重新核对；其8/18入库、7/18 Top5、8/18上下文只是基线。本轮下表全部通过实际重新检索和当前上下文装配器计算。
 
 ## 缺口定位和本轮选择
 
-[十题缺口与131条原始来源逐项核验](../data/processed/mainline_evidence_recovery_v2_20261116T181736/gap_audit.json)；[208张待审表逐对象结构审计](../data/processed/mainline_evidence_recovery_v2_20261116T181736/pending_table_structure_audit.json)；[实施前写下的选择依据](../data/processed/mainline_evidence_recovery_v2_20261116T181736/selection_rationale.json)。
+十题缺口与131条原始来源逐项核验 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/gap_audit.json`；208张待审表逐对象结构审计 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/pending_table_structure_audit.json`；实施前写下的选择依据 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/selection_rationale.json`。
 
 原208个待审对象：198先遇到 unsupported_shape，7非数字/表头，2缺原生格，1合并。198张形状不支持对象均为三列及以上；其中179有原生表头标记、91含两个以上表头年份、34有多层表头拓扑、52有合并单元格、179有未覆盖位置。以上统计互相重叠，不能相加。空角、章节行和定性表不能等同解析损坏。明确网格重叠仅发现 `#/tables/240` p240 的两格同时占 `(0,5)`；续表如 `#/tables/19`→`#/tables/20` 是另一类关系问题。
 
@@ -42,7 +44,7 @@ V1真实索引 `data/processed/mainline_integration_20261116T1700/index_verified
 | [tests/fixtures/byd_annual_transfer_cells.json](../tests/fixtures/byd_annual_transfer_cells.json) | 小型真实迁移表 fixture，只有行列、指标、原值。 | `test_annual_transfer` |
 | [README.md](../README.md) | 日常明确索引选择与单一 native_facts 策略说明；修正既有建库示例参数。 | `项目文档入口` |
 
-精确函数和行号见 [source_call_map.json](../data/processed/mainline_evidence_recovery_v2_20261116T181736/source_call_map.json)。既有 `context_formatter.py`、`index_builder.py`、`embeddings.py`、父页扩展和 RoutedRetriever 算法本轮复用，没有另造并行业务实现。
+精确函数和行号见 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/source_call_map.json`。既有 `context_formatter.py`、`index_builder.py`、`embeddings.py`、父页扩展和 RoutedRetriever 算法本轮复用，没有另造并行业务实现。
 
 ## 新表型接受条件与拒绝边界
 
@@ -53,7 +55,7 @@ V1真实索引 `data/processed/mainline_integration_20261116T1700/index_verified
 - 事实组在完整原生行边界切分，一行三事实不可拆散；任何一行未满足条件，整个选定原生片段待审，不把局部成功称为整表完整。
 - 继续拒绝：跨页拼接、多层表头、合并格、缺数据格、季度矩阵、年度比例行、复合单位、未知单位、会计括号负数等仍未支持的数字格式及来源关联不完整对象。
 
-[旧数字/单位/复合单位/期间规则AST未改核对](../data/processed/mainline_evidence_recovery_v2_20261116T181736/final_validation/strict_rule_compatibility.json)；[独立源码审查](../data/processed/mainline_evidence_recovery_v2_20261116T181736/reviews/context_annual_final_20261116T103743197188Z.json)。原六条客户/供应商事实及 `0.00%`、`1.15%`、万元、亿元、错误数字和期间冲突测试继续通过。
+旧数字/单位/复合单位/期间规则AST未改核对 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/final_validation/strict_rule_compatibility.json`；独立源码审查 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/reviews/context_annual_final_20261116T103743197188Z.json`。原六条客户/供应商事实及 `0.00%`、`1.15%`、万元、亿元、错误数字和期间冲突测试继续通过。
 
 ## 两个真实对象与冻结检查
 
@@ -62,11 +64,11 @@ V1真实索引 `data/processed/mainline_integration_20261116T1700/index_verified
 | 比亚迪2024，物理p33，`#/tables/32` | 2×4，空表头角；2024年、2023年、变动比例 | 3/3数字事实：`121,598人`、`102,844人`、披露`18.24%`；1个实际embedding输入 | 原生片段完整；逻辑研发人员表续至p34 `#/tables/33`，明确排除 |
 | 比亚迪2025，物理p40，`#/tables/36` | 11×4，项目/2025年/2024年/同比增减，明确单位元 | 30/30数字事实；6个实际embedding输入，局部tokens403/407/241/415/414/250 | 10个原生数据行全覆盖；整对象回读1770tokens；通用输出不宣称跨页逻辑整表 |
 
-[原生对象—完整事实—实际索引编码文本对照](../data/processed/mainline_evidence_recovery_v2_20261116T181736/two_object_comparison.json)；[逐单元格CSV](../data/processed/mainline_evidence_recovery_v2_20261116T181736/two_object_cells.csv)；[主样本PDF核对图](../data/processed/mainline_evidence_recovery_v2_20261116T181736/byd2024_main-033.png)；[迁移样本PDF核对图](../data/processed/mainline_evidence_recovery_v2_20261116T181736/byd2025_transfer-040.png)。
+原生对象—完整事实—实际索引编码文本对照 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/two_object_comparison.json`；逐单元格CSV `../data/processed/mainline_evidence_recovery_v2_20261116T181736/two_object_cells.csv`；主样本PDF核对图 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/byd2024_main-033.png`；迁移样本PDF核对图 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/byd2025_transfer-040.png`。
 
-四个核心模块在18:37:11冻结后才执行第二表，之后hash全部未变，第二表特例新增数0。[规则冻结](../data/processed/mainline_evidence_recovery_v2_20261116T181736/rule_freeze.json)；[迁移接受记录](../data/processed/mainline_evidence_recovery_v2_20261116T181736/transfer_acceptance.json)。本轮仅复用已保存且身份一致的Docling JSON，并对本地PDF作渲染审读；Docling推理次数0，没有下载模型、升级环境或全库重新解析/embedding。
+四个核心模块在18:37:11冻结后才执行第二表，之后hash全部未变，第二表特例新增数0。规则冻结 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/rule_freeze.json`；迁移接受记录 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/transfer_acceptance.json`。本轮仅复用已保存且身份一致的Docling JSON，并对本地PDF作渲染审读；Docling推理次数0，没有下载模型、升级环境或全库重新解析/embedding。
 
-新库仍有208个待审对象：原BYD2025待审208减去已恢复现金流表1，剩207；新登记BYD2024第33页另有1个未支持对象，合计208。数量相同不表示没有恢复对象。待审清单在 [table_reviews.json](../data/processed/mainline_evidence_recovery_v2_20261116T181736/index/ingestion/table_reviews.json)。
+新库仍有208个待审对象：原BYD2025待审208减去已恢复现金流表1，剩207；新登记BYD2024第33页另有1个未支持对象，合计208。数量相同不表示没有恢复对象。待审清单在 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/index/ingestion/table_reviews.json`。
 
 ## 实际建库和完整调用链
 
@@ -102,7 +104,7 @@ V1真实索引 `data/processed/mainline_integration_20261116T1700/index_verified
   --reuse-index ./data/processed/mainline_integration_20261116T1700/index_verified
 ```
 
-[建库命令/退出码/耗时](../data/processed/mainline_evidence_recovery_v2_20261116T181736/build_execution.json)；[实际embedding请求及向量索引核验](../data/processed/mainline_evidence_recovery_v2_20261116T181736/index/index_manifest.json)。
+建库命令/退出码/耗时 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/build_execution.json`；实际embedding请求及向量索引核验 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/index/index_manifest.json`。
 
 ## 固定20题同口径回归
 
@@ -123,7 +125,7 @@ V1真实索引 `data/processed/mainline_integration_20261116T1700/index_verified
 
 尚未恢复九题：dev_03、dev_08、dev_09、dev_10、dev_11、holdout_03、holdout_04、holdout_06、holdout_07。本轮不调参追分，也不报告生成答案准确率。
 
-[20题逐题前后CSV](../data/processed/mainline_evidence_recovery_v2_20261116T181736/per_question.csv)；[指标、逐阶段退步清单及旧八题检查](../data/processed/mainline_evidence_recovery_v2_20261116T181736/regression_summary.json)；[完整逐候选/上下文证据（约40.8MB，留原目录）](../data/processed/mainline_evidence_recovery_v2_20261116T181736/final_regression.json)。
+20题逐题前后CSV `../data/processed/mainline_evidence_recovery_v2_20261116T181736/per_question.csv`；指标、逐阶段退步清单及旧八题检查 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/regression_summary.json`；完整逐候选/上下文证据（约40.8MB，留原目录） `../data/processed/mainline_evidence_recovery_v2_20261116T181736/final_regression.json`。
 
 实际评估命令，退出0：
 
@@ -146,11 +148,11 @@ V1真实索引 `data/processed/mainline_integration_20261116T1700/index_verified
   --source-equivalence-sha256 ec9075cac804dacd6cd393e53d29a42b3ed549eb1d03452602e65406603df44e
 ```
 
-[命令、代码前后hash及退出码](../data/processed/mainline_evidence_recovery_v2_20261116T181736/final_regression_execution.json)。回归执行墙钟43.32秒，内部42.50秒，全部查询复用原向量缓存，新增模型请求/token均0。
+命令、代码前后hash及退出码 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/final_regression_execution.json`。回归执行墙钟43.32秒，内部42.50秒，全部查询复用原向量缓存，新增模型请求/token均0。
 
 ## 测试与真实服务用量
 
-最终相关测试149项通过，退出码均0；合成规则/Mock合同、真实缓存、真实建库产物与实际服务验收分开列示，详见 [汇总命令及证据分类](../data/processed/mainline_evidence_recovery_v2_20261116T181736/validation_summary.json)。首轮context出现的旧错误码兼容问题已恢复；另两项是测试使用相对tokenizer路径，改为绝对路径后31项全部通过。失败日志保留，以独立的最终回测receipt为准。
+最终相关测试149项通过，退出码均0；合成规则/Mock合同、真实缓存、真实建库产物与实际服务验收分开列示，详见 汇总命令及证据分类 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/validation_summary.json`。首轮context出现的旧错误码兼容问题已恢复；另两项是测试使用相对tokenizer路径，改为绝对路径后31项全部通过。失败日志保留，以独立的最终回测receipt为准。
 
 | 测试模块 | 数量 | 证据类别 |
 |---|---:|---|
@@ -199,7 +201,7 @@ FINANCIAL_RAG_INDEX_DIR=./data/processed/mainline_evidence_recovery_v2_20261116T
 - 仅验收事实检索/来源/上下文；未把CLI或Mock测试当作UI通过。原compare/summary及生成配置保留，但缺失的旧reranker/改写资源和生成模型路径不在本轮真实验收范围。
 - 本次临时本地8502进程和验收浏览器空间已关闭；现场原8501进程未修改。用户日常启动需明确选择上述新库，没有改变现有实例的索引选择。
 
-[CLI真实命令/退出码](../data/processed/mainline_evidence_recovery_v2_20261116T181736/live_cli_execution.json)；[CLI最终上下文](../data/processed/mainline_evidence_recovery_v2_20261116T181736/live_cli.json)；[真实浏览器验收记录](../data/processed/mainline_evidence_recovery_v2_20261116T181736/ui_acceptance.json)；[从页面实际下载的完整查询记录](../data/processed/mainline_evidence_recovery_v2_20261116T181736/ui_live_query.json)；[显式旧新索引切换检查](../data/processed/mainline_evidence_recovery_v2_20261116T181736/ui_index_switch.json)；[页面截图](../data/processed/mainline_evidence_recovery_v2_20261116T181736/ui_native_evidence.png)。
+CLI真实命令/退出码 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/live_cli_execution.json`；CLI最终上下文 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/live_cli.json`；真实浏览器验收记录 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/ui_acceptance.json`；从页面实际下载的完整查询记录 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/ui_live_query.json`；显式旧新索引切换检查 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/ui_index_switch.json`；页面截图 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/ui_native_evidence.png`。
 
 CLI日常命令：
 
@@ -215,8 +217,8 @@ CLI日常命令：
 
 ## 交付文件和历史实现保留
 
-- [source_changes.patch](../data/processed/mainline_evidence_recovery_v2_20261116T181736/source_changes.patch)：本轮正式代码/测试/说明相对于V1工作区快照的差异；配套 [source_changes.json](../data/processed/mainline_evidence_recovery_v2_20261116T181736/source_changes.json) 登记前后SHA与文件范围。
-- [review_bundle.zip](../data/processed/mainline_evidence_recovery_v2_20261116T181736/review_bundle.zip)：小型源码、测试和必要运行证据；完整列表/hash在包内 `bundle_manifest.json`。不包含密钥、环境变量转储、整个虚拟环境、模型权重、PDF全集或旧向量全集。
+- `../data/processed/mainline_evidence_recovery_v2_20261116T181736/source_changes.patch`：本轮正式代码/测试/说明相对于V1工作区快照的差异；配套 `../data/processed/mainline_evidence_recovery_v2_20261116T181736/source_changes.json` 登记前后SHA与文件范围。
+- `../data/processed/mainline_evidence_recovery_v2_20261116T181736/review_bundle.zip`：小型源码、测试和必要运行证据；完整列表/hash在包内 `bundle_manifest.json`。不包含密钥、环境变量转储、整个虚拟环境、模型权重、PDF全集或旧向量全集。
 - 原生结构/事实/编码文本、逐题结果、实际命令和真实查询记录均有独立机器可读文件，不仅提供叙述报告。完整40.8MB回归明细保留在项目数据目录，小包只带紧凑逐题结果、必要引用与原报告SHA。
 
 本轮没有再次迁移D2/facts/evidence实验；上一轮正式模块继续拥有业务职责，V2只在这些模块内扩展一种表型。旧`outputs`实验代码、历史报告、查询缓存、B/D2/V1索引只作为原始证据及显式回归对照保留，正式运行不import实验业务代码。本轮没有新增`outputs/xxx`业务目录、版本化并行适配器、长期实验开关或未经授权的删除/reset/clean/commit/push/部署。

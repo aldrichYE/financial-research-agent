@@ -1,5 +1,7 @@
 # REAL_QUERY_EVIDENCE_FIX 交付报告
 
+> 文中 `../data/processed/` 路径指向未随仓库分发的本地实验产物。
+
 > 这是历史运行记录。报告中的开发机路径和本地验证产物需按各自环境配置。
 
 生成于 2026-11-16T20:02:25.139843+08:00。正式项目 `.`。
@@ -10,7 +12,7 @@
 
 历史只找回1条真实用户财务查询，未找到另外2–4条原话；原始那一次页面返回未持久化，仍标unknown。修复前记录是本轮在8502上的新复现，不冒称历史原始返回。3个自然变体和1个供应商对照是工程测试，绝不计作新增真实用户问题或独立盲测。
 
-历史边界：[history_audit.json](../data/processed/real_query_evidence_fix_20261116T1927/history_audit.json)；用户确认入口后的纠正：[history_entry_correction.json](../data/processed/real_query_evidence_fix_20261116T1927/history_entry_correction.json)。8501旧样本只属于旁支检查，已明确排除用户问题复现与验收。
+历史边界：`../data/processed/real_query_evidence_fix_20261116T1927/history_audit.json`；用户确认入口后的纠正：`../data/processed/real_query_evidence_fix_20261116T1927/history_entry_correction.json`。8501旧样本只属于旁支检查，已明确排除用户问题复现与验收。
 
 **真实入口与基线**
 
@@ -18,7 +20,7 @@
 - 项目配置`fileWatcherType="none"`，刷新网页不能重载磁盘改动；按原路径、同一8502地址与同一索引重启本地服务加载最终代码。最终PID28549保持运行。重启过程中曾在监听就绪前导航出现connection refused，已在同一地址恢复，无额外临时验收服务。
 - Git仍为`main`，HEAD `9aa17cfc5bc6add1d6abc426a00aec360d16c25d`。85个任务前源码快照保留；79个既有文件未改，6个修改，5个新增。无reset、clean、删除、commit、push或部署。
 
-实际进程、命令和源码哈希：[actual_entry_company_gate_start.json](../data/processed/real_query_evidence_fix_20261116T1927/actual_entry_company_gate_start.json)。
+实际进程、命令和源码哈希：`../data/processed/real_query_evidence_fix_20261116T1927/actual_entry_company_gate_start.json`。
 
 **真实问题的证据链**
 
@@ -35,7 +37,7 @@
 | 修复后 | 实际8502原话查询：50/50原始候选仍有、Top5未改变；最终0块/0tokens/0引用；明确当前资料覆盖缺口，不说原报告未披露 |
 | 验收 | 真实浏览器查询与落盘记录同次，PID28549，0页面异常，0生成 |
 
-修复前完整同次证据：[actual_before_full_flow.json](../data/processed/real_query_evidence_fix_20261116T1927/actual_before_full_flow.json)；修复后完整同次证据：[real_001_final.json](../data/processed/real_query_evidence_fix_20261116T1927/real_001_final.json)；页面回执：[real_001_final_ui.json](../data/processed/real_query_evidence_fix_20261116T1927/real_001_final_ui.json)；原文清单：[source_inventory.json](../data/processed/real_query_evidence_fix_20261116T1927/source_inventory.json)。
+修复前完整同次证据：`../data/processed/real_query_evidence_fix_20261116T1927/actual_before_full_flow.json`；修复后完整同次证据：`../data/processed/real_query_evidence_fix_20261116T1927/real_001_final.json`；页面回执：`../data/processed/real_query_evidence_fix_20261116T1927/real_001_final_ui.json`；原文清单：`../data/processed/real_query_evidence_fix_20261116T1927/source_inventory.json`。
 
 前两次未重载进程的浏览器复现也保留，日志没有完整trace字段，不能冒充全链采集。观测版采集保留原查询路径，只新增导出；实际embedding重复调用存在约0.0001量级的显示分数变化，原问题Top5 IDs相同。固定查询向量的20题新旧候选分数则逐项完全相同。
 
@@ -49,7 +51,7 @@
 
 剩余同公司相邻章节/客户表属于未改动的parent±1策略，仍有噪声；必要供应商证据位于第一块且完整，没有被挤掉。未将本轮公司筛选描述为通用指标相关性过滤。
 
-原始噪声证据：[公司筛选前实际记录](../data/processed/real_query_evidence_fix_20261116T1927/positive_control_after.json)；筛选后：[positive_control_final.json](../data/processed/real_query_evidence_fix_20261116T1927/positive_control_final.json)；来源与事实期望在查询前冻结于[positive_control_acceptance_frozen.json](../data/processed/real_query_evidence_fix_20261116T1927/positive_control_acceptance_frozen.json)。
+原始噪声证据：公司筛选前实际记录 `../data/processed/real_query_evidence_fix_20261116T1927/positive_control_after.json`；筛选后：`../data/processed/real_query_evidence_fix_20261116T1927/positive_control_final.json`；来源与事实期望在查询前冻结于`../data/processed/real_query_evidence_fix_20261116T1927/positive_control_acceptance_frozen.json`。
 
 **修复规则的拒绝与保留边界**
 
@@ -95,11 +97,11 @@
 
 最终20题Dense/BM25完整50及Top5的IDs、rank、score全部精确相同；18可答题各指标改善0、退步0、持平18。公司筛选改变dev01、holdout02、holdout03、holdout08上下文并剔除异公司parent；dev12报告期不覆盖时0context。所有明确公司约束题最终无异公司doc违规。2道不足题dev12、holdout08不纳入18分母。
 
-逐题表：[per_question_results.csv](../data/processed/real_query_evidence_fix_20261116T1927/per_question_results.csv)，结构化结果[per_question_results.json](../data/processed/real_query_evidence_fix_20261116T1927/per_question_results.json)，最终一致性摘要[daily_regression_final_consistency_20261116T115450750144Z.json](../data/processed/real_query_evidence_fix_20261116T1927/daily_regression_final_consistency_20261116T115450750144Z.json)。
+逐题表：`../data/processed/real_query_evidence_fix_20261116T1927/per_question_results.csv`，结构化结果`../data/processed/real_query_evidence_fix_20261116T1927/per_question_results.json`，最终一致性摘要`../data/processed/real_query_evidence_fix_20261116T1927/daily_regression_final_consistency_20261116T115450750144Z.json`。
 
 **执行命令、退出码与测试**
 
-最终聚合178个测试通过、0失败/错误/跳过：本次最新91项新跑，加上此前同源码/测试hash不变的87项。不是最后一次重跑了178项。完整177项前置验证耗时50.89s，最后受影响91项17.96s。[前置全套命令与日志](../data/processed/real_query_evidence_fix_20261116T1927/final_validation/validation_summary.json)；[最终91项与87项沿用依据](../data/processed/real_query_evidence_fix_20261116T1927/final_validation_company_gate/validation_summary.json)。
+最终聚合178个测试通过、0失败/错误/跳过：本次最新91项新跑，加上此前同源码/测试hash不变的87项。不是最后一次重跑了178项。完整177项前置验证耗时50.89s，最后受影响91项17.96s。前置全套命令与日志 `../data/processed/real_query_evidence_fix_20261116T1927/final_validation/validation_summary.json`；最终91项与87项沿用依据 `../data/processed/real_query_evidence_fix_20261116T1927/final_validation_company_gate/validation_summary.json`。
 
 测试分类：合成/Mock契约与真实既有PDF/native/index回读单列；实际模型请求由浏览器记录单独验收。查询范围、并发用量和公司筛选均保留先失败后通过的日志。
 
@@ -109,7 +111,7 @@
 ./.venv/bin/python -B ./scripts/evaluation/evaluate_table_integration.py --index-dir ./data/processed/mainline_evidence_recovery_v2_20261116T181736/index --questions ./learning/llm_chunking_f01/runs/20261116T104816362934/evaluation/development_questions.v1.jsonl ./learning/llm_chunking_f01/runs/20261116T104816362934/evaluation/holdout_questions.v1.jsonl --labels ./learning/docling_f01/runs/D2_20261116T060906316613Z/regression_assessment.json --query-cache ./learning/llm_chunking_f01/runs/20261116T104816362934/query_vectors --frozen-config ./learning/llm_chunking_f01/runs/20261116T104816362934/baseline_audit.json --baseline-b-index ./learning/llm_chunking_f01/runs/20261116T104816362934/index_B_full --baseline-d2-index ./learning/docling_f01/runs/D2_20261116T060906316613Z/index_B_D2 --baseline-regression ./learning/docling_f01/runs/D2_20261116T060906316613Z/regression --tokenizer ./learning/docling_f01/assets/qwen3_embedding_06b_tokenizer/tokenizer.json --native-manifest ./data/processed/mainline_evidence_recovery_v2_20261116T181736/index/evidence_manifest.json --output ./data/processed/real_query_evidence_fix_20261116T1927/daily_regression_final_20261116T115450750144Z.json --comparison-index ./data/processed/mainline_integration_20261116T1700/index_verified --comparison-native-manifest ./data/processed/mainline_integration_20261116T1700/index_verified/evidence_manifest.json --source-equivalence ./data/processed/mainline_evidence_recovery_v2_20261116T181736/source_equivalence.json --source-equivalence-sha256 ec9075cac804dacd6cd393e53d29a42b3ed549eb1d03452602e65406603df44e --daily-entry --baseline-source ./data/processed/real_query_evidence_fix_20261116T1927/baseline_source --baseline-source-manifest ./data/processed/real_query_evidence_fix_20261116T1927/baseline_source_manifest.json
 ```
 
-执行回执[daily_regression_final_execution_20261116T115450750144Z.json](../data/processed/real_query_evidence_fix_20261116T1927/daily_regression_final_execution_20261116T115450750144Z.json)。原冻结pool20题也执行exit=0，内部46.40s，独立保留于[frozen_regression_execution_20261116T114116749596Z.json](../data/processed/real_query_evidence_fix_20261116T1927/frozen_regression_execution_20261116T114116749596Z.json)。
+执行回执`../data/processed/real_query_evidence_fix_20261116T1927/daily_regression_final_execution_20261116T115450750144Z.json`。原冻结pool20题也执行exit=0，内部46.40s，独立保留于`../data/processed/real_query_evidence_fix_20261116T1927/frozen_regression_execution_20261116T114116749596Z.json`。
 
 **索引、模型用量与实际页面**
 
@@ -118,7 +120,7 @@
 - 最终实际UI验收5次query embedding，共194tokens；全程正式8502的13次可核对查询共496tokens、查询总耗时17.602s。旁支8501受控重放另1次/36tokens；旁支旧UI另有1次查询，其token回执未暴露，明确未知，不记0、不猜36。所有有回执请求合计14次/532tokens。
 - 最终daily20前后各20条精确查询缓存读取，模型请求/token/生成均0。所有阶段生成请求0、Docling推理0；缓存回读不称为重新解析。
 
-用量逐请求：[model_usage.json](../data/processed/real_query_evidence_fix_20261116T1927/model_usage.json)；索引变更清单：[index_change_manifest.json](../data/processed/real_query_evidence_fix_20261116T1927/index_change_manifest.json)；最终UI检查汇总：[real_query_acceptance_results.json](../data/processed/real_query_evidence_fix_20261116T1927/real_query_acceptance_results.json)。
+用量逐请求：`../data/processed/real_query_evidence_fix_20261116T1927/model_usage.json`；索引变更清单：`../data/processed/real_query_evidence_fix_20261116T1927/index_change_manifest.json`；最终UI检查汇总：`../data/processed/real_query_evidence_fix_20261116T1927/real_query_acceptance_results.json`。
 
 当前页面地址 `http://127.0.0.1:8502/` 保持可用，刷新即可加载本轮服务。以下命令供以后停止当前进程后重新启动；不要在8502已占用时并行再启动。
 
@@ -135,7 +137,7 @@ FINANCIAL_RAG_INDEX_DIR=./data/processed/mainline_evidence_recovery_v2_20261116T
 
 **交付文件**
 
-- [source_changes.patch](../data/processed/real_query_evidence_fix_20261116T1927/source_changes.patch)：相对于本任务开始时已保留的工作区差异，11个正式源码/测试文件；不是相对于HEAD包含前两轮的混合diff。
-- [source_changes.json](../data/processed/real_query_evidence_fix_20261116T1927/source_changes.json)：逐文件before/after SHA与职责在本报告对应表。
-- [source_patch_validation.json](../data/processed/real_query_evidence_fix_20261116T1927/source_patch_validation.json)：`git apply --reverse --check`及`git diff --check`均exit0，未真正应用/撤回补丁。
-- [review_bundle.zip](../data/processed/real_query_evidence_fix_20261116T1927/review_bundle.zip)：必要当前源码、对应基线、测试、逐题摘要、真实前后证据与命令记录；不含密钥、环境、模型权重或索引向量。
+- `../data/processed/real_query_evidence_fix_20261116T1927/source_changes.patch`：相对于本任务开始时已保留的工作区差异，11个正式源码/测试文件；不是相对于HEAD包含前两轮的混合diff。
+- `../data/processed/real_query_evidence_fix_20261116T1927/source_changes.json`：逐文件before/after SHA与职责在本报告对应表。
+- `../data/processed/real_query_evidence_fix_20261116T1927/source_patch_validation.json`：`git apply --reverse --check`及`git diff --check`均exit0，未真正应用/撤回补丁。
+- `../data/processed/real_query_evidence_fix_20261116T1927/review_bundle.zip`：必要当前源码、对应基线、测试、逐题摘要、真实前后证据与命令记录；不含密钥、环境、模型权重或索引向量。

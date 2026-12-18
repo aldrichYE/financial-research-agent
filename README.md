@@ -51,7 +51,7 @@ flowchart TD
 |---|---|
 |2026-12-06 · hybrid retrieval with online generation|Strict passes **23/24** main and **7/8** independent unseen. On seven answerable holdout questions, final-context hits rose from BM25 **5/7** to hybrid **6/7**.|
 |2026-12-13 · BM25 stress run, follow-up disabled|**17/24** stress questions. Separate strict review of complex research tasks **0/6**.|
-|Current local offline run · Python 3.12, Node 22|**818 passed, 39 skipped** in pytest, **23 passed, 0 skipped** in Vitest, production build passed. **4/4** [demo cases](scripts/ci/run_public_demo_regression.py) passed. Optional parsing dependencies, samples, PDFs and full indexes account for skips.|
+|Current local offline run · Python 3.12, Node 22|**827 passed, 40 skipped** in pytest, **23 passed, 0 skipped** in Vitest, production build passed. **4/4** [demo cases](scripts/ci/run_public_demo_regression.py) passed. Optional parsing dependencies, optional `git-filter-repo`, samples, PDFs and full indexes account for skips.|
 
 Changan's FY2023 revenue matched the amount on p.91. The frozen rubric required p.6, so the citation failed. We kept that score. The **0/6** result leaves end-to-end coverage of multi-part questions and support for explanations unproven. Offline checks verify evidence, arithmetic and refusal. Online generation and the native agent have not been re-evaluated here.
 
