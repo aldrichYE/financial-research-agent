@@ -11,6 +11,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
 
+from .. import access
 from ..analysis import AnalysisEngine
 from ..facts.answer_path import compose_fact_answer, run_fact_query
 from ..facts.query_plan import document_rows
@@ -149,13 +150,17 @@ class FinancialRagMCPServer:
     """Serve one operator-selected index root and lease one snapshot per read."""
 
     def __init__(self, index_dir=None, retrieval_mode="bm25", graph_mode="off", offline_only=False,
-                 client_factory=None, pool=None):
+                 client_factory=None, pool=None, allowed_companies=None):
         if retrieval_mode not in RETRIEVAL_MODES or graph_mode not in GRAPH_MODES:
             raise ValueError("无效的检索或图谱模式。")
+        public_demo = os.getenv("FINANCIAL_RAG_PUBLIC_DEMO_MODE") == "1"
+        if public_demo and index_dir is None:
+            index_dir = os.getenv("FINANCIAL_RAG_INDEX_DIR") or ROOT / "demo/public_demo_kb"
         self.index_dir = Path(index_dir if index_dir is not None else default_index_dir(ROOT)).expanduser().resolve()
         self.retrieval_mode = retrieval_mode
         self.graph_mode = graph_mode
-        self.offline_only = offline_only
+        self.offline_only = offline_only or public_demo
+        self.allowed_companies = access.configured(allowed_companies)
         self.pool = pool if pool is not None else RetrieverPool()
         self._client = None
         self._client_factory = client_factory if client_factory is not None else self._open_client
@@ -214,6 +219,10 @@ class FinancialRagMCPServer:
             yield resolved, read_index_identity(self.index_dir, kb_version=kb_version, _resolved=resolved)
 
     def _coverage(self, args):
+        with access.scoped(self.allowed_companies):
+            return self._visible_coverage(args)
+
+    def _visible_coverage(self, args):
         with self._identity(args.kb_version) as ((directory, root, version), identity):
             if root is None:
                 docs = registered_documents(load_chunk_metadata(directory / "chunks_meta.jsonl"))
@@ -224,6 +233,9 @@ class FinancialRagMCPServer:
                 metadata = None  # The managed catalog already carries publication and version metadata.
                 versions = [row for row in KnowledgeBase(root).versions()
                             if root == self.index_dir or row["kb_version_id"] == version]
+            if access.companies() is not None:
+                docs = document_rows(docs)
+                versions = []
             governance = resolve_document_versions(docs, as_of_date=args.as_of_date, version_metadata=metadata)
             active_ids = set(governance["active_doc_ids"])
             active = [doc for doc in docs if doc["doc_id"] in active_ids]
@@ -244,7 +256,7 @@ class FinancialRagMCPServer:
                 "report_years": sorted({int(end[:4]) for _, end in periods}),
                 "report_periods": [{"start": start, "end": end} for start, end in sorted(periods)],
                 "document_count": len(active),
-                "chunk_count": identity.get("chunk_count"),
+                "chunk_count": identity.get("chunk_count") if access.companies() is None else None,
                 "vector_backend": backend,
                 "retrieval_modes": list(RETRIEVAL_MODES if backend != "bm25" else ("bm25", "auto")),
                 "graph_available": bool(identity.get("financial_graph_path")),
@@ -335,8 +347,11 @@ class FinancialRagMCPServer:
         return payload
 
     def _run_analysis(self, args):
-        if self.offline_only and args.execution_mode == "full_generation":
-            raise _ToolError("invalid_arguments")
+        if self.offline_only:
+            if args.execution_mode == "full_generation":
+                raise _ToolError("invalid_arguments")
+            args.retrieval_mode = "bm25"
+            args.execution_mode = "calc_only"
         self._resolve(args.kb_version)
         result = self._analysis.run(args.request())
         if result.status == "error":
@@ -378,7 +393,14 @@ class FinancialRagMCPServer:
             if name not in self._tools:
                 raise _ToolError("unknown_tool")
             model, handler, _ = self._tools[name]
-            return _tool_result(handler(model.model_validate(arguments)))
+            with access.scoped(self.allowed_companies):
+                if not access.safe_input(arguments):
+                    raise _ToolError("invalid_arguments")
+                args = model.model_validate(arguments)
+                result = handler(args)
+                if self.allowed_companies is not None and not access.safe_response(result, self.index_dir):
+                    raise _ToolError("invalid_arguments")
+                return _tool_result(result)
         except _ToolError as exc:
             code = exc.code
         except ValidationError:

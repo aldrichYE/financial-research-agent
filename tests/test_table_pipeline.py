@@ -13,6 +13,11 @@ import sys
 import tempfile
 import unittest
 
+from importlib.util import find_spec
+
+if find_spec("docling_core") is None:
+    raise unittest.SkipTest("Optional native ingestion requires requirements-docling.txt")
+
 import test_native_tables as synthetic
 from financial_report_rag.parsing import native_tables as native
 from financial_report_rag.processing.table_pipeline import (
@@ -144,6 +149,7 @@ class NativeIngestionTests(unittest.TestCase):
             parse_native_pdf(f[2]['pdf_path'],f[2]['json_path'],'test',artifacts_path='/nonexistent-assets')
         self.assertEqual(Path(f[2]['json_path']).read_bytes(),original)
 
+    @unittest.skipUnless(find_spec("docling"), "Requires full Docling parser")
     def test_parser_configuration_uses_validated_local_assets_and_no_remote_services(self):
         from financial_report_rag.parsing.docling_parser import configure_native_parser, LAYOUT_REVISION
         options=configure_native_parser(Path(self.tokenizer_path).parent)

@@ -60,8 +60,11 @@ export async function readAnswer(stream, progress) {
   }
 }
 
+export const runtime = ref(null)
+
 export async function catalog() {
   const status = await json('/kb/status')
+  runtime.value = status
   const version = status.current?.kb_version_id
   if (!version) return []
   const snapshot = await json('/kb/status?catalog_version=' + encodeURIComponent(version))

@@ -7,6 +7,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
+from .. import access
 from financial_report_rag.parsing.mineru_source import file_sha256
 from financial_report_rag.retrieval.parent_document import SearchLikeResult, structure_rejection
 from financial_report_rag.retrieval.evidence import (
@@ -127,6 +128,9 @@ def format_contexts(
             skipped.append({"chunk_id": chunk_id, **details})
             event.update(decision="skipped", **deepcopy(details), budget_after=budget_snapshot())
 
+        if not access.safe_chunk(chunk):
+            skip({"code": "untrusted_evidence", "reason": "隔离含不可信指令或无权访问的证据"})
+            continue
         if len(contexts) >= config.max_contexts:
             skip({"code": "context_count_limit"})
             continue
@@ -155,6 +159,10 @@ def format_contexts(
         else:
             text = build_context_text(chunk, query=query, question_type=question_type, config=config)
             key = "chunk:" + chunk_id
+        if text and access.injection(text):
+            event.pop("resolution", None)
+            skip({"code": "untrusted_evidence", "reason": "回读证据包含不可信指令"})
+            continue
         event.update(before_text=text, after_text=text, dedup_key=key, native=native, whole_evidence=whole)
         if not text:
             skip({"code": "missing_evidence_text"})

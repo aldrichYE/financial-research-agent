@@ -13,8 +13,9 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
-from threading import Event, Lock
+from threading import BoundedSemaphore, Event, Lock
 import time
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
@@ -23,11 +24,14 @@ from fastapi import FastAPI, Form, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.staticfiles import StaticFiles
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.datastructures import UploadFile as FormFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from .. import access
+from ..facts.answer_path import restatement_evidence
 from ..analysis import AnalysisEngine
 from ..analysis.engine import annual_catalog
 from ..evaluation.feedback_loop import FeedbackStore, _clean_feedback
@@ -62,6 +66,8 @@ from .session_store import SessionConflict, SessionStore, persist_session_turn
 _LOGGER = logging.getLogger(__name__)
 _ProfileID = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]{1,80}$")]
 _MESSAGES = {
+    "forbidden": "当前权限不允许访问。",
+    "timeout": "查询超过时间限制。",
     "analysis_not_matched": "未命中年度分析模板。",
     "analysis_unavailable": "分析快照或财务事实不可用。",
     "unauthorized": "需要有效的 Bearer Token。", "rate_limited": "请求频率超过限制。",
@@ -450,12 +456,14 @@ def _reject(status, code):
 
 class _UploadLimit:
     """Bound the multipart body before the framework spools uploaded files."""
-    def __init__(self, app, *, max_bytes):
+    def __init__(self, app, *, max_bytes, public_demo=False):
+        self.public_demo = public_demo
         self.app = app
         self.max_bytes = max_bytes + 64 * 1024
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope["path"] not in {"/v1/kb/documents", "/v1/kb/documents/batch"}:
+        if scope["type"] != "http" or (not self.public_demo and scope["path"] not in {
+                "/v1/kb/documents", "/v1/kb/documents/batch"}):
             await self.app(scope, receive, send)
             return
         consumed = 0
@@ -464,7 +472,7 @@ class _UploadLimit:
             nonlocal consumed
             message = await receive()
             consumed += len(message.get("body", b""))
-            if consumed > self.max_bytes:
+            if consumed > (65536 if self.public_demo else self.max_bytes):
                 _reject(413, "upload_too_large")
             return message
 
@@ -559,7 +567,42 @@ def _projection(result, execution, request_id, rewrite, session_id, payload):
         gaps = result["missing"] if result.get("memory_applied") and boundary.get("allow_context") is False else []
     if status in {"answered", "partial"} and (note := result.get("answer_scope_note")) and note not in display:
         display += "\n\n" + note
-    return _safe_snapshot({
+    display = re.sub(r"查找范围：[^，]+，本次检索", "查找范围：所选索引，本次检索", display)
+    layer = fact_layer or {}
+    offline = (payload.dry_run and payload.retrieval_mode == "bm25" and not native
+               and (payload.rerank_mode == "off" or result.get("vector_backend") == "bm25"))
+    observations = layer.get("observations_used") or []
+    usage = result.get("usage") or {}
+    calls = result.get("generation_requests")
+    if retrieval.get("embedding_usage") or (stages["rerank"]["output"] or {}).get("attempts"):
+        calls = "unavailable"
+    execution_trace = {
+        "request_id": request_id, "kb_version_id": result.get("kb_version_id"),
+        "qa_mode": payload.qa_mode, "retrieval_mode": payload.retrieval_mode,
+        "retrieval_mode_actual": result.get("retrieval_mode_actual") or receipt.get("retrieval_mode_actual") or "unavailable",
+        "coverage_code": boundary.get("code"),
+        "generation_requests": result["generation_requests"],
+        "branch": "llm_native" if native else "facts" if layer else boundary.get("code") or "retrieval",
+        "as_of_date": result.get("effective_as_of_date") or layer.get("as_of_date") or
+                      (payload.as_of_date.isoformat() if payload.as_of_date else None),
+        "stages": {k: {"status": node["status"], "elapsed_ms": node.get("elapsed_ms")
+                       if node.get("elapsed_ms") is not None else "unavailable"} for k, node in stages.items()},
+        "retrieval_calls": retrieval["retrieval_calls"],
+        "retrieval_hits": {k: len(v) for k, v in retrieval.get("by_channel", {}).items() if isinstance(v, list)},
+        "context_count": len(receipt.get("references") or []),
+        "sql_hits": (len(observations) if not native and not layer.get("exact_cache") else "unavailable"),
+        "dag_node_count": len(layer.get("dag_nodes") or []),
+        "calculations": [{k: c.get(k) for k in ("formula", "computed_value", "result_unit")}
+                         for c in result["calculations"]],
+        "citation_count": len(result["references"]), "verification_status": status,
+        "model_calls": 0 if offline else calls if calls is not None else "unavailable",
+        "token_usage": {"total_tokens": 0} if offline else usage or "unavailable",
+        "cost_usd": 0 if offline else "unavailable",
+    }
+    if layer:
+        execution_trace["stages"]["facts"] = {"status": layer.get("status"), "elapsed_ms": layer.get("elapsed_ms", "unavailable")}
+    return public_payload({
+        "execution_trace": execution_trace, "restatements": result.get("restatements", []),
         "request_id": request_id, "run_id": result["run_id"], "session_id": session_id,
         "kb_version_id": result.get("kb_version_id"), "vector_backend": result.get("vector_backend"),
         "rollout_bucket": result.get("rollout_bucket", "default"),
@@ -629,12 +672,20 @@ def _safe_write_response(response, token):
     return Replay(response.status_code, response.headers["content-type"], response.body)
 
 
-def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=None, trace_dir=None, api_token=None,
+def create_app(*, index_dir=None, allowed_companies=None, public_timeout_seconds=30, public_concurrency=4,
+               session_db=None, memory_db=None, feedback_dir=None, trace_dir=None, api_token=None,
                rate_limit_per_minute=120, pool=None, job_runner=None, client_factory=None, execution_mode=None,
                max_upload_bytes=50 * 1024 * 1024, ops_db=None, ops_thresholds=None,
                ops_eval_paths=None, rate_card=None, idempotency_db=None, idempotency_ttl_seconds=86400):
     """Compose the services using an explicit index or the normal local index discovery."""
     root = Path(__file__).resolve().parents[3]
+    public_demo = os.getenv("FINANCIAL_RAG_PUBLIC_DEMO_MODE") == "1"
+    companies = access.configured(allowed_companies)
+    slots = BoundedSemaphore(public_concurrency)
+    if public_demo:
+        index_dir = index_dir or os.getenv("FINANCIAL_RAG_INDEX_DIR") or root / "demo/public_demo_kb"
+        def client_factory():
+            raise RuntimeError("Offline only")
     index_dir = Path(index_dir or default_index_dir(root)).expanduser().resolve()
     sessions = SessionStore(session_db or os.getenv("FINANCIAL_RAG_SESSION_DB") or root / "work/service/sessions.sqlite")
     working = SessionWorkingMemory(sessions)
@@ -691,6 +742,8 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
 
     async def run_write(request, handler, key, request_hash):
         actor = ("bearer", token) if allowed else ("client", request.client.host if request.client else "unknown")
+        if public_demo:
+            actor = request.state.owner
         scope = fingerprint([request.method, request.scope["path"], actor])
         store = (await run_in_threadpool(profile_idempotency)
                  if "profile_id" in request.path_params else idempotency)
@@ -765,7 +818,7 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
     app.state.audit = audit
     app.state.http_pool = http_pool
     app.state.stream_tasks = streams
-    app.add_middleware(_UploadLimit, max_bytes=jobs.max_upload_bytes)
+    app.add_middleware(_UploadLimit, max_bytes=jobs.max_upload_bytes, public_demo=public_demo)
 
     def _record_security_async(status_code, request_id, actor, method, path, action, detail):
         try:
@@ -798,10 +851,22 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
             safe_request_id = _clean_feedback(incoming) == incoming and (not api_key or api_key not in incoming)
         request_id = incoming if safe_request_id else str(uuid4())
         request.state.request_id = request_id
+        detail = None
         actor = "bearer" if allowed else (request.client.host if request.client else "unknown")
         if request.url.path.startswith("/v1/"):
             supplied = request.headers.get("authorization", "").encode()
             path = request.url.path.rstrip("/")
+            if public_demo:
+                detail = re.fullmatch(r"/v1/sessions/([a-f0-9-]{36})(?:/title|/turns/[a-f0-9-]{36}/evidence)?", path)
+                if not detail and path not in {"/v1/qa", "/v1/qa/stream", "/v1/kb/diff", "/v1/kb/status", "/v1/sessions",
+                                               "/v1/analysis/query", "/v1/analysis/run"}:
+                    return JSONResponse(_error_body(request_id, "forbidden"), status_code=403)
+                visitor = request.cookies.get("fra_visitor", "")
+                if not re.fullmatch("[0-9a-f]{64}", visitor):
+                    visitor = secrets.token_hex(32)
+                request.state.visitor = visitor
+                policy = sorted(companies) if companies is not None else None
+                request.state.owner = sha256(f"{visitor}:{public_demo}:{policy}".encode()).hexdigest()
             guarded = (path.startswith(("/v1/ops/", "/v1/memory/")) or
                        path.startswith("/v1/sessions/") and
                        path.rsplit("/", 1)[-1] in {"working-memory", "constraints", "recap"})
@@ -819,8 +884,16 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
                 return JSONResponse(_error_body(request_id, "rate_limited"), status_code=429,
                                     headers={"X-Request-ID": request_id, "Retry-After": str(retry)})
         try:
-            with request_scope(request_id):
-                response = await call_next(request)
+            with request_scope(request_id), access.scoped(companies):
+                if detail:
+                    if not await run_in_threadpool(sessions.owns, detail[1], request.state.owner):
+                        return JSONResponse(_error_body(request_id, "not_found"), status_code=404)
+                if public_demo:
+                    response = await asyncio.wait_for(call_next(request), public_timeout_seconds)
+                else:
+                    response = await call_next(request)
+        except TimeoutError:
+            return JSONResponse(_error_body(request_id, "timeout"), status_code=504)
         except Exception:
             response = JSONResponse(_error_body(request_id, "internal_error"), status_code=500)
         response.headers["X-Request-ID"] = request_id
@@ -859,6 +932,36 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
             _reject(503, "index_unavailable")
         return {**result, "pool_stats": retrievers.stats()}
 
+    def check_sources(value, directory=index_dir):
+        if companies is not None and not access.safe_response(value, directory):
+            _reject(403, "forbidden")
+        return value
+
+    def protect(payload, request):
+        if not access.safe_input(payload.model_dump()):
+            _reject(403, "forbidden")
+        if public_demo and getattr(payload, "session_id", None) and not sessions.owns(str(payload.session_id), request.state.owner):
+            _reject(404, "not_found")
+        if public_demo:
+            payload.retrieval_mode = "bm25"
+            if isinstance(payload, QAInput):
+                payload.dry_run, payload.qa_mode, payload.analysis_mode = True, "legacy", "off"
+                payload.rerank_mode = payload.graph_mode = payload.agent_mode = "off"
+                if payload.profile_id or payload.context_mode == "profile_memory":
+                    _reject(403, "forbidden")
+            else:
+                payload.execution_mode = "calc_only"
+
+    def limited(fn, *args, **kwargs):
+        if not public_demo:
+            return fn(*args, **kwargs)
+        if not slots.acquire(blocking=False):
+            _reject(429, "rate_limited")
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            slots.release()
+
     def qa_mode(payload):
         try:
             mode = select_context_mode(payload.context_mode, session_id=payload.session_id, profile_id=payload.profile_id)
@@ -877,6 +980,9 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
         session_id = str(payload.session_id) if payload.session_id else None
         use_session = mode != "stateless" and session_id is not None
         session = sessions.get_session(session_id, recent=3) if use_session else None
+        if session and companies is not None:
+            for turn in session["turns"]:
+                check_sources(turn)
         if use_session and session is None:
             _reject(404, "not_found")
         # Older clients omit the precondition. Explicit null means an empty chat.
@@ -918,6 +1024,13 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
                         session_id=session_id if use_session else None, progress=progress, answer_engine="grounded",
                         rollout_bucket=bucket, context_mode=mode, memory_context=context, request_id=request_id,
                         graph_mode_requested=payload.graph_mode, qa_mode=payload.qa_mode)
+                observations = (result.get("fact_layer") or {}).get("observations_used", [])
+                if observations:
+                    result["restatements"] = restatement_evidence(observations, getattr(retriever, "metadata", []))
+                    for ref in result["references"]:
+                        chunk = getattr(retriever, "_chunks_by_id", {}).get(ref.get("chunk_id"))
+                        if chunk and chunk["doc_id"] == ref.get("doc_id"):
+                            ref.update(document_title=chunk.get("document_title"), table_pages=chunk.get("pages"))
         except ContextModeError:
             _reject(422, "invalid_request")
         except GraphUnavailableError:
@@ -928,6 +1041,10 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
         rewrite = result.get("session_rewrite") or {"original_query": question, "standalone_query": question,
                                                     "resolved_slots": {}, "rewritten": False}
         public = _projection(result, execution, request_id, rewrite, session_id, payload)
+        check_sources(public, query_index_dir or index_dir)
+        if public_demo and public["status"] is None:
+            public.update(status="not_found", answer="离线模式未找到可核验的结构化事实，无法生成结论。")
+            public["execution_trace"]["verification_status"] = public["status"]
         traces.mkdir(parents=True, exist_ok=True)
         trace_path = traces / f"{result['run_id']}.json"
         _write(trace_path, result["pipeline_trace"])
@@ -983,7 +1100,7 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
             _reject(422, "analysis_not_matched")
         if result.status == "error":
             _reject(503, "analysis_unavailable")
-        return public_payload(result.to_dict())
+        return check_sources(public_payload(result.to_dict()))
 
     def query_analysis(**options):
         try:
@@ -993,27 +1110,31 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
 
     @app.post("/v1/analysis/run")
     def analysis_run(payload: AnalysisInput, request: Request):
-        return analysis_response(request, analysis.run(payload.request()))
+        protect(payload, request)
+        return analysis_response(request, limited(analysis.run, payload.request()))
 
     @app.post("/v1/analysis/query")
     def analysis_query(payload: AnalysisQueryInput, request: Request):
-        return analysis_response(request, query_analysis(**payload.model_dump()))
+        protect(payload, request)
+        return analysis_response(request, limited(query_analysis, **payload.model_dump()))
 
     @app.post("/v1/qa")
     def qa(payload: QAInput, request: Request):
+        protect(payload, request)
         mode = qa_mode(payload)
         if payload.analysis_mode == "auto" and payload.qa_mode == "legacy":
             result = query_analysis(query=payload.question, kb_version=payload.kb_version,
                                     as_of_date=payload.as_of_date.isoformat() if payload.as_of_date else None)
             if result is not None:
                 return analysis_response(request, result)
-        result = ask(payload, request.state.request_id, mode=mode)
+        result = limited(ask, payload, request.state.request_id, mode=mode)
         if (result["error"] or {}).get("code") == "graph_unavailable":
             return JSONResponse(result["error"], status_code=503)
         return result
 
     @app.post("/v1/qa/stream")
     async def qa_stream(payload: QAInput, request: Request):
+        protect(payload, request)
         mode = qa_mode(payload)
         request_id = request.state.request_id
         loop = asyncio.get_running_loop()
@@ -1034,8 +1155,8 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
 
         def worker():
             try:
-                with request_scope(request_id, disconnected=disconnected):
-                    final = ask(payload, request_id, publish, entrypoint="api_stream", mode=mode)
+                with access.scoped(companies), request_scope(request_id, disconnected=disconnected):
+                    final = limited(ask, payload, request_id, publish, entrypoint="api_stream", mode=mode)
                 if final["status"] in {"answered", "partial"}:
                     for segment in final["verified_answer"].splitlines(keepends=True):
                         enqueue("delta", {"text": segment})
@@ -1055,10 +1176,17 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
             task = asyncio.create_task(run_in_threadpool(worker))
             streams[task] = disconnected
             task.add_done_callback(streams.pop)
+            deadline = loop.time() + public_timeout_seconds
             while True:
                 try:
-                    event, data = await asyncio.wait_for(events.get(), timeout=15)
+                    remaining = min(15, deadline - loop.time()) if public_demo else 15
+                    event, data = await asyncio.wait_for(events.get(), timeout=remaining)
                 except TimeoutError:
+                    if public_demo and loop.time() >= deadline:
+                        disconnected.set()
+                        yield _event("error", _error_body(request_id, "timeout"))
+                        yield _event("done", {"request_id": request_id})
+                        break
                     yield ": keepalive\n\n"
                     continue
                 yield _event(event, data)
@@ -1068,12 +1196,16 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
         return _DisconnectAwareStream(stream(), disconnected=disconnected)
 
     @app.post("/v1/sessions", status_code=201)
-    def create_session(payload: SessionInput | None = None):
-        return sessions.create_session((payload or SessionInput()).title)
+    def create_session(request: Request, response: Response, payload: SessionInput | None = None):
+        if public_demo:
+            response.set_cookie("fra_visitor", request.state.visitor, httponly=True, samesite="strict",
+                                secure=request.url.scheme == "https")
+        title = (payload or SessionInput()).title
+        return sessions.create_session(title, owner=request.state.owner) if public_demo else sessions.create_session(title)
 
     @app.get("/v1/sessions")
-    def list_sessions():
-        return sessions.list_sessions()
+    def list_sessions(request: Request):
+        return sessions.list_sessions(owner=getattr(request.state, "owner", None))
 
     @app.get("/v1/sessions/{session_id}")
     def get_session(session_id: UUID):
@@ -1082,6 +1214,7 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
             _reject(404, "not_found")
         for turn in session["turns"]:
             turn.pop("trace_path", None)
+            check_sources(turn)
         return session
 
     @app.put("/v1/sessions/{session_id}/title")
@@ -1391,6 +1524,14 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
                 "jobs": [{key: job.get(key) for key in ("job_id", "status", "operation", "kb_version_id")}
                          for job in state["jobs"]]}
 
+        payload.update(public_demo_mode=public_demo, llm_configured=not public_demo and bool(
+            client_factory or os.getenv("DEEPSEEK_API_KEY")), allowed_companies=sorted(companies) if companies is not None else None)
+        if public_demo or companies is not None:
+            payload["jobs"] = []
+            payload["documents"] = [d for d in payload["documents"] if access.permitted(d["company"])]
+            payload["current"]["doc_count"] = len(payload["documents"])
+            payload["current"]["chunk_count"] = sum(d.get("chunk_count", 0) for d in state["documents"]
+                                                    if access.permitted(d.get("company")))
         if catalog_version is not None:
             try:
                 snapshot = resolve_snapshot(index_dir, catalog_version)
@@ -1398,12 +1539,23 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
                     payload["annual_catalog"] = annual_catalog(read_index_identity(index_dir, _resolved=snapshot))
             except (OSError, ValueError, RuntimeError):
                 _reject(503, "analysis_unavailable")
-        return payload
+        return check_sources(payload)
 
     @app.get("/v1/kb/versions")
     def kb_versions():
         require_kb()
-        return kb.versions()
+        versions = kb.versions()
+        if companies is None:
+            return versions
+        visible = []
+        for version in versions:
+            directory = kb.root / "snapshots" / version["kb_version_id"]
+            docs = [doc for doc in _read(directory / "catalog.json").values()
+                    if access.permitted(doc.get("company"))]
+            if docs:
+                visible.append({**version, "doc_count": len(docs),
+                                "chunk_count": sum(doc.get("chunk_count", 0) for doc in docs)})
+        return visible
 
     @app.get("/v1/kb/graph/summary")
     def kb_graph_summary(kb_version: str | None = Query(None, max_length=80)):
@@ -1420,6 +1572,15 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
 
     @app.post("/v1/kb/diff")
     def kb_diff(payload: DiffInput, request: Request):
+        if not access.safe_input(payload.model_dump()):
+            _reject(403, "forbidden")
+        if public_demo:
+            payload.dry_run = True
+            payload.retrieval_mode = "bm25"
+            payload.with_analysis = False
+        return limited(compare_versions, payload, request)
+
+    def compare_versions(payload, request):
         require_kb()
         as_of = payload.as_of_date.isoformat() if payload.as_of_date else None
         options = {
@@ -1465,7 +1626,7 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
             _reject(422, "invalid_request")
         except (OSError, RuntimeError):
             _reject(503, "index_unavailable")
-        return _safe_snapshot({"request_id": request.state.request_id, **result})
+        return check_sources(public_payload({"request_id": request.state.request_id, **result}))
 
     @app.post("/v1/kb/documents/batch", status_code=202)
     def upload_batch(files: list[UploadFile], request: Request, manifest: str = Form("{}"),
@@ -1674,4 +1835,6 @@ def create_app(*, index_dir=None, session_db=None, memory_db=None, feedback_dir=
     def ops_rollback(payload: ReasonInput, request: Request):
         return audited_rollout(request, "rollback", ops.rollout.rollback_canary, payload)
 
+    if dist := os.getenv("FINANCIAL_RAG_FRONTEND_DIST"):
+        app.mount("/", StaticFiles(directory=dist, html=True), name="frontend")
     return app

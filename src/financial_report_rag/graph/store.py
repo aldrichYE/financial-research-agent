@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 import sqlite3
 
+from .. import access
 from .builder import extract_financial_graph
 from .schema import (
     CREATE_SCHEMA, EDGE_TYPES, GRAPH_MANIFEST_SCHEMA, GRAPH_STORE_NAME, GRAPH_STORE_SCHEMA_VERSION, NODE_TYPES,
@@ -77,9 +78,21 @@ def verify_graph_store(path, *, kb_version_id, chunks, catalog=None) -> dict:
     return _counts(nodes, edges)
 
 
+@contextmanager
+def scoped_graph_reader(path):
+    with closing(connect_graph_store(path)) as connection:
+        if access.companies() is not None:
+            # Connection-local views also scope SQL roots and intermediate hops.
+            connection.create_function("issuer_allowed", 1, access.permitted, deterministic=True)
+            connection.execute("""CREATE TEMP VIEW graph_nodes AS SELECT * FROM main.graph_nodes
+                                  WHERE node_type='metric' OR issuer_allowed(company)""")
+            connection.execute("""CREATE TEMP VIEW graph_edges AS SELECT * FROM main.graph_edges
+                                  WHERE issuer_allowed(company)""")
+        yield connection
+
 def read_graph_summary(path) -> dict:
     """Report counts and coverage from an immutable database without re-extraction."""
-    with closing(connect_graph_store(path)) as connection:
+    with scoped_graph_reader(path) as connection:
         nodes = Counter(dict(connection.execute("SELECT node_type, COUNT(*) FROM graph_nodes GROUP BY node_type")))
         edges = Counter(dict(connection.execute("SELECT edge_type, COUNT(*) FROM graph_edges GROUP BY edge_type")))
         coverage = connection.execute(

@@ -3,6 +3,11 @@ import json
 import os
 from pathlib import Path
 import unittest
+from importlib.util import find_spec
+
+if find_spec("docling_core") is None:
+    raise unittest.SkipTest("Optional native tables require requirements-docling.txt")
+
 from docling_core.types.doc.document import DoclingDocument
 from financial_report_rag.parsing import native_tables as n
 from financial_report_rag.processing import table_facts as f

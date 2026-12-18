@@ -9,6 +9,7 @@ from decimal import localcontext
 import re
 import unicodedata
 
+from .. import access
 from ..data.company_identity import CompanyDirectory, normalize_name
 from ..generation.calculator import parse_decimal
 from ..retrieval.evidence import FORWARD_LOOKING, _query_statement_scope, _report_year_mentions
@@ -201,6 +202,8 @@ def document_rows(documents):
     for entry in documents.values() if isinstance(documents, Mapping) else documents:
         company = entry.get("company")
         names = entry.get("companies") or ([company] if company else [])
+        if access.companies() is not None and (not names or not all(map(access.permitted, names))):
+            continue
         aliases = entry.get("aliases") or []
         result.append({**entry, "companies": list(names), "aliases": list(aliases)})
     return result

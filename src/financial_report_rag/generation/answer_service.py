@@ -16,6 +16,7 @@ from financial_report_rag.retrieval.routed_retriever import (
     EmbeddingUnavailableError, GraphUnavailableError, graph_receipt, retrieval_error_detail,
 )
 from financial_report_rag.retrieval.snapshot_leases import lease_managed_answer
+from .. import access
 from .calculator import calculate, parse_decimal
 from .citation_verifier import CitationVerifier, _anchored_numbers, literal_text_is_present, reference_number
 from ..facts.dag_ir import PlannerMode
@@ -816,6 +817,8 @@ def answer_question(retriever_factory, query, question_type="auto", *, index_ide
     from ..service.context_mode import display_amounts, resolve_context
 
     check_request_connected()
+    if not access.safe_input(query):
+        raise ValueError("查询未通过安全检查")
     validate_agent_options(agent_mode, max_agent_steps)
     index_identity = index_identity or {}
     if index_dir is not None:

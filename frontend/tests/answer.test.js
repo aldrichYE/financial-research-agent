@@ -242,3 +242,63 @@ describe('native research answers', () => {
     expect(view.querySelectorAll('tbody tr')).toHaveLength(1)
   })
 })
+
+import ResearchPanel from '../src/ResearchPanel.vue'
+import { cases, factCards } from '../src/answer'
+
+describe('research workbench', () => {
+  it('keeps both disclosure cutoffs on the same question', () => {
+    expect(cases).toHaveLength(4)
+    expect(cases[0].dates).toEqual(['2025-03-24', '2025-03-25'])
+  })
+  it('renders authorized evidence with its table header and zero-cost trace', () => {
+    const node = mount(ResearchPanel, { turn: {
+      ...turn, references: [{ ...reference, table_pages: [39, 40] }],
+      execution_trace: { stages: { prepare: { elapsed_ms: 0, status: 'executed' } },
+        request_id: 'r1', token_usage: { total_tokens: 0 }, model_calls: 0, cost_usd: 0 },
+    } })
+    expect(node.textContent).toContain('p.39–40')
+    expect(node.textContent).toContain(fact.quote)
+    expect(node.textContent).toContain('0 ms')
+    expect(node.textContent).toContain('Tokens 0')
+    expect(node.querySelector('details').open).toBe(false)
+  })
+  it('never attaches mismatched evidence to a fact or refusal', () => {
+    expect(factCards({ ...turn, status: 'not_found' })).toEqual([])
+    expect(factCards({ ...turn, references: [{ ...reference, company: '乙' }] })).toEqual([])
+  })
+})
+
+it('submits the selected disclosure date through the public streaming workbench', async () => {
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
+  const requests = []
+  vi.stubGlobal('fetch', async (path, options) => {
+    if (path === '/v1/qa/stream') {
+      requests.push(JSON.parse(options.body))
+      return new Response('event: stage\ndata: {"stage":"prepare"}\n\nevent: final\ndata: {"status":"not_found","answer":"未覆盖该期间","execution_trace":{"request_id":"fixture-run"}}\n\n')
+    }
+    if (path === '/v1/sessions') return Response.json(options.method === 'POST' ? { session_id: 's' } : [])
+    return Response.json({ public_demo_mode: true, allowed_companies: ['比亚迪股份有限公司'] })
+  })
+  const { default: App } = await import('../src/App.vue')
+  const node = mount(App, {})
+  await vi.waitFor(() => expect(node.textContent).toContain('离线 · 确定性'))
+  expect(node.textContent).not.toContain('上汽集团')
+  node.querySelector('.date-pair button').click()
+  await vi.waitFor(() => expect(node.textContent).toContain('fixture-run'))
+  expect(requests[0]).toMatchObject({ question: cases[0].question, as_of_date: '2025-03-24', dry_run: true })
+  expect(node.textContent).toContain('未覆盖该期间')
+})
+
+it('shows short contiguous table spans and falls back to the observed physical page across gaps', () => {
+  for (const [table_pages, page, expected] of [
+    [[72, 73], 73, '72–73'],
+    [[145, 158], 145, '145'],
+    [[126, 140], 126, '126'],
+    [[41, 42, 43], 42, '41–43'],
+    [[41, 42, 43, 44], 42, '42'],
+  ]) {
+    const references = [{ ...reference, table_pages, pages: [page] }]
+    expect(factCards({ ...turn, references })[0].pages).toBe(expected)
+  }
+})

@@ -8,8 +8,9 @@ from pathlib import Path
 import re
 import unicodedata
 
+from .. import access
 from .schema import ACCOUNT_ALIASES, CANONICAL_METRIC_LINEAGE
-from .store import connect_graph_store
+from .store import connect_graph_store, scoped_graph_reader
 
 
 _NOTE_INTENT = re.compile(r"附注|明细|构成|分解|原因|为何|为什么|变动说明|重分类|会计政策|占比|来源|怎么来的")
@@ -109,7 +110,7 @@ class GraphRetriever:
             raise ValueError(f"未知图谱检索模式：{mode}")
         query = _query_text(query)
         triggers, _ = _triggers(query)
-        with closing(connect_graph_store(self.graph_db_path)) as connection:
+        with scoped_graph_reader(self.graph_db_path) as connection:
             if _entities(connection, query).fetchone() is not None:
                 triggers.append("entity_name")
         return bool(triggers), triggers
@@ -125,9 +126,11 @@ class GraphRetriever:
         triggers, metrics = _triggers(query)
 
         def permitted(row):
+            if not access.permitted(row["company"]) and not ("node_type" in row.keys() and row["node_type"] == "metric"):
+                return False
             return _allowed(row, allowed_doc_ids, preferred_scope)
 
-        with closing(connect_graph_store(self.graph_db_path)) as connection:
+        with scoped_graph_reader(self.graph_db_path) as connection:
             seed_ids, eligible = _seed_nodes(connection, seed_chunks, permitted)
             entities = {row["node_id"] for row in _entities(connection, query) if permitted(row)}
             if entities:
@@ -161,6 +164,8 @@ class GraphRetriever:
         best, cached_nodes = {}, {}
         deepest = 0
         for root, route in roots:
+            if not permitted(root):
+                continue
             matched_account = root["canonical_key"] in query or any(
                 alias in query and canonical == root["canonical_key"] for alias, canonical in ACCOUNT_ALIASES.items())
             frontier = [([root], [])]

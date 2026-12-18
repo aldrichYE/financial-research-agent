@@ -4,6 +4,8 @@
 
 ## 主线文档
 
+- [离线投研工作台](public-demo.md) 介绍演示快照、重述核对、权限和离线验收。
+
 - [Vue 财报问答 V1.0](vue-qa-v1.md) 介绍前后端启动、会话、证据回读和联调。
 
 - [project_guide_project2.md](project_guide_project2.md)：原始项目指导。

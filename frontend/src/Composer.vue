@@ -91,6 +91,7 @@ watch(
       v-model="draft"
       :rows="home ? 2 : 1"
       maxlength="4000"
+      :disabled="busy"
       aria-label="财报问题"
       :placeholder="home ? '输入公司、年份或财务问题…' : '继续追问…'"
       @keydown.enter="enter"

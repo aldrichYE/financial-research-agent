@@ -18,6 +18,7 @@ from typing import Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
+from .. import access
 from ..data.company_identity import CompanyDirectory
 from ..graph.schema import GRAPH_STORE_NAME
 from ..request_context import RequestDisconnected, check_request_connected
@@ -485,6 +486,8 @@ class RoutedRetriever:
         if self.config.rerank_mode is None:
             self.config = replace(self.config, rerank_mode="auto" if self._is_cloud_index() else "off")
         self.metadata = load_chunk_metadata(self.index_dir / "chunks_meta.jsonl")
+        self._restricted = access.companies() is not None
+        self.metadata = [row for row in self.metadata if access.safe_chunk(row)]
         self._chunks_by_id = {chunk["chunk_id"]: chunk for chunk in self.metadata if chunk.get("chunk_id")}
         self.documents = registered_documents(self.metadata)
         self.embedder = None
@@ -495,6 +498,13 @@ class RoutedRetriever:
         self._local_rerank_lock = Lock()
         self._validated_vector_dimension = None
         self.bm25_store = BM25Store.load(self.bm25_path)
+        store = self.bm25_store
+        selected = [(row, terms) for row, terms in zip(store.chunks, store.tokenized_corpus, strict=True)
+                    if access.safe_chunk(row)]
+        if len(selected) != len(store.chunks):
+            self.bm25_store = BM25Store([r for r, _ in selected], [t for _, t in selected],
+                                       store.tokenizer, store.include_source)
+            self._restricted = True
         structured = self._is_cloud_index() or bool(self.kb_version_id)
         self.parent_store = ParentDocumentStore(self.metadata, structured=structured)
         self._graph_parent_store = self.parent_store if structured else None
@@ -555,7 +565,7 @@ class RoutedRetriever:
             query, getattr(self, "metadata", []), inventory=getattr(self, "documents", None),
             as_of_date=as_of_date, version_registry=version_registry,
             version_metadata=getattr(self, "version_metadata", None))
-        if self.config.graph_mode == "off" or not coverage["allow_context"] or coverage.get("matched_doc_ids"):
+        if (self.config.graph_mode == "off" and not getattr(self, "kb_version_id", None)) or not coverage["allow_context"] or coverage.get("matched_doc_ids"):
             return coverage
         if coverage.get("company_match_status") == "ambiguous":
             return {**coverage, "allow_context": False, "code": "company_ambiguous",
@@ -597,6 +607,9 @@ class RoutedRetriever:
                 return RoutedRetrievalOutput.skipped_for_coverage(query, kind, self.config.retrieval_mode,
                                                                  {**scope, "code": "no_effective_report_version"},
                                                                  self.config.graph_mode)
+        if getattr(self, "_restricted", False):
+            visible = {doc["doc_id"] for doc in self.documents}
+            allowed_doc_ids = visible if allowed_doc_ids is None else visible & allowed_doc_ids
         matched = scope.get("matched_doc_ids")
         if matched is not None:
             allowed_doc_ids = set(matched) if allowed_doc_ids is None else allowed_doc_ids & set(matched)
@@ -606,6 +619,9 @@ class RoutedRetriever:
                   for company, ids in (company_doc_ids or {}).items()}
         groups = {company: ids for company, ids in groups.items() if ids}
         mode = self.config.retrieval_mode
+        # A shared FAISS index cannot enforce a document predicate before scoring.
+        if getattr(self, "_restricted", False):
+            mode = "bm25"
         if mode == "bm25" or allowed_doc_ids == set():
             return self._retrieve(query, kind, allowed_doc_ids, groups, scope, "bm25" if mode == "bm25" else "skipped")
         try:

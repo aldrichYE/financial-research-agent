@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
 
+from .. import access
 from ..retrieval.index_identity import read_index_identity, resolve_snapshot
 from ..retrieval.snapshot_leases import snapshot_lease
 from ..retrieval.routed_retriever import RoutedRetriever, RoutedRetrieverConfig
@@ -41,7 +42,7 @@ class RetrieverPool:
     def _acquire(self, resolved, index_type, bm25_path):
         directory, root, version = resolved
         sparse = Path(bm25_path).expanduser().resolve() if bm25_path else directory / "bm25.pkl"
-        key = (directory, version, index_type, sparse)
+        key = (directory, version, index_type, sparse, access.companies())
         with self._lock:
             if self._closed:
                 raise RuntimeError("RetrieverPool is closed")

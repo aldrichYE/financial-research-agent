@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 
+from .. import access
 from ..data.company_identity import CompanyDirectory
 from ..generation.answer_service import FLASH_BASE_URL, default_deepseek_model
 from ..generation.calculator import _decimal_text, parse_decimal
@@ -70,14 +71,17 @@ def _load_snapshot(kb_root: str | Path, kb_version: str | None, *, as_of_date: s
     if not catalog_path.is_file():
         raise ValueError(f"快照 {identity.get('kb_version_id') or kb_version} 缺少 catalog.json")
     catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    catalog = {key: doc for key, doc in catalog.items() if access.permitted(doc["company"])}
     version_id = identity["kb_version_id"]
+    scope = tuple(access.companies() or ())
+    clause = "" if access.companies() is None else "AND company IN (" + ",".join("?" for _ in scope) + ") "
     with closing(connect_fact_store(facts_path)) as conn:
         rows = [
             dict(row)
             for row in conn.execute(
                 "SELECT * FROM fact_observations WHERE kb_version_id = ? "
-                "ORDER BY company, period_end, metric_code, statement_scope, observation_id",
-                (version_id,),
+                + clause + "ORDER BY company, period_end, metric_code, statement_scope, observation_id",
+                (version_id, *scope),
             )
         ]
     docs, governance = _time_context(catalog, as_of_date, None)

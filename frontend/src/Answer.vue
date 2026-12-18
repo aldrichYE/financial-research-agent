@@ -146,6 +146,10 @@ function choose(id, quote) {
         </tbody>
       </table>
     </div>
+    <div v-if="turn.execution_trace?.dag_node_count && turn.calculations?.length && valid" class="conclusion">
+      {{ turn.calculations.at(-1).label }}
+      <strong>{{ formatted(turn.calculations.at(-1).computed_value) }} {{ turn.calculations.at(-1).result_unit }}</strong>
+    </div>
     <section v-if="card" class="confirmation">
       <strong>{{ card.prompt || card.question }}</strong>
       <ol v-if="card.plan_preview?.length">

@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, ValidationError
 
+from .. import access
 from ..analysis import AnalysisEngine, AnalysisRequest
 from ..data.company_identity import CompanyDirectory
 from ..facts import derived_formulas as df
@@ -155,6 +156,7 @@ class FinancialTools:
         self.ledger = EvidenceLedger()
         self.path = directory / "facts.sqlite"
         self.catalog = json.loads((directory / "catalog.json").read_text())
+        self.catalog = {key: row for key, row in self.catalog.items() if access.permitted(row["company"])}
         self.cutoff, self.store = cutoff, store
         docs = document_rows(self.catalog)
         self.report_years = {d["doc_id"]: int(d["report_period"]["end"][:4]) for d in docs}
@@ -175,6 +177,8 @@ class FinancialTools:
             args = TOOLS[name][0].model_validate_json(raw)
         except ValidationError as exc:
             return {"error": "invalid_arguments", "issues": exc.errors(include_url=False, include_input=False, include_context=False)}
+        if not access.safe_input(args.model_dump()):
+            return {"error": "invalid_arguments"}
         if name == GROUND:
             try:
                 return self.ledger.ground(args)
@@ -219,6 +223,8 @@ class FinancialTools:
                     if row.chunk.get("doc_id") not in ids or row.chunk.get("company") != company:
                         return {"error": "scope_violation"}
                     chunk_id = row.chunk["chunk_id"]
+                    if not access.safe_chunk(row.chunk):
+                        continue
                     if chunk_id in self.seen_chunks or chunk_id in fresh:
                         skipped += 1
                         continue

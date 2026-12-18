@@ -1,8 +1,9 @@
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { Library, PanelLeft, Pencil, Plus, X } from '@lucide/vue'
-import { authenticate, catalog, json, needToken, readAnswer, request } from './api'
-import { stages } from './answer'
+import { runtime, authenticate, catalog, json, needToken, readAnswer, request } from './api'
+import ResearchPanel from './ResearchPanel.vue'
+import { cases, shortName, stages } from './answer'
 import Composer from './Composer.vue'
 import Answer from './Answer.vue'
 import Evidence from './Evidence.vue'
@@ -21,6 +22,14 @@ const notice = ref('')
 const composer = ref(null)
 const timeline = ref(null)
 const qaMode = ref('legacy')
+const cutoff = ref('')
+const availableCases = computed(() => cases.filter(item => !runtime.value?.allowed_companies ||
+  runtime.value.allowed_companies.some(name => shortName(name) === item.issuer)))
+function tryCase(item, date = '') {
+  cutoff.value = date
+  qaMode.value = 'legacy'
+  send(null, null, item.question)
+}
 const home = computed(() => !chat.value.turns.length && !chat.value.loading)
 let requestNumber = 0
 const groups = computed(() => {
@@ -53,6 +62,7 @@ function connect() {
     })
     .catch(() => {
       documents.value = []
+      notice.value = '无法读取知识库状态。'
     })
 }
 function edit(session) {
@@ -131,7 +141,7 @@ async function send(retry, selectionTurn, choice) {
   const mode = selectionTurn ? 'llm_native' : retry?.qa_mode || qaMode.value
   const pin = selectionTurn
     ? { kb_version: selectionTurn.kb_version_id, as_of_date: selectionTurn.effective_as_of_date || selectionTurn.as_of_date }
-    : retry?.pin
+    : retry?.pin || { as_of_date: cutoff.value || null }
   if (selectionTurn) qaMode.value = mode
   if (!question || current.busy || current.loading) return
   const turn = reactive({ original_query: question, qa_mode: mode, pin, status: 'running', preview: '', stage: '准备提问' })
@@ -153,7 +163,8 @@ async function send(retry, selectionTurn, choice) {
       method: 'POST',
       body: {
         session_id: current.id, question, context_mode: 'session_working', expected_latest_turn_id: previousId,
-        ...(mode === 'llm_native' ? { qa_mode: mode, ...pin } : {}),
+        qa_mode: mode, ...pin,
+        ...(runtime.value?.public_demo_mode ? { dry_run: true } : {}),
       },
     })
     const final = await readAnswer(response.body, (event, data) => {
@@ -165,6 +176,8 @@ async function send(retry, selectionTurn, choice) {
     turn.status = 'interrupted'
     turn.preview = ''
     turn.answer =
+      err.status === 403 ? '当前权限或安全策略不允许此操作。' :
+      err.message === 'timeout' ? '本次查询超时，请稍后重试。' :
       err.status === 429
         ? '请求较多，请稍后重试。'
         : err.message === 'session_conflict'
@@ -267,18 +280,32 @@ onUnmounted(() => {
         <button v-if="!sidebar" class="square" aria-label="展开侧栏" @click="sidebar = true">
           <PanelLeft />
         </button>
-        财报问答
-        <select v-model="qaMode" class="qa-mode" aria-label="问答模式" :disabled="chat.busy || chat.loading">
+        <strong>观澜 · 财报投研</strong>
+        <span class="mode-badge">{{ !runtime ? (notice ? '连接异常' : '读取状态中') : runtime.public_demo_mode ? '离线 · 确定性' : runtime.llm_configured ? '在线 · 已配置模型' : '未配置模型' }}</span>
+        <label class="cutoff">披露截止日 <input type="date" v-model="cutoff" :disabled="chat.busy" /></label>
+        <select v-if="!runtime?.public_demo_mode" v-model="qaMode" class="qa-mode" aria-label="问答模式" :disabled="chat.busy || chat.loading">
           <option value="legacy">标准问答</option>
           <option value="llm_native">研究助手</option>
         </select>
       </header>
+      <nav class="case-strip" aria-label="投研案例" v-if="availableCases.length">
+        <section v-for="item in availableCases" :key="item.title">
+          <button :disabled="chat.busy || chat.loading" :title="item.question" @click="tryCase(item, item.dates?.at(-1))">
+            <small>{{ item.issuer }}</small>{{ item.title }}
+          </button>
+          <div v-if="item.dates" class="date-pair">
+            <button v-for="date in item.dates" :key="date" :disabled="chat.busy || chat.loading"
+                    :aria-pressed="cutoff === date" @click="tryCase(item, date)">{{ date.slice(5) }}</button>
+          </div>
+        </section>
+      </nav>
       <div v-if="notice" class="notice fl" role="alert">
         {{ notice }}<button @click="connect">重新连接</button>
       </div>
       <div v-if="chat.loading" class="loading">正在读取对话…</div>
       <div v-else-if="!home" ref="timeline" class="timeline">
         <article v-for="(turn, i) in chat.turns" :key="turn.turn_id || i" class="conversation">
+          <div class="result-column">
           <div class="bubble">{{ turn.original_query }}</div>
           <Answer
             :turn="turn"
@@ -289,6 +316,9 @@ onUnmounted(() => {
             @fill="fill"
             @retry="send(turn)"
           />
+          </div>
+          <ResearchPanel v-if="turn.execution_trace" :turn="turn"
+                         @choose="(id, quote) => selectEvidence(turn, id, quote)" />
         </article>
       </div>
       <div class="body">

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import time
 
+from .. import access
 from .dag_executor import refusal
 from .dag_ir import PlannerMode
 from .dag_planner import plan_dag_query
@@ -52,7 +53,7 @@ def run_fact_query(identity, query, question_type, *, as_of_date=None, version_r
     if plan is None:
         return None
     key = None
-    if cache_namespace is not None and identity.get("is_managed_kb") and fact_cache_enabled():
+    if access.companies() is None and cache_namespace is not None and identity.get("is_managed_kb") and fact_cache_enabled():
         if binding := bind_external_registry(version_registry):
             pinned_registry, registry_digest, registry_source = binding
             key = fact_cache_key(identity, plan, catalog_bytes, registry_digest, cache_namespace, planner_mode=planner_mode)
@@ -246,3 +247,41 @@ def render_fact_answer(result, *, include_gaps=True):
         lines.append("### 覆盖范围与缺口")
         lines.extend(f"- {_text(gap)}" for gap in result["missing"])
     return "\n\n".join(lines)
+
+
+def restatement_evidence(observations, chunks):
+    """Attach verbatim adjustments only when the same filing reconciles all three amounts."""
+    from decimal import Decimal
+
+    comparisons = []
+    for row in observations:
+        if not row.get("differs_from_original") or not row.get("original_citation"):
+            continue
+        if not row.get("scale_to_cny_yuan"):
+            continue
+        delta = ((Decimal(row["normalized_value_yuan"]) - Decimal(row["original_value_yuan"]))
+                 / Decimal(row["scale_to_cny_yuan"]))
+        after = Decimal(row["normalized_value_yuan"]) / Decimal(row["scale_to_cny_yuan"])
+        item = dict(original=row["original_citation"], revised=row["citation"],
+                    delta=str(delta), unit=row["unit"], company=row["company"])
+        for chunk in chunks:
+            if chunk.get("doc_id") != row["doc_id"] or not access.safe_chunk(chunk):
+                continue
+            text = chunk.get("text", "")
+            prefix, sep, section = text.partition(row["period_end"][:4] + "年 |")
+            if not sep or "追溯调整" not in prefix or row["metric_label_raw"] not in "".join(prefix.split()):
+                continue
+            for line in section.splitlines():
+                fields = [s.strip().replace(",", "") for s in line.split("|") if s.strip()]
+                if len(fields) != 4 or fields[0] != row["metric_label_raw"]:
+                    continue
+                values = [re.sub(r"^\(([\d.]+)\)$", r"-\1", v) for v in fields[1:]]
+                if all(re.fullmatch(r"-?\d+(?:\.\d+)?", v) for v in values) and (
+                        list(map(Decimal, values)) == [after - delta, delta, after]):
+                    item["note"] = dict(doc_id=row["doc_id"], pages=chunk["pages"],
+                                        chunk_id=chunk["chunk_id"], quote=text[:text.index(line, len(prefix))+len(line)])
+                    break
+            if "note" in item:
+                break
+        comparisons.append(item)
+    return comparisons

@@ -36,3 +36,5 @@ logs/
 docs/brain/
 .understand-anything/
 /.env
+!demo/public_demo_kb/snapshots/*/bm25.pkl
+demo/public_demo_kb/.active_leases/

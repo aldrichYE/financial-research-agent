@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 
+from .. import access
 from ..facts.query_plan import (
     METRIC_LABELS, _COVERED, _KNOWN_RATIOS, _MARKET, _METRIC, _NARRATIVE_TAIL,
     _cutoff, _name_residue, document_rows,
@@ -79,20 +80,20 @@ def select_context_mode(mode, *, session_id=None, profile_id=None):
 
 
 @lru_cache(maxsize=8)
-def _read_documents(directory, catalog, identity_id):
+def _read_documents(directory, catalog, identity_id, issuer_scope=None):
     if catalog and Path(catalog).is_file():
         return document_rows(json.loads(Path(catalog).read_text(encoding="utf-8")))
     chunks = Path(directory) / "chunks_meta.jsonl" if directory else None
     if chunks and chunks.is_file():
         with chunks.open(encoding="utf-8") as rows:
-            return registered_documents(json.loads(row) for row in rows if row.strip())
+            return registered_documents(chunk for row in rows if row.strip() and access.safe_chunk(chunk := json.loads(row)))
     return None
 
 
 def _read_identity_documents(identity):
     snapshot = identity.get("snapshot_dir")
     return _read_documents(identity.get("index_dir"), str(Path(snapshot) / "catalog.json") if snapshot else None,
-                           identity.get("identity_id"))
+                           identity.get("identity_id"), access.companies())
 
 
 def _remembered_issuer_names(labels, directory):

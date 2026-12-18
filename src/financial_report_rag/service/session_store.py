@@ -12,7 +12,7 @@ from .memory_store import _WORKING_SCHEMA, _require_session, _save_finding, _upd
 
 
 _NATIVE_FIELDS = ("qa_mode", "verified_table", "narrative", "verified_answer")
-_ANSWER_FIELDS = ("facts", "calculations", "analysis", "missing", "pipeline_trace_summary",
+_ANSWER_FIELDS = ("execution_trace", "restatements", "facts", "calculations", "analysis", "missing", "pipeline_trace_summary",
                   "follow_up_suggestions", "display_amounts", "question_type")
 _TURN_FIELDS = ("original_query", "standalone_query", "session_rewrite", "resolved_slots", "as_of_date",
                 "kb_version_id", "run_id", "status", "answer", "references", "trace_path",
@@ -39,6 +39,10 @@ class SessionStore:
                 CREATE TABLE IF NOT EXISTS sessions (
                     session_id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS session_visitors (
+                    session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+                    owner TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS turns (
                     sequence INTEGER PRIMARY KEY AUTOINCREMENT, turn_id TEXT NOT NULL UNIQUE,
                     session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
@@ -61,13 +65,20 @@ class SessionStore:
     def _now():
         return datetime.now(timezone.utc).isoformat()
 
-    def create_session(self, title="新会话"):
+    def create_session(self, title="新会话", *, owner=None):
         row = {"session_id": str(uuid4()), "title": _clean_feedback(title.strip())[:160] or "新会话",
                "created_at": self._now()}
         with self._db() as db:
             db.execute("""INSERT INTO sessions(session_id, title, created_at)
                           VALUES (:session_id, :title, :created_at)""", row)
+            if owner:
+                db.execute("INSERT INTO session_visitors VALUES (?, ?)", (row["session_id"], owner))
         return {**row, "turns": []}
+
+    def owns(self, session_id, owner):
+        with self._db() as db:
+            return db.execute("SELECT 1 FROM session_visitors WHERE session_id=? AND owner=?",
+                              (session_id, owner)).fetchone() is not None
 
     def update_title(self, session_id, title=None):
         """Generate from the first persisted question unless the title was set manually."""
@@ -98,13 +109,15 @@ class SessionStore:
                              (session_id, turn_id)).fetchone()
         return json.loads(row["record"]) if row else None
 
-    def list_sessions(self):
+    def list_sessions(self, *, owner=None):
         with self._db() as db:
             return [dict(row) for row in db.execute("""
                 SELECT s.session_id, s.title, s.created_at, count(t.turn_id) AS turn_count FROM sessions s
-                LEFT JOIN turns t USING (session_id) GROUP BY s.session_id
+                LEFT JOIN turns t USING (session_id)
+                LEFT JOIN session_visitors v USING (session_id)
+                WHERE v.owner IS ? GROUP BY s.session_id
                 ORDER BY max(coalesce(t.created_at,s.created_at)) DESC, s.session_id
-            """)]
+            """, (owner,))]
 
     def get_session(self, session_id, *, recent=None):
         with self._db() as db:

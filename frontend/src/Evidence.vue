@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { FileText, X } from '@lucide/vue'
 import { json } from './api'
-import { excerpts, formatted, highlight, refId, uniqueRefs, unit } from './answer'
+import { physicalPages, excerpts, formatted, highlight, refId, uniqueRefs, unit } from './answer'
 
 const props = defineProps({ turn: Object, id: String, session: String, preferred: String })
 defineEmits(['close', 'choose'])
@@ -99,7 +99,7 @@ watch(
           source.doc_id
         }}
       </div>
-      <span v-if="source.pages?.length" class="page">PDF 第 {{ source.pages.join('、') }} 页</span>
+      <span v-if="source.pages?.length" class="page">物理页 {{ physicalPages(source) }}</span>
       <h3>{{ title }}</h3>
       <div v-if="source.col_header" class="mut">原表列名　{{ source.col_header }}</div>
       <div v-for="(f, index) in hit.facts" :key="index" class="mut">

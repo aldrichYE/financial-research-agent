@@ -27,7 +27,7 @@ SAMPLE_JSON = Path(os.environ.get(
 ))
 SAMPLE_PDF = Path(os.environ.get(
     "MINERU4_SAMPLE_PDF",
-    "<LOCAL_HOME>/Projects/financial_research_assistant/data/raw/"
+    "./data/raw/"
     "auto_financial_2023_2025_20261115_v1/byd_2025_annual_1225045351.pdf",
 ))
 

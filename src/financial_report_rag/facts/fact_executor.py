@@ -8,6 +8,7 @@ from decimal import Decimal, localcontext
 import operator
 import re
 
+from .. import access
 from ..generation.calculator import _decimal_text, calculate_with_value, parse_decimal
 from ..retrieval.report_governance import _identity, resolve_document_versions
 from .dag_ir import FinancialDAGPlan
@@ -38,6 +39,7 @@ def _placeholders(size):
 
 
 def _observations(path, kb_version_id, companies, metrics, periods):
+    companies = [name for name in companies if access.permitted(name)]
     if not companies:
         return []
     # SQL changes only by the number of placeholders. The schema and all
@@ -153,7 +155,8 @@ def _pick_observation(by_cell, docs, governance, company, year, metric, scope, e
     if (original and original["verification_status"] == "verified" and row["source_role"] == "comparative_period"
             and Decimal(row["normalized_value_yuan"]) != Decimal(original["normalized_value_yuan"])):
         source.update(differs_from_original=True, original_observation_id=original["observation_id"],
-                      original_value_yuan=original["normalized_value_yuan"])
+                      original_value_yuan=original["normalized_value_yuan"],
+                      original_citation=_source(original, docs[original["doc_id"]])["citation"])
     if not source["source"]:
         return None, _gap("missing_source", "快照未登记该观测的 PDF 证据路径", **location)
     return source, None

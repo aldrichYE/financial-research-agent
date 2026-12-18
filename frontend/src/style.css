@@ -905,3 +905,40 @@ mark {
 .verified th {
   min-width: 128px;
 }
+
+/* Research workspace */
+body { --ac: #075d59; --pale: #e5f3ef; --ink: #172e38; --nav: #eef2f2; }
+.titlebar { border-bottom: 1px solid var(--line); background: white; flex-wrap: wrap; height: auto; min-height: 64px; padding-block: 10px; }
+.mode-badge { color: var(--ac); background: var(--pale); border-radius: 20px; padding: 4px 10px; font-size: 12px; }
+.cutoff { margin-left: auto; color: var(--sub); font-size: 12px; }
+.cutoff input, .qa-mode { border: 1px solid var(--line); padding: 6px; color: var(--ink); border-radius: 6px; background: white; }
+.case-strip { display: grid; grid-template-columns: repeat(auto-fit,minmax(160px,1fr)); gap: 10px; padding: 16px 24px; }
+.case-strip section { display: flex; align-items: center; background: var(--paper); border: 1px solid var(--line); border-radius: 10px; }
+.case-strip section:hover { border-color: var(--ac); }
+.case-strip section > button { padding: 10px 12px; font-weight: 600; flex: 1; }
+.case-strip small { display: block; color: var(--sub); font-size: 11px; font-weight: 400; }
+.date-pair { display: grid; margin-right: 8px; font: 12px/1.65 monospace; }
+.date-pair button { color: var(--ac); padding: 1px 5px; border-radius: 4px; }
+.date-pair button:is(:hover,[aria-pressed=true]) { background: var(--pale); }
+.case-strip button:disabled { opacity: .55; }
+.conversation { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(300px, 1fr); gap: 26px; width: min(1220px, 100% - 48px); }
+.result-column { min-width: 0; overflow-wrap: anywhere; }
+.research { min-width: 0; overflow-wrap: anywhere; font-size: 13px; }
+.research h3 { font-size: 14px; margin: 0 0 12px; }
+.research small { font-weight: normal; color: var(--sub); margin-left: 6px; }
+.fact-card, .research details { display: grid; gap: 6px; background: white; border: 1px solid var(--line); border-radius: 9px; width: 100%; padding: 14px; margin-bottom: 10px; }
+.fact-card:hover { border-color: var(--ac); }
+.page-link { color: var(--ac); font-size: 12px; }
+.excerpt { white-space: pre-wrap; color: #52616a; background: #f5f7f8; padding: 8px; font-size: 12px; }
+.research summary { font-weight: 600; cursor: pointer; }
+.execution code { font-size: 11px; }
+.execution .fl { padding: 5px 0; border-bottom: 1px solid var(--line); }
+.conclusion { background: var(--pale); padding: 16px; margin-top: 16px; border-radius: 8px; }
+.conclusion strong { display: block; color: var(--ac); font-size: 23px; }
+@container (max-width: 840px) {
+  .conversation { grid-template-columns: minmax(0,1fr); width: calc(100% - 28px); }
+  .case-strip { grid-template-columns: repeat(2, minmax(0,1fr)); padding: 8px 12px; gap: 6px; }
+  .case-strip section > button { padding: 6px 8px; font-size: 13px; }
+  .titlebar { padding: 8px 12px; gap: 6px; }
+  .cutoff { margin-left: 0; }
+}

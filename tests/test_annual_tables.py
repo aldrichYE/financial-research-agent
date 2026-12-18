@@ -12,6 +12,11 @@ import unittest
 import uuid
 
 import pypdfium2
+from importlib.util import find_spec
+
+if find_spec("docling_core") is None:
+    raise unittest.SkipTest("Optional native tables require requirements-docling.txt")
+
 from docling_core.types.doc.document import DoclingDocument, TableCell, TableData, ProvenanceItem
 from docling_core.types.doc.base import BoundingBox, CoordOrigin, Size
 from docling_core.types.doc.labels import DocItemLabel

@@ -134,3 +134,29 @@ export function renderAnswer(turn, selected, showFacts, showAnalysis) {
     .join('\n')
   return markdown.render(text, { refs: new Set(uniqueRefs(turn).map((r) => r.ref_id)), selected })
 }
+
+export const cases = [
+  { issuer: '比亚迪', title: '追溯重述', question: '比亚迪 2023 年合并营业成本是多少？', dates: ['2025-03-24', '2025-03-25'] },
+  { issuer: '上汽集团', title: '现金流口径', question: '上汽 2025 年投资活动现金流量净额，母公司和合并分别是多少元？' },
+  { issuer: '比亚迪', title: '研发费用率', question: '比亚迪 2024 年研发费用率同比变化了多少个百分点？' },
+  { issuer: '比亚迪', title: '报告期边界', question: '比亚迪 2026 Q1 营收多少？' },
+]
+
+export function physicalPages(source) {
+  const pages = source.table_pages || []
+  if (pages.length >= 2 && pages.length <= 3 &&
+      pages.every((page, i) => Number.isInteger(page) && page === pages[0] + i) &&
+      source.pages?.every(page => pages.includes(page))) {
+    return pages[0] + '–' + pages.at(-1)
+  }
+  return (source.pages || []).join('、')
+}
+
+export function factCards(turn) {
+  const refs = uniqueRefs(turn)
+  return (turn.facts || []).flatMap(fact => {
+    const source = refs.find(r => r.ref_id === refId(fact.ref))
+    if (!source || (source.company && source.company !== fact.company)) return []
+    return [{ fact, source, pages: physicalPages(source) }]
+  })
+}
